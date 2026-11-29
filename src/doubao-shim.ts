@@ -52,6 +52,7 @@ import {
 } from './doubao-auth.ts'
 import {
   chat,
+  assembleReplyText,
   stopGeneration,
   DoubaoUpstreamError,
   classifyDoubaoFailure,
@@ -84,6 +85,7 @@ import {
   type InboundTool,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
+import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } from './doubao-live-text.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 
 /** Hostnames the inbound half will accept. */
@@ -1412,11 +1414,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * `parsed` is needed for the model and thinking level: the prompt alone says
    * nothing about which of them the caller picked.
    *
-   * `emulate` switches the reply handling: instead of forwarding text deltas as
-   * they arrive, the whole turn is collected and the tool fence is parsed out.
-   * Streaming a fence cannot work — the call is only knowable once its JSON is
-   * complete — and an emulated turn is slow enough (~11.5s measured) that
-   * losing incrementality costs nothing a user would notice.
+   * `emulate` switches the reply handling: the tool fence is parsed out of the
+   * turn before anything reaches the client, because a call is only knowable
+   * once its JSON is complete. What does NOT have to wait is the prose in front
+   * of the fence: it is forwarded as it arrives, holding back only a
+   * {@link FENCE_HOLD_CHARS} tail that could still become a fence opener. See
+   * `doubao-live-text.ts`; an emulated turn measured ~11.5 s, and an empty
+   * bubble for that long is the plugin's worst interaction cost.
    */
   async function streamCompletion(
     res: ServerResponse,
@@ -1482,9 +1486,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
      * ANY non-empty delta including private reasoning. The 710020202 fallback
      * re-issues the turn as a fresh conversation, which is only safe while the
      * client still has nothing from this one. Reasoning does not count: it is a
-     * separate `reasoning_content` field, and under tool emulation no text is
-     * forwarded at all until the turn completes — which is exactly the setup
-     * where a stale thread used to fail the turn outright instead of retrying.
+     * separate `reasoning_content` field. Emulated turns now stream their prose
+     * too, so a fence-free emulated answer is in the same position as a
+     * plain one — a 710020202 rejection arrives before the first token anyway,
+     * which is the only moment the re-issue can still be used.
      */
     let visibleContentSent = false
 
@@ -1502,6 +1507,60 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     }
 
     let roleSent = false
+    /** First chunk an OpenAI client reads; sending it immediately opens the bubble. */
+    const sendRole = (): void => {
+      if (roleSent) return
+      roleSent = true
+      sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+    }
+    // Before any upstream work: the client can render an (empty) assistant turn
+    // and a spinner the moment the request is accepted, instead of staring at
+    // nothing until the first token (11.5 s on an emulated turn).
+    sendRole()
+
+    // Live forwarding state for emulated turns (see doubao-live-text.ts).
+    // `raw` is re-assembled the same way the finished turn is, so a cumulative
+    // upstream chunk — one that re-sends the notify opening — cannot make the
+    // client see the first sentence twice.
+    let notifyRaw = ''
+    let chunkRaw = ''
+    let liveRaw = ''
+    /** What the client has actually been given as `content`. */
+    let streamedText = ''
+    /** Text released by the fence rule but not yet known to be safe. */
+    let pendingText = ''
+    /** A fence opener has been seen: the rest belongs to the parser, not the client. */
+    let fenceStarted = false
+
+    const emitContent = (text: string): void => {
+      if (text === '') return
+      // Doubao pads the start of a reply with blank lines; dropping them keeps
+      // `streamedText` aligned with the trimmed final text used at reconciliation.
+      const out = streamedText === '' ? text.replace(/^\s+/, '') : text
+      if (out === '') return
+      markFirstToken()
+      visibleContentSent = true
+      streamedText += out
+      sendRole()
+      sendChunk({ choices: [{ index: 0, delta: { content: out }, finish_reason: null }] })
+    }
+
+    /** Feed one upstream piece into the live path of an emulated turn. */
+    const acceptEmulatedText = (delta: string, source: 'notify' | 'chunk' | undefined): void => {
+      if (source === 'notify') notifyRaw += delta
+      else chunkRaw += delta
+      const raw = assembleReplyText(notifyRaw, chunkRaw)
+      // Only text that EXTENDS what we already hold is new. A cumulative replay
+      // rewrites the opening and adds nothing the client has not seen.
+      const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
+      liveRaw = raw
+      if (fresh === '' || fenceStarted) return
+      const released = releaseText(pendingText + fresh)
+      emitContent(released.emit)
+      pendingText = released.rest
+      fenceStarted = released.fenced
+    }
+
     // Turn identity published by SSE_ACK via callbacks.onTurnIds. The local
     // abort only closes our socket — without break_stream_msg Doubao keeps
     // thinking and burning credits for a reply nobody will read.
@@ -1542,26 +1601,17 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         if (delta !== '') markFirstToken()
         // Deliberately does NOT set `visibleContentSent`: reasoning may be re-sent
         // with the fallback turn without the client seeing it twice.
-        if (!roleSent) {
-          sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-          roleSent = true
-        }
+        sendRole()
         sendChunk({ choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] })
       },
-      onText: (delta: string) => {
+      onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
-        // In emulated mode the fence is still forming, so nothing can be
-        // forwarded live; the whole turn is parsed after it completes.
-        if (emulate) return
-        if (delta !== '') {
-          markFirstToken()
-          visibleContentSent = true
+        if (emulate) {
+          acceptEmulatedText(delta, source)
+          return
         }
-        if (!roleSent) {
-          sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-          roleSent = true
-        }
-        sendChunk({ choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] })
+        if (delta === '') return
+        emitContent(delta)
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
@@ -1612,7 +1662,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
       remember(result.conversationId)
-      if (!roleSent) sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+      sendRole()
 
       let finishReason = 'stop'
       let visibleAnswerText = result.text
@@ -1625,9 +1675,24 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // instead of being dropped on the floor.
         calls = [...parsedCalls.calls, ...(result.toolCalls ?? [])]
         visibleAnswerText = parsedCalls.text
-        const visible = parsedCalls.text.trim() === '' ? ' ' : parsedCalls.text
-        if (parsedCalls.text.trim() !== '' || calls.length > 0) markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })
+        // The prose in front of the fence already went out live; only the
+        // difference is sent here — the held tail plus anything the parser kept
+        // after the fence. Sending `visible` wholesale would repeat what the
+        // client has read.
+        const remainder = unsentRemainder(parsedCalls.text, streamedText)
+        const tail = remainderSeparator(remainder, streamedText) + remainder
+        if (tail !== '') emitContent(tail)
+        // An empty prose turn still needs a content chunk: a client that only
+        // reads deltas would otherwise see nothing at all before the finish.
+        // Sent directly, not through `emitContent`: that helper drops leading
+        // whitespace, which would erase the placeholder itself.
+        if (streamedText === '' && calls.length > 0) {
+          markFirstToken()
+          visibleContentSent = true
+          streamedText = ' '
+          sendRole()
+          sendChunk({ choices: [{ index: 0, delta: { content: ' ' }, finish_reason: null }] })
+        }
         calls.forEach((call: EmulatedToolCall, index: number) => {
           sendChunk({
             choices: [{

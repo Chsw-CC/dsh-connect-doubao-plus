@@ -1128,7 +1128,15 @@ function extractThinking(payload: unknown): boolean {
 }
 
 export interface StreamCallbacks {
-  onText?: (delta: string) => void
+  /**
+   * Answer text. `source` tells the two upstream shapes apart:
+   * `notify` is the `STREAM_MSG_NOTIFY` opening of the reply, `chunk` is a
+   * `STREAM_CHUNK`/`CHUNK_DELTA` patch. They are the two halves that
+   * {@link assembleReplyText} de-duplicates, so a listener that streams live
+   * needs the difference: a cumulative chunk re-sends the notify opening, and
+   * forwarding both would show the first sentence twice.
+   */
+  onText?: (delta: string, source?: 'notify' | 'chunk') => void
   /** Private reasoning deltas (deep-think turns); never part of the answer. */
   onThinking?: (delta: string) => void
   onEvent?: (event: string) => void
@@ -1819,9 +1827,9 @@ export async function streamChat(
 ): Promise<DoubaoChatResult> {
   let emittedText = false
   const wrapped: StreamCallbacks = {
-    onText: (delta) => {
+    onText: (delta, source) => {
       if (delta) emittedText = true
-      options.callbacks?.onText?.(delta)
+      options.callbacks?.onText?.(delta, source)
     },
     // Forwarded, or the deep-think deltas die here: consumeStream emits them
     // through this wrapper, so omitting the field silently swallowed every
@@ -2262,7 +2270,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           notifyTexts.push(piece)
           // Emitted live: this frame carries the OPENING of the reply, and the
           // chunk patches that follow are deltas appended after it.
-          if (callbacks?.onText) callbacks.onText(piece)
+          if (callbacks?.onText) callbacks.onText(piece, 'notify')
         }
       }
       return
@@ -2280,7 +2288,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       }
       for (const text of acc.answer) {
         if (!text) continue
-        if (callbacks?.onText) callbacks.onText(text)
+        if (callbacks?.onText) callbacks.onText(text, 'chunk')
         texts.push(text)
       }
       return
