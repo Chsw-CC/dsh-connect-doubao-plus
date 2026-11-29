@@ -437,10 +437,17 @@ export const DOUBAO_DEFAULT_MODEL_ID = '0'
  * a stale id in a saved session should degrade to a working model, not break
  * the request. `describeRequestedModel` in the shim is what surfaces the miss.
  */
-export function findDoubaoModel(id: string | undefined): DoubaoModelInfo {
+export function findDoubaoModel(
+  id: string | undefined,
+  discovered?: readonly DoubaoModelInfo[],
+): DoubaoModelInfo {
   if (id === undefined) return DOUBAO_MODELS.find((model) => model.id === DOUBAO_DEFAULT_MODEL_ID)!
   const known = DOUBAO_MODELS.find((model) => model.id === id)
   if (known !== undefined) return known
+  // A discovered key carries the name the menu published when the caller read
+  // it; without this both display name and wire name would be the raw id.
+  const live = discovered?.find((model) => model.id === id)
+  if (live !== undefined) return { ...live, id }
   // A DISCOVERED model: the client menu listed it after this release shipped, so
   // this catalog has no name or badge for it — but the key is real, and forwarding
   // it verbatim is the only honest option. Falling back to the default would send

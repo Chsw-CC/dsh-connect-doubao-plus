@@ -234,141 +234,199 @@ async function waitForComposer(cdp: Cdp, timeoutMs: number): Promise<void> {
   throw new Error('官方页面没有找到对话输入框')
 }
 
-/** Submit through the page's own composer and capture the response it creates. */
-async function relayOnce(prompt: string, options: RelayOptions): Promise<Response> {
+interface RelayTurn {
+  response: Response
+  /** Resolves once the body is fully delivered, failed, or cancelled. */
+  finished: Promise<void>
+}
+
+/**
+ * Submit through the page's own composer and capture the response it creates.
+ *
+ * The body is handed back as a LIVE stream, not a finished buffer. A relayed turn
+ * measured 14–18 s, and buffering every byte until the terminal SSE event meant
+ * the client stared at an empty bubble for all of it — the single largest
+ * interaction cost of this path. Headers are still awaited first: they carry the
+ * status and content type the caller validates before reading.
+ */
+async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTurn> {
   const cfg = config()
   const port = options.port ?? cfg.port ?? DEFAULT_PORT
   const timeoutMs = options.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const target = await ensureChatTarget(port)
   if (!target.webSocketDebuggerUrl) throw new Error('官方页面没有 CDP 地址')
   const cdp = await Cdp.open(target.webSocketDebuggerUrl)
+
   let timer: ReturnType<typeof setTimeout> | undefined
   let abortListener: (() => void) | undefined
-  try {
-    await cdp.call('Page.enable')
-    const responsePromise = new Promise<Response>((resolve, reject) => {
-      let settled = false
-      let requestId: string | undefined
-      let streamHandle: string | undefined
-      let status = 200
-      let statusText = ''
-      let headers: Record<string, string> = {}
-      const chunks: Buffer[] = []
-      let terminalTail = ''
-      const complete = (): void => {
-        if (settled) return
-        settled = true
-        debug(`complete status=${status} chunks=${chunks.length}`)
-        resolve(new Response(Buffer.concat(chunks), { status, statusText, headers }))
-      }
-      const fail = (error: Error): void => {
-        if (settled) return
-        settled = true
-        debug(`fail ${error.message}`)
-        reject(error)
-      }
-      // Response-stage interception leaves the request itself — including its
-      // dynamic signature — untouched. Network.getResponseBody used to wait for
-      // loadingFinished, which is too late for SSE connections that stay alive.
-      const offPaused = cdp.on('Fetch.requestPaused', params => {
-        if (requestId !== undefined) return
-        requestId = String(params.requestId ?? '')
-        status = typeof params.responseStatusCode === 'number' ? params.responseStatusCode : 200
-        statusText = typeof params.responseStatusText === 'string' ? params.responseStatusText : ''
-        const rawHeaders = params.responseHeaders
-        if (Array.isArray(rawHeaders)) {
-          for (const header of rawHeaders) {
-            if (header && typeof header.name === 'string' && typeof header.value === 'string') {
-              headers[header.name] = header.value
-            }
-          }
-        } else if (rawHeaders && typeof rawHeaders === 'object') {
-          headers = rawHeaders as Record<string, string>
-        }
-        debug(`paused request=${requestId} status=${status}`)
-        void (async () => {
-          try {
-            const result = await cdp.call('Fetch.takeResponseBodyAsStream', { requestId })
-            streamHandle = typeof result.stream === 'string' ? result.stream : undefined
-            debug(`take stream=${String(result.stream ?? '(none)')}`)
-            if (streamHandle === undefined) throw new Error('CDP returned no response stream handle')
-            // Fetch.streamReceived is not delivered consistently across Chromium
-            // versions. IO.read is the documented pull-based counterpart and
-            // works for long-lived SSE responses as well as finite bodies.
-            while (true) {
-              const chunk = await cdp.call('IO.read', { handle: streamHandle, size: 65_536 })
-              const encoded = chunk.base64Encoded === true
-              const data = typeof chunk.data === 'string' ? chunk.data : ''
-              const bytes = Buffer.from(data, encoded ? 'base64' : 'utf8')
-              chunks.push(bytes)
-              terminalTail = (terminalTail + bytes.toString('utf8')).slice(-500)
-              const terminal = chunk.eof === true || /event:\s*(?:SSE_REPLY_END|STREAM_ERROR)/.test(terminalTail)
-              debug(`chunk bytes=${bytes.length} eof=${String(chunk.eof === true)} terminal=${terminal}`)
-              if (terminal) {
-                await cdp.call('IO.close', { handle: streamHandle }).catch(() => {})
-                complete()
-                break
-              }
-            }
-          } catch (error) { fail(error as Error) }
-        })()
-      })
-      const offFailed = cdp.on('Network.loadingFailed', params => {
-        if (String(params.requestId ?? '') !== requestId) return
-        fail(new Error(`官方浏览器请求失败：${String(params.errorText ?? 'unknown')}`))
-      })
-      void cdp.call('Fetch.enable', {
-        patterns: [{ urlPattern: '*://www.doubao.com/chat/completion*', requestStage: 'Response' }],
-      }).catch(error => fail(error as Error))
-      timer = setTimeout(() => fail(new Error('官方浏览器回复超时')), timeoutMs)
-      if (options.signal !== undefined) {
-        abortListener = () => {
-          const error = new Error('The operation was aborted')
-          error.name = 'AbortError'
-          fail(error)
-        }
-        options.signal.addEventListener('abort', abortListener, { once: true })
-      }
-      void (async () => {
-        try {
-          // Each DSH turn is self-contained. Starting a new official conversation
-          // avoids ever sending a delta without the history it depends on.
-          // Reloading the chat page costs most of a relayed turn (~10s of the
-          // 14s measured). It is only needed when the page is somewhere else;
-          // an already-open chat page can take the prompt as-is.
-          const location = await cdp.call('Runtime.evaluate', {
-            expression: 'location.href',
-            returnByValue: true,
-          }).catch(() => undefined)
-          const href = String((location?.result as { value?: unknown } | undefined)?.value ?? '')
-          if (!href.startsWith(CHAT_URL)) {
-            await cdp.call('Page.navigate', { url: CHAT_URL })
-          }
-          await waitForComposer(cdp, Math.min(timeoutMs, 20_000))
-          await cdp.call('Input.insertText', { text: prompt })
-          for (const type of ['keyDown', 'keyUp']) {
-            await cdp.call('Input.dispatchKeyEvent', {
-              type,
-              key: 'Enter',
-              code: 'Enter',
-              windowsVirtualKeyCode: 13,
-              nativeVirtualKeyCode: 13,
-              text: type === 'keyDown' ? '\r' : '',
-            })
-          }
-        } catch (error) { fail(error as Error) }
-      })()
-      void offPaused
-      void offFailed
-    })
-    return await responsePromise
-  } finally {
+  let requestId: string | undefined
+  let streamHandle: string | undefined
+  let status = 200
+  let statusText = ''
+  let headers: Record<string, string> = {}
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined
+  let closed = false
+  let releaseFinished: () => void = () => {}
+  const finished = new Promise<void>(resolve => { releaseFinished = resolve })
+
+  /** Close everything exactly once: the socket, the page stream, and the timer. */
+  const cleanup = (): void => {
+    if (closed) return
+    closed = true
     if (timer !== undefined) clearTimeout(timer)
     if (abortListener !== undefined && options.signal !== undefined) {
       options.signal.removeEventListener('abort', abortListener)
     }
-    cdp.close()
+    // The page keeps its own connection; only our CDP socket and the body
+    // stream handle are ours to release.
+    if (streamHandle !== undefined) void cdp.call('IO.close', { handle: streamHandle }).catch(() => {})
+    try { cdp.close() } catch { /* already gone */ }
+    releaseFinished()
   }
+
+  let headersReady: (() => void) | undefined
+  let headersFailed: ((error: Error) => void) | undefined
+  const headersSeen = new Promise<void>((resolve, reject) => {
+    headersReady = resolve
+    headersFailed = reject
+  })
+
+  /** Terminal for this attempt, whichever half is live when it happens. */
+  const failTurn = (error: Error): void => {
+    if (closed) return
+    debug(`fail ${error.message}`)
+    if (controller !== undefined) {
+      try { controller.error(error) } catch { /* already closed */ }
+    } else {
+      headersFailed?.(error)
+    }
+    cleanup()
+  }
+
+  // Response-stage interception leaves the request itself — including its
+  // dynamic signature — untouched. Network.getResponseBody used to wait for
+  // loadingFinished, which is too late for SSE connections that stay alive.
+  const offPaused = cdp.on('Fetch.requestPaused', params => {
+    if (requestId !== undefined) return
+    requestId = String(params.requestId ?? '')
+    status = typeof params.responseStatusCode === 'number' ? params.responseStatusCode : 200
+    statusText = typeof params.responseStatusText === 'string' ? params.responseStatusText : ''
+    const rawHeaders = params.responseHeaders
+    if (Array.isArray(rawHeaders)) {
+      for (const header of rawHeaders) {
+        if (header && typeof header.name === 'string' && typeof header.value === 'string') {
+          headers[header.name] = header.value
+        }
+      }
+    } else if (rawHeaders && typeof rawHeaders === 'object') {
+      headers = rawHeaders as Record<string, string>
+    }
+    debug(`paused request=${requestId} status=${status}`)
+    headersReady?.()
+  })
+  const offFailed = cdp.on('Network.loadingFailed', params => {
+    if (String(params.requestId ?? '') !== requestId) return
+    failTurn(new Error(`官方浏览器请求失败：${String(params.errorText ?? 'unknown')}`))
+  })
+
+  /** Pull the page's SSE bytes and forward them as Chromium produces them. */
+  const pump = async (): Promise<void> => {
+    try {
+      // Fetch.streamReceived is not delivered consistently across Chromium
+      // versions. IO.read is the documented pull-based counterpart and works
+      // for long-lived SSE responses as well as finite bodies.
+      const taken = await cdp.call('Fetch.takeResponseBodyAsStream', { requestId })
+      streamHandle = typeof taken.stream === 'string' ? taken.stream : undefined
+      debug(`take stream=${String(taken.stream ?? '(none)')}`)
+      if (streamHandle === undefined) throw new Error('CDP returned no response stream handle')
+      let terminalTail = ''
+      while (!closed) {
+        const chunk = await cdp.call('IO.read', { handle: streamHandle, size: 65_536 })
+        if (closed) return
+        const encoded = chunk.base64Encoded === true
+        const data = typeof chunk.data === 'string' ? chunk.data : ''
+        const bytes = Buffer.from(data, encoded ? 'base64' : 'utf8')
+        if (bytes.length > 0) {
+          controller?.enqueue(new Uint8Array(bytes))
+          terminalTail = (terminalTail + bytes.toString('utf8')).slice(-500)
+        }
+        const terminal = chunk.eof === true || /event:\s*(?:SSE_REPLY_END|STREAM_ERROR)/.test(terminalTail)
+        debug(`chunk bytes=${bytes.length} eof=${String(chunk.eof === true)} terminal=${terminal}`)
+        if (terminal) {
+          try { controller?.close() } catch { /* already gone */ }
+          cleanup()
+          return
+        }
+      }
+    } catch (error) { failTurn(error as Error) }
+  }
+
+  try {
+    await cdp.call('Page.enable')
+  } catch (error) { cleanup(); throw error }
+  void cdp.call('Fetch.enable', {
+    patterns: [{ urlPattern: '*://www.doubao.com/chat/completion*', requestStage: 'Response' }],
+  }).catch(error => failTurn(error as Error))
+  timer = setTimeout(() => failTurn(new Error('官方浏览器回复超时')), timeoutMs)
+  if (options.signal !== undefined) {
+    abortListener = () => {
+      const error = new Error('The operation was aborted')
+      error.name = 'AbortError'
+      failTurn(error)
+    }
+    options.signal.addEventListener('abort', abortListener, { once: true })
+  }
+  void (async () => {
+    try {
+      // Each DSH turn is self-contained. Starting a new official conversation
+      // avoids ever sending a delta without the history it depends on.
+      // Reloading the chat page costs most of a relayed turn (~10s of the
+      // 14s measured). It is only needed when the page is somewhere else;
+      // an already-open chat page can take the prompt as-is.
+      const location = await cdp.call('Runtime.evaluate', {
+        expression: 'location.href',
+        returnByValue: true,
+      }).catch(() => undefined)
+      const href = String((location?.result as { value?: unknown } | undefined)?.value ?? '')
+      if (!href.startsWith(CHAT_URL)) {
+        await cdp.call('Page.navigate', { url: CHAT_URL })
+      }
+      await waitForComposer(cdp, Math.min(timeoutMs, 20_000))
+      await cdp.call('Input.insertText', { text: prompt })
+      for (const type of ['keyDown', 'keyUp']) {
+        await cdp.call('Input.dispatchKeyEvent', {
+          type,
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+          text: type === 'keyDown' ? '\r' : '',
+        })
+      }
+    } catch (error) { failTurn(error as Error) }
+  })()
+  void offPaused
+  void offFailed
+
+  // Wait for the page's own response headers: status and content type decide
+  // whether the caller reads at all, and they arrive long before the first
+  // token. The body itself is streamed from here on.
+  try {
+    await headersSeen
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+  if (closed) throw new Error('官方浏览器回复超时')
+
+  const body = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController
+      void pump()
+    },
+    cancel() { cleanup() },
+  })
+  return { response: new Response(body, { status, statusText, headers }), finished }
 }
 
 /** Serialize turns: one official page must never submit two turns at once. */
@@ -377,6 +435,8 @@ export function browserRelayChat(prompt: string, options: RelayOptions = {}): Pr
     () => relayOnce(prompt, options),
     () => relayOnce(prompt, options),
   )
-  relayQueue = run.catch(() => {})
-  return run
+  // The queue advances when the previous BODY is finished, not when its headers
+  // arrive: with a streaming response those are now two different moments.
+  relayQueue = run.then(turn => turn.finished, () => undefined)
+  return run.then(turn => turn.response)
 }

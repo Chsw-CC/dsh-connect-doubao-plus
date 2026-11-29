@@ -200,6 +200,8 @@ export function DoubaoComposerRateControl({
   const catalog = useDoubaoCatalog()
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  /** Filter for the model table: 19+ live entries made scrolling the only way to find one. */
+  const [query, setQuery] = useState('')
   const [coords, setCoords] = useState<PopoverCoords>({ bottom: 64, right: 16 })
   const rootRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -248,6 +250,11 @@ export function DoubaoComposerRateControl({
   })
 
   const models: DoubaoModelEntry[] = catalog?.ok === true ? catalog.models : []
+  const needle = query.trim().toLowerCase()
+  const visibleModels = needle === ''
+    ? models
+    : models.filter((entry) =>
+        entry.name.toLowerCase().includes(needle) || entry.id.toLowerCase().includes(needle))
 
   const onRefresh = async () => {
     setRefreshing(true)
@@ -283,11 +290,22 @@ export function DoubaoComposerRateControl({
         </button>
       </div>
 
-      {models.length === 0 ? (
+      {models.length >= 8 && (
+        <input
+          type="search"
+          className="dbq-rate-popover-search"
+          value={query}
+          placeholder={t('picker.search')}
+          aria-label={t('picker.search')}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      )}
+
+      {models.length === 0 || visibleModels.length === 0 ? (
         <div className="dbq-rate-popover-empty">{t('picker.empty')}</div>
       ) : (
         <div className="dbq-rate-popover-list">
-          {models.map((entry) => {
+          {visibleModels.map((entry) => {
             const current = activeEntry?.id === entry.id || entry.id === activeModelId
             return (
               <div

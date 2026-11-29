@@ -297,6 +297,21 @@ export const DOUBAO_CARD_CSS = `
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
   color: var(--dsw-alias-label-primary, #e6e8eb);
 }
+.dbq-rate-popover-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: inherit;
+  background: var(--dsw-alias-bg-l2, rgba(128, 128, 128, 0.12));
+  border: 0.5px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.24));
+  border-radius: 6px;
+  outline: none;
+}
+.dbq-rate-popover-search:focus {
+  border-color: var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.5));
+}
 .dbq-rate-popover-list {
   display: flex;
   flex-direction: column;

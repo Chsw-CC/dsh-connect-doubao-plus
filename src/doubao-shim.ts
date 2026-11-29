@@ -52,6 +52,8 @@ import {
 } from './doubao-auth.ts'
 import {
   chat,
+  assembleReplyText,
+  ensureProject,
   stopGeneration,
   DoubaoUpstreamError,
   classifyDoubaoFailure,
@@ -60,6 +62,7 @@ import {
   isRetryableFailure,
   type ChatRequestOptions,
   type DoubaoErrorKind,
+  type ProjectBinding,
   type DoubaoImage,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
@@ -72,7 +75,7 @@ import {
   type DoubaoModelInfo,
   type DoubaoSkillName,
 } from './doubao-catalog.ts'
-import { isDiscoveredTaskModel, peekModels } from './doubao-discovery.ts'
+import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayEnabled } from './doubao-browser-relay.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -84,6 +87,7 @@ import {
   type InboundTool,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
+import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } from './doubao-live-text.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 
 /** Hostnames the inbound half will accept. */
@@ -359,6 +363,8 @@ export function requestOptions(
     // (or was just invalidated); the last menu dump still knows this model is
     // task-mode, and losing that flag would send it down the ordinary-chat path.
     || (parsed.model !== undefined && isDiscoveredTaskModel(parsed.model))
+    // Cold process, no discovery yet: the persisted menu still knows the mode.
+    || (parsed.model !== undefined && isMenuTaskModel(parsed.model))
   const think = taskModel
     ? {}
     : {
@@ -715,53 +721,65 @@ export function buildImagePrompt(
   return fallback
 }
 
-export function buildPrompt(
-  messages: Array<{
-    role?: string
-    content?: unknown
-    name?: string
-    tool_calls?: TokenizableToolCall[]
-  }> | undefined,
-): string {
+type PromptMessage = {
+  role?: string
+  content?: unknown
+  name?: string
+  tool_calls?: TokenizableToolCall[]
+}
+
+/**
+ * Render ONE message as the turn `buildPrompt` would append, or `undefined`
+ * when it contributes nothing.
+ *
+ * Split out of `buildPrompt` so the byte fitter can score each turn once
+ * instead of re-assembling the whole transcript per candidate. Both paths must
+ * agree byte-for-byte, and the only way to keep that true is to share the
+ * renderer rather than copy the rules.
+ */
+function renderTurn(message: PromptMessage): string | undefined {
+  const text = flattenContent(message.content)
+  const role = message.role ?? 'user'
+  if (role === 'tool') {
+    return text ? toolResultAsText(message.name, text) : undefined
+  }
+  // Replay an assistant turn that carried tool calls back into the prompt as
+  // the same ```doubao-tool fence the model is asked to emit, so a continued
+  // conversation keeps the call/result pairing the emulation depends on. An
+  // assistant message can have empty content but non-empty tool_calls, so this
+  // branch must run BEFORE the empty-text skip below.
+  if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    const fencedCalls = message.tool_calls
+      .map((tc) => {
+        const fnName = tc.function?.name ?? ''
+        const rawArgs = tc.function?.arguments
+        // arguments is typed `unknown` (OpenAI wire = JSON string, but a caller
+        // may hand us an already-parsed object). Only parse when it is a string.
+        let parsedArgs: unknown = rawArgs ?? {}
+        if (typeof rawArgs === 'string') {
+          try {
+            parsedArgs = JSON.parse(rawArgs)
+          } catch {
+            /* keep the raw string when it is not valid JSON */
+          }
+        }
+        return `\`\`\`doubao-tool\n${JSON.stringify({ name: fnName, arguments: parsedArgs })}\n\`\`\``
+      })
+      .join('\n\n')
+    const trimmed = text.trim()
+    const combined = trimmed ? `${trimmed}\n\n${fencedCalls}` : fencedCalls
+    return `[assistant] ${combined}`
+  }
+  if (!text) return undefined
+  return role === 'user' ? text : `[${role}] ${text}`
+}
+
+export function buildPrompt(messages: PromptMessage[] | undefined): string {
   if (!Array.isArray(messages) || messages.length === 0) return ''
   const turns: string[] = []
   for (const message of messages) {
-    const text = flattenContent(message.content)
-    const role = message.role ?? 'user'
-    if (role === 'tool') {
-      if (text) turns.push(toolResultAsText(message.name, text))
-      continue
-    }
-    // Replay an assistant turn that carried tool calls back into the prompt as
-    // the same ```doubao-tool fence the model is asked to emit, so a continued
-    // conversation keeps the call/result pairing the emulation depends on. An
-    // assistant message can have empty content but non-empty tool_calls, so this
-    // branch must run BEFORE the empty-text skip below.
-    if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-      const fencedCalls = message.tool_calls
-        .map((tc) => {
-          const fnName = tc.function?.name ?? ''
-          const rawArgs = tc.function?.arguments
-          // arguments is typed `unknown` (OpenAI wire = JSON string, but a caller
-          // may hand us an already-parsed object). Only parse when it is a string.
-          let parsedArgs: unknown = rawArgs ?? {}
-          if (typeof rawArgs === 'string') {
-            try {
-              parsedArgs = JSON.parse(rawArgs)
-            } catch {
-              /* keep the raw string when it is not valid JSON */
-            }
-          }
-          return `\`\`\`doubao-tool\n${JSON.stringify({ name: fnName, arguments: parsedArgs })}\n\`\`\``
-        })
-        .join('\n\n')
-      const trimmed = text.trim()
-      const combined = trimmed ? `${trimmed}\n\n${fencedCalls}` : fencedCalls
-      turns.push(`[assistant] ${combined}`)
-      continue
-    }
-    if (!text) continue
-    turns.push(role === 'user' ? text : `[${role}] ${text}`)
+    const turn = renderTurn(message)
+    if (turn !== undefined) turns.push(turn)
   }
   return turns.join('\n\n')
 }
@@ -773,6 +791,21 @@ export function buildPrompt(
 const DOUBAO_BODY_SAFETY_BYTES = 8_192
 /** Conservative prompt target, below the measured 256 KiB rejection wall. */
 const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+
+/** What {@link fitPromptToByteBudget} returns. */
+export interface PromptFit<T> {
+  messages: T[]
+  dropped: number
+  truncated: boolean
+  /**
+   * The assembled prompt, when the fitter had to render the turns anyway.
+   *
+   * The caller appends the tool contract to this string and posts it, so
+   * returning it here saves a second full assembly of a transcript that was
+   * just walked byte by byte.
+   */
+  prompt?: string
+}
 
 /**
  * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
@@ -790,30 +823,80 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
  * the turn being answered. Truncating an earlier turn is lossy; dropping the
  * question would be wrong.
  */
-export function fitPromptToByteBudget<T extends { role?: string; content?: unknown }>(
+export function fitPromptToByteBudget<T extends PromptMessage>(
   messages: readonly T[],
   contractText: string,
-): { messages: T[]; dropped: number; truncated: boolean } {
+): PromptFit<T> {
   const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
-  const bytes = (list: readonly T[]): number => Buffer.byteLength(buildPrompt(list as never), 'utf8')
-  if (bytes(messages) <= budget) return { messages: [...messages], dropped: 0, truncated: false }
-  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false }
+  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false, prompt: '' }
 
-  // Newest-first prefix: keep the tail, grow it while it still fits.
-  let keep = 1
-  while (keep < messages.length && bytes(messages.slice(messages.length - keep - 1)) <= budget) keep += 1
-  const kept = messages.slice(messages.length - keep)
-  const dropped = messages.length - keep
-  if (bytes(kept) <= budget) return { messages: kept, dropped, truncated: false }
+  // Render each turn ONCE and keep its byte size. The previous implementation
+  // re-assembled the whole transcript for every candidate prefix it tried, which
+  // is O(n^2) string work and allocation on the request path: a 240-message
+  // session cost ~2.2 ms and ~50 MB of garbage per turn. A suffix sum makes
+  // "how many oldest turns can go" a binary search over numbers.
+  const turns: Array<{ index: number; text: string; bytes: number }> = []
+  for (let i = 0; i < messages.length; i += 1) {
+    const text = renderTurn(messages[i] as PromptMessage)
+    if (text === undefined) continue
+    turns.push({ index: i, text, bytes: Buffer.byteLength(text, 'utf8') })
+  }
+  if (turns.length === 0) {
+    return { messages: [...messages], dropped: 0, truncated: false, prompt: '' }
+  }
 
-  // A single message is still over budget. Cut its text, keeping the tail (the
-  // end of the last user message is what the turn is about).
-  const last = kept[kept.length - 1]!
-  const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
-  const overshoot = bytes(kept) - budget
-  const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
-  const clipped = { ...last, content: text.slice(charsToCut) } as T
-  return { messages: [clipped], dropped, truncated: true }
+  // Byte size of each suffix, separators included: turns.join('\n\n').
+  const suffix = new Array<number>(turns.length)
+  let total = 0
+  for (let k = turns.length - 1; k >= 0; k -= 1) {
+    total += turns[k]!.bytes + (k < turns.length - 1 ? 2 : 0)
+    suffix[k] = total
+  }
+  const assemble = (from: number): string =>
+    turns.slice(from).map((turn) => turn.text).join('\n\n')
+
+  if (suffix[0]! <= budget) {
+    return { messages: [...messages], dropped: 0, truncated: false, prompt: assemble(0) }
+  }
+
+  // Smallest start whose suffix fits. Suffix sizes strictly decrease as the
+  // start moves right, so this is a binary search, not a scan.
+  let lo = 0
+  let hi = turns.length - 1
+  let keepFrom = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (suffix[mid]! <= budget) {
+      keepFrom = mid
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+
+  if (keepFrom === -1) {
+    // A single message is still over budget. Cut its text, keeping the tail (the
+    // end of the last user message is what the turn is about).
+    const last = messages[messages.length - 1] as T
+    const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
+    const overshoot = suffix[turns.length - 1]! - budget
+    const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
+    const clipped = { ...last, content: text.slice(charsToCut) } as T
+    return {
+      messages: [clipped],
+      dropped: messages.length - 1,
+      truncated: true,
+      prompt: renderTurn(clipped as PromptMessage) ?? '',
+    }
+  }
+
+  const firstKept = turns[keepFrom]!
+  return {
+    messages: messages.slice(firstKept.index),
+    dropped: firstKept.index,
+    truncated: false,
+    prompt: assemble(keepFrom),
+  }
 }
 
 export interface DoubaoShimOptions {
@@ -826,6 +909,19 @@ export interface DoubaoShimOptions {
    * setting without restarting the host.
    */
   toolEmulation?: () => boolean
+  /**
+   * 豆包「项目」id：新会话在 ACK 拿到 conversation_id 后自动归档进去。
+   *
+   * Read per request (live setting); returning `undefined` disables archiving.
+   */
+  projectId?: () => string | undefined
+  /**
+   * 豆包「项目」名称：`projectId` 未配置时按名字解析（找不到就建）。
+   *
+   * Read per request; resolved ids are cached per process for
+   * {@link PROJECT_NAME_TTL_MS} so归档不会每轮都多打一次 list/create。
+   */
+  projectName?: () => string | undefined
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
 }
@@ -1218,6 +1314,103 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
   const emulationOn = options.toolEmulation ?? (() => true)
 
+  /** 项目落点；未配置时返回 undefined，整套逻辑直接短路。 */
+  const projectTargetOn = options.projectId ?? (() => undefined)
+  /** 只配了名字时的解析来源；与 projectId 互斥，id 优先。 */
+  const projectNameOn = options.projectName ?? (() => undefined)
+
+  /**
+   * How long a name→id resolution is trusted.
+   *
+   * The list call costs one round trip; doing it per turn would put a项目请求 in
+   * front of every reply. Ten minutes is long enough to cover a work session and
+   * short enough that a project renamed/deleted in the Doubao UI repairs itself.
+   */
+  const PROJECT_NAME_TTL_MS = 10 * 60_000
+  let resolvedProject: { projectName: string; projectId: string; at: number } | undefined
+  /** One in-flight resolution per name, so concurrent turns do not create twice. */
+  let resolving: { name: string; promise: Promise<ProjectBinding | undefined> } | undefined
+
+  /**
+   * Resolve the project a NEW conversation must be born in.
+   *
+   * A configured id wins (no guessing, no network). Only a bare name needs a
+   * lookup — and creates the project on first use, so "配置即生效".
+   * Never throws: a failed resolution means this turn simply starts outside a
+   * project, which is visible in the UI, not a reason to fail the reply.
+   */
+  const resolveProjectBinding = async (): Promise<ProjectBinding | undefined> => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
+    }
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.projectName === name && Date.now() - resolvedProject.at < PROJECT_NAME_TTL_MS) {
+      return { projectId: resolvedProject.projectId, projectName: name }
+    }
+    if (resolving !== undefined && resolving.name === name) return await resolving.promise
+    let credentials: DoubaoCredentials
+    try {
+      credentials = resolveCredentials()
+    } catch {
+      return undefined
+    }
+    if (!credentials.ok) return undefined
+    const promise = ensureProject(credentials, name)
+      .then(({ project }) => {
+        resolvedProject = { projectName: name, projectId: project.projectId, at: Date.now() }
+        return { projectId: project.projectId, projectName: name }
+      })
+      .catch((error: unknown) => {
+        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+          process.stderr.write(`[project] 解析项目「${name}」失败: ${String(error)}\n`)
+        }
+        return undefined
+      })
+      .finally(() => {
+        if (resolving?.promise === promise) resolving = undefined
+      })
+    resolving = { name, promise }
+    return await promise
+  }
+
+  /**
+   * Synchronous view for a turn that is about to start.
+   *
+   * A configured id is always ready. A name-only setup is pre-resolved at
+   * startup; if the very first turn beats that round trip, it starts outside the
+   * project instead of blocking the reply — the next turn lands correctly.
+   */
+  const currentProjectBinding = (): ProjectBinding | undefined => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
+    }
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.projectName === name) {
+      // Stale but usable: serve the cached id now and repair in the background,
+      // so a renamed/deleted project is picked up without dropping a turn.
+      if (Date.now() - resolvedProject.at >= PROJECT_NAME_TTL_MS) void resolveProjectBinding()
+      return { projectId: resolvedProject.projectId, projectName: name }
+    }
+    void resolveProjectBinding()
+    return undefined
+  }
+
+  /** Spread into upstream request options: only new conversations carry it. */
+  const projectOption = (): { project?: ProjectBinding } => {
+    const binding = currentProjectBinding()
+    return binding === undefined ? {} : { project: binding }
+  }
+
+  // Warm a name-only project before the host's first turn arrives: the id
+  // path is instant, so this is a no-op unless a bare name is configured.
+  void resolveProjectBinding()
+
   // Per-process shared secret. In memory only; pi-ai sends it as
   // `Authorization: Bearer`, the shim validates it, and it is never
   // forwarded upstream — Doubao authenticates on its own cookie jar.
@@ -1335,11 +1528,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * `parsed` is needed for the model and thinking level: the prompt alone says
    * nothing about which of them the caller picked.
    *
-   * `emulate` switches the reply handling: instead of forwarding text deltas as
-   * they arrive, the whole turn is collected and the tool fence is parsed out.
-   * Streaming a fence cannot work — the call is only knowable once its JSON is
-   * complete — and an emulated turn is slow enough (~11.5s measured) that
-   * losing incrementality costs nothing a user would notice.
+   * `emulate` switches the reply handling: the tool fence is parsed out of the
+   * turn before anything reaches the client, because a call is only knowable
+   * once its JSON is complete. What does NOT have to wait is the prose in front
+   * of the fence: it is forwarded as it arrives, holding back only a
+   * {@link FENCE_HOLD_CHARS} tail that could still become a fence opener. See
+   * `doubao-live-text.ts`; an emulated turn measured ~11.5 s, and an empty
+   * bubble for that long is the plugin's worst interaction cost.
    */
   async function streamCompletion(
     res: ServerResponse,
@@ -1405,9 +1600,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
      * ANY non-empty delta including private reasoning. The 710020202 fallback
      * re-issues the turn as a fresh conversation, which is only safe while the
      * client still has nothing from this one. Reasoning does not count: it is a
-     * separate `reasoning_content` field, and under tool emulation no text is
-     * forwarded at all until the turn completes — which is exactly the setup
-     * where a stale thread used to fail the turn outright instead of retrying.
+     * separate `reasoning_content` field. Emulated turns now stream their prose
+     * too, so a fence-free emulated answer is in the same position as a
+     * plain one — a 710020202 rejection arrives before the first token anyway,
+     * which is the only moment the re-issue can still be used.
      */
     let visibleContentSent = false
 
@@ -1425,6 +1621,85 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     }
 
     let roleSent = false
+    /** First chunk an OpenAI client reads; sending it immediately opens the bubble. */
+    const sendRole = (): void => {
+      if (roleSent) return
+      roleSent = true
+      sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+    }
+    // Before any upstream work: the client can render an (empty) assistant turn
+    // and a spinner the moment the request is accepted, instead of staring at
+    // nothing until the first token (11.5 s on an emulated turn).
+    sendRole()
+
+    // Live forwarding state for emulated turns (see doubao-live-text.ts).
+    // `raw` is re-assembled the same way the finished turn is, so a cumulative
+    // upstream chunk — one that re-sends the notify opening — cannot make the
+    // client see the first sentence twice.
+    let notifyRaw = ''
+    let chunkRaw = ''
+    let liveRaw = ''
+    /** What the client has actually been given as `content`. */
+    let streamedText = ''
+    /** Text released by the fence rule but not yet known to be safe. */
+    let pendingText = ''
+    /** A fence opener has been seen: the rest belongs to the parser, not the client. */
+    let fenceStarted = false
+    /**
+     * `SSE_ACK` has answered, i.e. the thread accepted this turn.
+     *
+     * Live prose is held until then: a stale continuation id is rejected with
+     * 710020202 BEFORE the ack, and the fallback re-issues the turn as a fresh
+     * conversation — which is only possible while the client has seen no text.
+     * An ack costs ~120 ms, so gating on it keeps the fallback intact without
+     * giving up the streaming.
+     */
+    let turnAccepted = false
+
+    const emitContent = (text: string): void => {
+      if (text === '') return
+      // Doubao pads the start of a reply with blank lines; dropping them keeps
+      // `streamedText` aligned with the trimmed final text used at reconciliation.
+      const out = streamedText === '' ? text.replace(/^\s+/, '') : text
+      if (out === '') return
+      markFirstToken()
+      visibleContentSent = true
+      streamedText += out
+      sendRole()
+      sendChunk({ choices: [{ index: 0, delta: { content: out }, finish_reason: null }] })
+    }
+
+    /** Release everything the fence rule considers safe right now. */
+    const flushEmulatedText = (): void => {
+      if (fenceStarted) return
+      const released = releaseText(pendingText)
+      emitContent(released.emit)
+      fenceStarted = released.fenced
+      // Held-back tail is what remains undecided; a fence owns everything after
+      // its opener, and reconciliation settles that at the end of the turn.
+      if (!fenceStarted) pendingText = released.rest
+    }
+
+    /** Feed one upstream piece into the live path of an emulated turn. */
+    const acceptEmulatedText = (delta: string, source: 'notify' | 'chunk' | undefined): void => {
+      if (source === 'notify') notifyRaw += delta
+      else chunkRaw += delta
+      const raw = assembleReplyText(notifyRaw, chunkRaw)
+      // Only text that EXTENDS what we already hold is new. A cumulative replay
+      // rewrites the opening and adds nothing the client has not seen.
+      const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
+      liveRaw = raw
+      if (fresh === '' || fenceStarted) return
+      pendingText += fresh
+      if (turnAccepted) {
+        flushEmulatedText()
+      } else {
+        // Still undecided on the thread: watch for a fence so a call never gets
+        // streamed as prose, but send nothing yet.
+        fenceStarted = releaseText(pendingText).fenced
+      }
+    }
+
     // Turn identity published by SSE_ACK via callbacks.onTurnIds. The local
     // abort only closes our socket — without break_stream_msg Doubao keeps
     // thinking and burning credits for a reply nobody will read.
@@ -1465,30 +1740,27 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         if (delta !== '') markFirstToken()
         // Deliberately does NOT set `visibleContentSent`: reasoning may be re-sent
         // with the fallback turn without the client seeing it twice.
-        if (!roleSent) {
-          sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-          roleSent = true
-        }
+        sendRole()
         sendChunk({ choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] })
       },
-      onText: (delta: string) => {
+      onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
-        // In emulated mode the fence is still forming, so nothing can be
-        // forwarded live; the whole turn is parsed after it completes.
-        if (emulate) return
-        if (delta !== '') {
-          markFirstToken()
-          visibleContentSent = true
+        if (emulate) {
+          acceptEmulatedText(delta, source)
+          return
         }
-        if (!roleSent) {
-          sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
-          roleSent = true
-        }
-        sendChunk({ choices: [{ index: 0, delta: { content: delta }, finish_reason: null }] })
+        if (delta === '') return
+        emitContent(delta)
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
         if (ids.questionId !== undefined) turnIds.questionId = ids.questionId
+        // The thread accepted the turn: prose held for the 710020202 fallback
+        // can go out now.
+        if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
+          turnAccepted = true
+          flushEmulatedText()
+        }
       },
     }
     let result
@@ -1535,7 +1807,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
       remember(result.conversationId)
-      if (!roleSent) sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+      sendRole()
 
       let finishReason = 'stop'
       let visibleAnswerText = result.text
@@ -1548,9 +1820,24 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // instead of being dropped on the floor.
         calls = [...parsedCalls.calls, ...(result.toolCalls ?? [])]
         visibleAnswerText = parsedCalls.text
-        const visible = parsedCalls.text.trim() === '' ? ' ' : parsedCalls.text
-        if (parsedCalls.text.trim() !== '' || calls.length > 0) markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })
+        // The prose in front of the fence already went out live; only the
+        // difference is sent here — the held tail plus anything the parser kept
+        // after the fence. Sending `visible` wholesale would repeat what the
+        // client has read.
+        const remainder = unsentRemainder(parsedCalls.text, streamedText)
+        const tail = remainderSeparator(remainder, streamedText, fenceStarted) + remainder
+        if (tail !== '') emitContent(tail)
+        // An empty prose turn still needs a content chunk: a client that only
+        // reads deltas would otherwise see nothing at all before the finish.
+        // Sent directly, not through `emitContent`: that helper drops leading
+        // whitespace, which would erase the placeholder itself.
+        if (streamedText === '' && calls.length > 0) {
+          markFirstToken()
+          visibleContentSent = true
+          streamedText = ' '
+          sendRole()
+          sendChunk({ choices: [{ index: 0, delta: { content: ' ' }, finish_reason: null }] })
+        }
         calls.forEach((call: EmulatedToolCall, index: number) => {
           sendChunk({
             choices: [{
@@ -1804,7 +2091,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // but Doubao rejects on request BYTES — and the contract is invisible to
       // the token meter. Trim the oldest turns here rather than let the turn fail.
       const fitted = imageModel
-        ? { messages: outgoing, dropped: 0, truncated: false }
+        ? { messages: outgoing, dropped: 0, truncated: false } satisfies PromptFit<typeof outgoing[number]>
         : fitPromptToByteBudget(outgoing, emulatedContractText)
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
@@ -1816,9 +2103,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // IMAGEGEN_SLIM_PROMPT: 生图模型只该看到用户那句描述。
       // 完整上下文（系统提示、工具清单、MCP、技能、历史）会让它先分析"该用哪个工具"，
       // 实测白等 1 分 54 秒才出图。这里只取最后一条 user 消息。
+      // `fitted.prompt` is the assembly the fitter already produced; rebuilding
+      // it here would re-walk (and re-allocate) the whole transcript for nothing.
       const promptBody = imageModel
         ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
-        : buildPrompt(fitted.messages)
+        : fitted.prompt ?? buildPrompt(fitted.messages)
       if (!promptBody) {
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
         return
@@ -1858,6 +2147,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const upstreamOptions = {
         ...selectedOptions,
+        ...projectOption(),
         ...(options.resolveCredentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.

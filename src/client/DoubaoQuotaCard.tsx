@@ -68,8 +68,29 @@ import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
  */
 const POLL_INTERVAL_MS = 90 * 1000
 
-/** How often the local clock ticks, so countdowns move without any request. */
-const TICK_MS = 1000
+/**
+ * Whether this poll may spend an upstream request, or only read the host cache.
+ *
+ * `force` bypasses the host's five-minute quota cache, so a force per tick is a
+ * network round trip per tick, from every open settings pane. Automatic polls
+ * (the interval and the tab becoming visible again) read the cache instead: the
+ * route answers in single-digit milliseconds, the number is at most five
+ * minutes old -- the same freshness the card has always had between
+ * refreshes -- and the manual 刷新 button and the post-claim refresh still force.
+ */
+const AUTO_POLL_FORCES = false
+
+/**
+ * How often the local clock ticks, so countdowns move without any request.
+ *
+ * The card used to tick once a SECOND while `formatCountdown` only ever renders
+ * minutes (`<1m` below one) — so 59 of every 60 re-renders changed nothing,
+ * and each one re-rendered the whole settings pane: quota bars, the stats
+ * block and a checklist of every discovered model. Thirty seconds is finer than
+ * the text it drives, which makes the display identical at a 30th of the
+ * renders.
+ */
+const TICK_MS = 30_000
 
 /**
  * Props the slot delivers.
@@ -442,14 +463,14 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     void loadStats()
     const timer = setInterval(() => {
       if (!hidden()) {
-        void loadQuota(true)
+        void loadQuota(AUTO_POLL_FORCES)
         void loadStats()
       }
     }, POLL_INTERVAL_MS)
     // Returning to the tab is exactly when the number is most likely stale.
     const onVisible = (): void => {
       if (!hidden()) {
-        void loadQuota(true)
+        void loadQuota(AUTO_POLL_FORCES)
         void loadStats()
       }
     }
