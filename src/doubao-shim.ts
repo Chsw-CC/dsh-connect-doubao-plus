@@ -73,7 +73,7 @@ import {
   type DoubaoModelInfo,
   type DoubaoSkillName,
 } from './doubao-catalog.ts'
-import { isDiscoveredTaskModel, peekModels } from './doubao-discovery.ts'
+import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayEnabled } from './doubao-browser-relay.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -361,6 +361,8 @@ export function requestOptions(
     // (or was just invalidated); the last menu dump still knows this model is
     // task-mode, and losing that flag would send it down the ordinary-chat path.
     || (parsed.model !== undefined && isDiscoveredTaskModel(parsed.model))
+    // Cold process, no discovery yet: the persisted menu still knows the mode.
+    || (parsed.model !== undefined && isMenuTaskModel(parsed.model))
   const think = taskModel
     ? {}
     : {
