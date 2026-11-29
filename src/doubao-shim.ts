@@ -1392,6 +1392,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     const name = projectNameOn()
     if (name === undefined) return undefined
     if (resolvedProject !== undefined && resolvedProject.projectName === name) {
+      // Stale but usable: serve the cached id now and repair in the background,
+      // so a renamed/deleted project is picked up without dropping a turn.
+      if (Date.now() - resolvedProject.at >= PROJECT_NAME_TTL_MS) void resolveProjectBinding()
       return { projectId: resolvedProject.projectId, projectName: name }
     }
     void resolveProjectBinding()
