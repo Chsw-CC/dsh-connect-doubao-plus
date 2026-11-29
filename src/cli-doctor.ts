@@ -42,7 +42,7 @@ import {
   discoverDoubaoModels,
 } from './doubao-catalog.ts'
 import { doubaoQuotaView, DOUBAO_QUOTA_PATH } from './doubao-status.ts'
-import { discoverAllCachedModels, liveModels } from './doubao-discovery.ts'
+import { discoverAllCachedModels, liveModels, refreshDiscovery } from './doubao-discovery.ts'
 
 export type CheckStatus = 'ok' | 'fail' | 'skip'
 
@@ -247,15 +247,27 @@ export async function runDoctor(): Promise<DoctorReport> {
   // between "new Doubao models show up by themselves" and "they silently don't,
   // and nobody notices until a user asks where Pro went".
   const cached = discoverAllCachedModels()
-  const offered = liveModels()
+  // Read the live menu over HTTP before reporting. A browser-only install has no
+  // desktop cache at all, so `liveModels()` alone printed "读不到客户端缓存，回落
+  // 到内置清单（6 个）" while the account actually offered 19 models (DeepSeek,
+  // GLM, Kimi and Qwen included). A failed fetch keeps the cached-or-static view
+  // and never fails this check.
+  let offered = liveModels()
+  try {
+    offered = await refreshDiscovery()
+  } catch { /* offline: keep the cached/static view */ }
+  const thirdParty = offered.filter((model) => !DOUBAO_MODELS.some((known) => known.id === model.id))
+  const source = cached.length > 0 ? 'client-cache' : thirdParty.length > 0 ? 'http-discovery' : 'static-fallback'
   checks.push({
     name: 'models',
     status: offered.length > 0 ? 'ok' : 'fail',
     detail: cached.length > 0
-      ? `客户端缓存 ${cached.length} 个模型，开放 ${offered.length} 个（仅排除「即将下线」等不可用条目）`
-      : `读不到客户端缓存，回落到内置清单（${offered.length} 个）`,
+      ? `客户端缓存 ${cached.length} 个模型，开放 ${offered.length} 个（含第三方 ${thirdParty.length} 个）`
+      : source === 'http-discovery'
+        ? `在线发现 ${offered.length} 个模型（含第三方 ${thirdParty.length} 个）`
+        : `在线菜单不可用，回落到内置清单（${offered.length} 个）`,
     data: {
-      source: cached.length > 0 ? 'client-cache' : 'static-fallback',
+      source,
       cached: cached.map((entry) => `${entry.key}=${entry.name}${entry.taskOnly ? '[工作任务]' : ''}`),
       offered: offered.map((model) => `${model.id}=${model.name}`),
     },

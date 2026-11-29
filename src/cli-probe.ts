@@ -16,7 +16,8 @@
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 import { streamChat, probeAccount, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
-import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel } from './doubao-catalog.ts'
+import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId } from './doubao-catalog.ts'
+import { liveModels, refreshDiscovery } from './doubao-discovery.ts'
 
 interface Options {
   prompt: string
@@ -51,7 +52,10 @@ function parseArgs(argv: string[]): Options {
       process.stdout.write(
         'Usage: cli-probe [--prompt <text>] [--model <key>] [--thinking <low|mid|high>]\n' +
         '                 [--json] [--timeout <ms>]\n\n' +
-        `  --model      one of: ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
+        `  --model      any real model_item_key. Built-in keys:\n` +
+        `               ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
+        `               Third-party keys published by the live menu (person-…, e.g.\n` +
+        `               person-deepseek-v4-1-flash-261017) also work; \`doctor\` lists them all.\n` +
         '  --thinking   reasoning effort; default matches the desktop app\n',
       )
       process.exit(0)
@@ -134,7 +138,22 @@ async function main(): Promise<number> {
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs)
-  const requestedModel = findDoubaoModel(options.modelKey)
+  // Resolve against the live menu first: a third-party key such as
+  // person-deepseek-v4-1-flash-261017 has a published name there, and sending the
+  // raw key as `model_name` makes the request (and this event) report the id as
+  // the model's name.
+  // Read the live menu first (memoised for 10 min inside the process): the
+  // discovered third-party entries carry the name the menu published, and the
+  // request must not fall back to sending the raw key as `model_name`.
+  // Only a key the static catalog does NOT know needs the menu: refreshing costs
+  // one authenticated round-trip, and a built-in key already has its name.
+  let live = liveModels()
+  if (!isKnownModelId(options.modelKey)) {
+    try {
+      live = await refreshDiscovery()
+    } catch { /* offline: keep the cached/static view */ }
+  }
+  const requestedModel = findDoubaoModel(options.modelKey, live)
   const requestedLevel = findReasoningLevel(options.reasoningLevel)
   out(options.json
     ? {
