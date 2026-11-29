@@ -36,9 +36,10 @@
  *
  * @module dsh-connect-doubao-plus/discovery
  */
-import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { findDoubaoUserDataDir, loadDoubaoCredentials } from './doubao-auth.ts'
+import { homeDir } from './doubao-profile.ts'
 import { currentProfileOverride, listDoubaoProfiles } from './doubao-profile.ts'
 import {
   ACTION_BAR_BRIEF_LIST_ENDPOINT,
@@ -374,6 +375,73 @@ function parseMenuItems(items: unknown): DiscoveredEntry[] {
 }
 
 /** Parse Doubao's `POST /alice/slot/action_bar_v3/brief_list` JSON response. */
+/**
+ * Last good HTTP menu, kept on disk.
+ *
+ * The HTTP refresh costs one authenticated round-trip (measured 0.9–3 s on this
+ * machine) and it ran on every cold start — DSH restart, probe, doctor — even
+ * though the menu changes at most a few times a day. Persisting it makes a cold
+ * `liveModels()` answer the real 19-model list instead of the static 6, with no
+ * network at all; a forced refresh still bypasses it.
+ *
+ * Only ids, names and display metadata are stored: no cookie, no token.
+ */
+const HTTP_CACHE_FILENAME = 'doubao-models-http.json'
+
+export function httpCachePath(): string {
+  return join(homeDir(), '.dsh', HTTP_CACHE_FILENAME)
+}
+
+export interface HttpMenuCache {
+  entries: DiscoveredEntry[]
+  fetchedAt: number
+}
+
+/** The persisted menu, or undefined when absent, unreadable or older than the TTL. */
+export function readHttpCache(now = Date.now()): HttpMenuCache | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(httpCachePath(), 'utf8')) as { fetchedAt?: unknown; entries?: unknown }
+    if (typeof raw.fetchedAt !== 'number' || !Number.isFinite(raw.fetchedAt)) return undefined
+    // A clock that went backwards must not resurrect an old menu forever.
+    if (now - raw.fetchedAt >= DISCOVERY_TTL_MS || raw.fetchedAt - now > 60_000) return undefined
+    if (!Array.isArray(raw.entries)) return undefined
+    const entries: DiscoveredEntry[] = []
+    for (const item of raw.entries as Array<Partial<DiscoveredEntry>>) {
+      if (typeof item?.key !== 'string' || typeof item?.name !== 'string') continue
+      if (!/^[\w-]+$/.test(item.key) || item.name.trim() === '') continue
+      entries.push({
+        key: item.key,
+        name: item.name,
+        taskOnly: item.taskOnly === true,
+        ...(typeof item.mode === 'string' ? { mode: item.mode } : {}),
+        ...(item.rate !== undefined && typeof item.rate.text === 'string'
+          ? { rate: { text: item.rate.text, kind: item.rate.kind === 'promo' ? 'promo' as const : 'ratio' as const } }
+          : {}),
+        ...(Array.isArray(item.reasoningOptions)
+          ? {
+              reasoningOptions: item.reasoningOptions
+                .filter((option): option is { level: number; name: string } =>
+                  typeof option?.level === 'number' && typeof option?.name === 'string')
+                .map((option) => ({ level: option.level, name: option.name })),
+            }
+          : {}),
+      })
+    }
+    return entries.length > 0 ? { entries, fetchedAt: raw.fetchedAt } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Best-effort write: a read-only home must never break model discovery. */
+export function writeHttpCache(entries: readonly DiscoveredEntry[], now = Date.now()): void {
+  if (entries.length === 0) return
+  try {
+    mkdirSync(dirname(httpCachePath()), { recursive: true })
+    writeFileSync(httpCachePath(), JSON.stringify({ fetchedAt: now, entries }), { mode: 0o600 })
+  } catch { /* the in-memory list still works */ }
+}
+
 export function parseBriefListResponse(payload: unknown): DiscoveredEntry[] {
   const entries = (payload as {
     data?: {
@@ -497,6 +565,16 @@ export function discoverAllCachedModels(): DiscoveredEntry[] {
  * without a plugin release.
  */
 export function discoverModels(now = Date.now()): DoubaoModelInfo[] | undefined {
+  // Cold, synchronous callers (picker open, adapter rebuild right after a
+  // restart) get the persisted menu instead of the static 6, without waiting on
+  // a round-trip. The periodic refresh replaces it when the TTL runs out.
+  if (httpEntries === undefined) {
+    const cached = readHttpCache(now)
+    if (cached !== undefined) {
+      httpEntries = cached.entries
+      httpFetchedAt = cached.fetchedAt
+    }
+  }
   const all = discoverAllCachedModels()
   const unavailableIds = new Set(DOUBAO_UNAVAILABLE_MODELS.map((m) => m.id))
   const usable = all.filter(
@@ -621,6 +699,17 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
     return inFlightRefresh
   }
   const run = (async (): Promise<DoubaoModelInfo[]> => {
+    // A menu fetched seconds ago in another process is just as good as one
+    // fetched here; only a forced refresh (the card's 刷新) skips the disk.
+    if (!options.force && httpEntries === undefined) {
+      const cached = readHttpCache(now)
+      if (cached !== undefined) {
+        httpEntries = cached.entries
+        httpFetchedAt = cached.fetchedAt
+        memo = undefined
+        return liveModels(now)
+      }
+    }
     const credentials = loadDoubaoCredentials()
     if (credentials.ok) {
       try {
@@ -638,6 +727,7 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
           if (parsed.length > 0) {
             httpEntries = parsed
             httpFetchedAt = options.now ?? Date.now()
+            writeHttpCache(parsed, httpFetchedAt)
             memo = undefined
           }
         }
