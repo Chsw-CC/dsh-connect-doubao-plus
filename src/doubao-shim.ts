@@ -53,6 +53,7 @@ import {
 import {
   chat,
   assembleReplyText,
+  ensureProject,
   stopGeneration,
   DoubaoUpstreamError,
   classifyDoubaoFailure,
@@ -61,6 +62,7 @@ import {
   isRetryableFailure,
   type ChatRequestOptions,
   type DoubaoErrorKind,
+  type ProjectBinding,
   type DoubaoImage,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
@@ -907,6 +909,19 @@ export interface DoubaoShimOptions {
    * setting without restarting the host.
    */
   toolEmulation?: () => boolean
+  /**
+   * 豆包「项目」id：新会话在 ACK 拿到 conversation_id 后自动归档进去。
+   *
+   * Read per request (live setting); returning `undefined` disables archiving.
+   */
+  projectId?: () => string | undefined
+  /**
+   * 豆包「项目」名称：`projectId` 未配置时按名字解析（找不到就建）。
+   *
+   * Read per request; resolved ids are cached per process for
+   * {@link PROJECT_NAME_TTL_MS} so归档不会每轮都多打一次 list/create。
+   */
+  projectName?: () => string | undefined
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
 }
@@ -1298,6 +1313,103 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
   const emulationOn = options.toolEmulation ?? (() => true)
+
+  /** 项目落点；未配置时返回 undefined，整套逻辑直接短路。 */
+  const projectTargetOn = options.projectId ?? (() => undefined)
+  /** 只配了名字时的解析来源；与 projectId 互斥，id 优先。 */
+  const projectNameOn = options.projectName ?? (() => undefined)
+
+  /**
+   * How long a name→id resolution is trusted.
+   *
+   * The list call costs one round trip; doing it per turn would put a项目请求 in
+   * front of every reply. Ten minutes is long enough to cover a work session and
+   * short enough that a project renamed/deleted in the Doubao UI repairs itself.
+   */
+  const PROJECT_NAME_TTL_MS = 10 * 60_000
+  let resolvedProject: { projectName: string; projectId: string; at: number } | undefined
+  /** One in-flight resolution per name, so concurrent turns do not create twice. */
+  let resolving: { name: string; promise: Promise<ProjectBinding | undefined> } | undefined
+
+  /**
+   * Resolve the project a NEW conversation must be born in.
+   *
+   * A configured id wins (no guessing, no network). Only a bare name needs a
+   * lookup — and creates the project on first use, so "配置即生效".
+   * Never throws: a failed resolution means this turn simply starts outside a
+   * project, which is visible in the UI, not a reason to fail the reply.
+   */
+  const resolveProjectBinding = async (): Promise<ProjectBinding | undefined> => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
+    }
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.projectName === name && Date.now() - resolvedProject.at < PROJECT_NAME_TTL_MS) {
+      return { projectId: resolvedProject.projectId, projectName: name }
+    }
+    if (resolving !== undefined && resolving.name === name) return await resolving.promise
+    let credentials: DoubaoCredentials
+    try {
+      credentials = resolveCredentials()
+    } catch {
+      return undefined
+    }
+    if (!credentials.ok) return undefined
+    const promise = ensureProject(credentials, name)
+      .then(({ project }) => {
+        resolvedProject = { projectName: name, projectId: project.projectId, at: Date.now() }
+        return { projectId: project.projectId, projectName: name }
+      })
+      .catch((error: unknown) => {
+        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+          process.stderr.write(`[project] 解析项目「${name}」失败: ${String(error)}\n`)
+        }
+        return undefined
+      })
+      .finally(() => {
+        if (resolving?.promise === promise) resolving = undefined
+      })
+    resolving = { name, promise }
+    return await promise
+  }
+
+  /**
+   * Synchronous view for a turn that is about to start.
+   *
+   * A configured id is always ready. A name-only setup is pre-resolved at
+   * startup; if the very first turn beats that round trip, it starts outside the
+   * project instead of blocking the reply — the next turn lands correctly.
+   */
+  const currentProjectBinding = (): ProjectBinding | undefined => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
+    }
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.projectName === name) {
+      // Stale but usable: serve the cached id now and repair in the background,
+      // so a renamed/deleted project is picked up without dropping a turn.
+      if (Date.now() - resolvedProject.at >= PROJECT_NAME_TTL_MS) void resolveProjectBinding()
+      return { projectId: resolvedProject.projectId, projectName: name }
+    }
+    void resolveProjectBinding()
+    return undefined
+  }
+
+  /** Spread into upstream request options: only new conversations carry it. */
+  const projectOption = (): { project?: ProjectBinding } => {
+    const binding = currentProjectBinding()
+    return binding === undefined ? {} : { project: binding }
+  }
+
+  // Warm a name-only project before the host's first turn arrives: the id
+  // path is instant, so this is a no-op unless a bare name is configured.
+  void resolveProjectBinding()
 
   // Per-process shared secret. In memory only; pi-ai sends it as
   // `Authorization: Bearer`, the shim validates it, and it is never
@@ -2035,6 +2147,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const upstreamOptions = {
         ...selectedOptions,
+        ...projectOption(),
         ...(options.resolveCredentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.

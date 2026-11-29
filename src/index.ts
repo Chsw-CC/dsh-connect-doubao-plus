@@ -38,7 +38,7 @@ import {
   discoverDoubaoModels,
   enabledModelsOf,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
@@ -224,7 +224,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '' }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -252,6 +252,24 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   // resolver — so the override has to be installed here, not lazily.
   setProfileOverride(profileDirOf(current))
 
+  // 把「宿主配置里写的项目」补进插件自己的设置文件。
+  //
+  // 两个来源都合法：用户可以在 profile 的 cordis.patch.yml 里配置（不必碰
+  // ~/.dsh），也可以走插件设置卡。但 doctor / probe 这类独立进程只读插件
+  // 文件——只配在宿主里时它们会误报「未配置」。这里做一次单向补齐（文件为
+  // 空才写），文件里的值永远不会被宿主覆盖。
+  try {
+    const stored = readStoredSettings()
+    if (typeof stored.projectId !== 'string' || stored.projectId === '') {
+      const configuredId = projectIdOf(current)
+      if (configuredId !== undefined) writeStoredSetting('projectId', configuredId)
+    }
+    if (typeof stored.projectName !== 'string' || stored.projectName === '') {
+      const configuredName = projectNameOf(current)
+      if (configuredName !== undefined) writeStoredSetting('projectName', configuredName)
+    }
+  } catch { /* 设置文件不可写也不影响服务：归档仍按 current 里的配置走 */ }
+
   let notifyAdapters = (): void => {}
 
   const stats = new DoubaoStatsTracker()
@@ -260,6 +278,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     shim = createDoubaoShim({
       // Read live so a settings change takes effect without a host restart.
       toolEmulation: () => toolEmulationOf(current),
+      // 新会话自动归档到配置的豆包「项目」；留空则不归档。
+      projectId: () => projectIdOf(current),
+      // 只填名字也能归档：先按名字查账号里的项目，没有就建一个。
+      projectName: () => projectNameOf(current),
       stats,
     })
     let invalidateAdapter: (() => void) | undefined
