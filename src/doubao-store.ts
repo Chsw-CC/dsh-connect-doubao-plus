@@ -29,7 +29,7 @@
  *
  * @module dsh-connect-doubao-plus/store
  */
-import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
+import { chmodSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
 import { mkdirSync } from 'node:fs'
 import { homeDir } from './doubao-profile.ts'
 import { dirname, join } from 'node:path'
@@ -191,6 +191,9 @@ export function writeStoredSetting(
   try {
     writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
     renameSync(temp, path)
+    // 设置里有 profileDir（本机路径）与项目 id：和凭据缓存同级的 0600，别用
+    // rename 继承来的默认 0644。Windows 上 POSIX 位无意义，失败就算了。
+    try { chmodSync(path, 0o600) } catch { /* Windows / 只读挂载 */ }
   } catch (error: unknown) {
     // A leftover temp file would accumulate on every failed save.
     try { unlinkSync(temp) } catch { /* already gone */ }
