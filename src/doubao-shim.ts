@@ -53,7 +53,6 @@ import {
 import {
   chat,
   assembleReplyText,
-  moveConversationToProject,
   ensureProject,
   stopGeneration,
   DoubaoUpstreamError,
@@ -63,6 +62,7 @@ import {
   isRetryableFailure,
   type ChatRequestOptions,
   type DoubaoErrorKind,
+  type ProjectBinding,
   type DoubaoImage,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
@@ -1314,7 +1314,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
   const emulationOn = options.toolEmulation ?? (() => true)
 
-  /** 项目归档落点；未配置时返回 undefined，整套逻辑直接短路。 */
+  /** 项目落点；未配置时返回 undefined，整套逻辑直接短路。 */
   const projectTargetOn = options.projectId ?? (() => undefined)
   /** 只配了名字时的解析来源；与 projectId 互斥，id 优先。 */
   const projectNameOn = options.projectName ?? (() => undefined)
@@ -1327,24 +1327,28 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * short enough that a project renamed/deleted in the Doubao UI repairs itself.
    */
   const PROJECT_NAME_TTL_MS = 10 * 60_000
-  let resolvedProject: { name: string; projectId: string; at: number } | undefined
+  let resolvedProject: { projectName: string; projectId: string; at: number } | undefined
   /** One in-flight resolution per name, so concurrent turns do not create twice. */
-  let resolving: { name: string; promise: Promise<string | undefined> } | undefined
+  let resolving: { name: string; promise: Promise<ProjectBinding | undefined> } | undefined
 
   /**
-   * Resolve the archive target: a configured id wins, otherwise look the name up
-   * (creating the project on first use).
+   * Resolve the project a NEW conversation must be born in.
    *
-   * Never throws —归档 is housekeeping, and the caller treats `undefined` as
-   * "nothing to do this turn".
+   * A configured id wins (no guessing, no network). Only a bare name needs a
+   * lookup — and creates the project on first use, so "配置即生效".
+   * Never throws: a failed resolution means this turn simply starts outside a
+   * project, which is visible in the UI, not a reason to fail the reply.
    */
-  const resolveProjectTarget = async (): Promise<string | undefined> => {
+  const resolveProjectBinding = async (): Promise<ProjectBinding | undefined> => {
     const fixed = projectTargetOn()
-    if (fixed !== undefined) return fixed
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
+    }
     const name = projectNameOn()
     if (name === undefined) return undefined
-    if (resolvedProject !== undefined && resolvedProject.name === name && Date.now() - resolvedProject.at < PROJECT_NAME_TTL_MS) {
-      return resolvedProject.projectId
+    if (resolvedProject !== undefined && resolvedProject.projectName === name && Date.now() - resolvedProject.at < PROJECT_NAME_TTL_MS) {
+      return { projectId: resolvedProject.projectId, projectName: name }
     }
     if (resolving !== undefined && resolving.name === name) return await resolving.promise
     let credentials: DoubaoCredentials
@@ -1356,8 +1360,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     if (!credentials.ok) return undefined
     const promise = ensureProject(credentials, name)
       .then(({ project }) => {
-        resolvedProject = { name, projectId: project.projectId, at: Date.now() }
-        return project.projectId
+        resolvedProject = { projectName: name, projectId: project.projectId, at: Date.now() }
+        return { projectId: project.projectId, projectName: name }
       })
       .catch((error: unknown) => {
         if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
@@ -1373,38 +1377,36 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   }
 
   /**
-   * File a freshly-created conversation into the configured project.
+   * Synchronous view for a turn that is about to start.
    *
-   * Fire-and-forget: 会话已经建好、回复照常返回，归档失败只影响「项目」侧栏
-   * 的归类，不能把一整轮成功对话标成失败。成功过的 (project, conversation)
-   * 由 `moveConversationToProject` 去重，续聊也不重复归档。
+   * A configured id is always ready. A name-only setup is pre-resolved at
+   * startup; if the very first turn beats that round trip, it starts outside the
+   * project instead of blocking the reply — the next turn lands correctly.
    */
-  const archiveConversation = (
-    conversationId: string | undefined,
-    isContinuation: boolean,
-    projectId: string | undefined = projectTargetOn(),
-  ): void => {
-    if (conversationId === undefined || isContinuation) return
-    if (projectId === undefined && projectNameOn() === undefined) return
-    let credentials: DoubaoCredentials
-    try {
-      credentials = resolveCredentials()
-    } catch {
-      return
+  const currentProjectBinding = (): ProjectBinding | undefined => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) {
+      const hint = projectNameOn()
+      return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
     }
-    if (!credentials.ok) return
-    const target = projectId === undefined ? resolveProjectTarget() : Promise.resolve(projectId)
-    void target
-      .then(async (resolved) => {
-        if (resolved === undefined) return
-        await moveConversationToProject(credentials, conversationId, resolved)
-      })
-      .catch((error: unknown) => {
-        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
-          process.stderr.write(`[project] 归档 ${conversationId} 失败: ${String(error)}\n`)
-        }
-      })
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.projectName === name) {
+      return { projectId: resolvedProject.projectId, projectName: name }
+    }
+    void resolveProjectBinding()
+    return undefined
   }
+
+  /** Spread into upstream request options: only new conversations carry it. */
+  const projectOption = (): { project?: ProjectBinding } => {
+    const binding = currentProjectBinding()
+    return binding === undefined ? {} : { project: binding }
+  }
+
+  // Warm a name-only project before the host's first turn arrives: the id
+  // path is instant, so this is a no-op unless a bare name is configured.
+  void resolveProjectBinding()
 
   // Per-process shared secret. In memory only; pi-ai sends it as
   // `Authorization: Bearer`, the shim validates it, and it is never
@@ -1755,11 +1757,6 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
           turnAccepted = true
           flushEmulatedText()
-        }
-        // 新会话已建好：归档到配置的「项目」。续聊不重复归档，
-        // (project, conversation) 的成功记录由上游去重。
-        if (ids.conversationId !== undefined && !accounting.isContinuationTurn) {
-          archiveConversation(ids.conversationId, false)
         }
       },
     }
@@ -2147,6 +2144,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const upstreamOptions = {
         ...selectedOptions,
+        ...projectOption(),
         ...(options.resolveCredentials !== undefined ? { credentials } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
@@ -2219,8 +2217,6 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         }
         const completedAt = Date.now()
         remember(result.conversationId)
-        // 非流式路径没有 SSE_ACK 回调，会话 id 只在结果里：同样归档一次。
-        archiveConversation(result.conversationId, isContinuationTurn)
         // Same contract as the streaming path: the fence is parsed out of the
         // visible text and becomes tool_calls, never prose the user must read.
         const emulated = emulate

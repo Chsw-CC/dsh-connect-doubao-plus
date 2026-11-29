@@ -33,7 +33,7 @@
 - **模型目录自动发现** —— 读 `Default/Preferences` 里的菜单缓存，按 `model_item_key` 路由；对话模型与「工作任务」模型（走会员付费额度）分开标注，选任务模型即自动切换完整请求形态。设置卡里的勾选是**唯一依据**：没勾的模型（包括豆包新上线、从菜单里刚发现的 `person-*`）不会出现在下拉框里；「全不选」是真正的空选择器，从未保存过才服务整份目录。
 - **思考链与思考档位** —— 思考过程逐字透传；档位阶梯来自菜单 `reasoning_effort_config`，逐模型不同，实测值 3 / 4 / 5，更高档仅见菜单声明。深度思考默认开启，`DSH_DOUBAO_DEEP_THINK=0` 可关。
 - **Seedream 生图** —— 端到端打通；图片流式落盘，单图 24 MB、单轮 8 张上限；超限保留远程 URL，不落盘。
-- **项目归档** —— 新会话建好后自动移进豆包「项目」（`/im/project/move_conversation`），「最近」栏只留用户自己的对话。只填项目**名字**也能用：插件先在账号里按名字查，没有就用 `/im/project/create` 建一个，再归档；填了 id 则以 id 为准。名字解析结果进程内缓存 10 分钟，不在每轮对话前多打一次请求。
+- **项目归档** —— 新会话**直接创建**在豆包「项目」里（建会话请求带 `option.conversation_init_option.project_id`），「最近」栏只留用户自己的对话。事后调用 `/im/project/move_conversation` 会被服务端以 `712017004` 拒绝，所以归属只能建会话时一次确定。只填项目**名字**也能用：插件先在账号里按名字查，没有就用 `/im/project/create` 建一个，再把会话建进去；填了 id 则以 id 为准。名字解析结果进程内缓存 10 分钟，不在每轮对话前多打一次请求。
 - **额度看板与签到** —— 顶部「可用额度」汇总剩余合计，下面分月度与赠送双窗口、各自倒计时；「天天领额度」一键领取（+200/天），可选每天自动签到（默认关闭，按北京时间日界）。
 - **工具模拟（默认开启）** —— OpenAI `tools` → `doubao-tool` 围栏 → `tool_calls`，让豆包驱动 DSH 本地工具；解析只接受本次请求真正声明的工具，工作区权限与实际执行仍在 Harness 一侧；`toolEmulation: false` 可关。
 - **网页身份随登录抓取** —— 扫码成功的同一个窗口里顺手记下 `User-Agent` / `Referer` / `sec-ch-ua` 与 query（`aid`、`device_id` …），写入 `~/.dsh/doubao-browser-fingerprint.json`；之后直连用同一套身份，避免「网页 cookie + 桌面端伪装」触发 `710022004`。老用户可 `doctor --fingerprint` 补一次。
@@ -406,27 +406,32 @@ dsh-connect-doubao-plus-probe --prompt "hi" --model 5 --thinking high --json
 --prompt <text>              提示词（默认 "hi"）
 --model <key>                模型 id，见上表
 --thinking <low|mid|high>    推理强度
---project <id>               本轮新会话归档到该项目（等价 DSH_DOUBAO_PROJECT_ID）
---project-name <name>        按项目名归档，找不到就新建（等价 DSH_DOUBAO_PROJECT_NAME）
+--project <id>               本轮新会话直接建在该项目内（等价 DSH_DOUBAO_PROJECT_ID）
+--project-name <name>        按项目名解析，找不到就新建（等价 DSH_DOUBAO_PROJECT_NAME）
 --json                       输出 JSON
 --timeout <ms>               超时（默认 120000）
 ```
 
 ### 项目归档
 
-豆包的会话与项目是**服务端关联**，聊天请求本身不带项目字段：官方网页在会话建立后调一次
-`/im/project/move_conversation`（cmd 4603）把它移进项目。插件在拿到 `conversation_id` 的
-那一刻做同样的事，所以归档不影响首字延迟（fire-and-forget，失败只写日志）。
+豆包的会话归属只能**建会话时**确定：新建会话的 `/chat/completion` 请求在
+`option.conversation_init_option.project_id` 里带项目 id，并重复在
+`ext.general_task_param.task_input_json.project_context`。事后调用
+`/im/project/move_conversation`（cmd 4603）会被服务端以 `712017004`（违反约束条件）
+拒绝——2026-11-29 实测。因此插件在**发起新会话前**就解析好项目，把 `project_id` 带进请求体；
+归档不再是 fire-and-forget，也不影响首字延迟。项目会话按「工作任务」形态发出
+（`agent_mode 1` / `mode_id "3"`），与官方网页一致。
 
 两种配置，id 优先：
 
 | 配置 | 行为 |
 | --- | --- |
-| `projectId` / `DSH_DOUBAO_PROJECT_ID` | 直接归档到该 id；id 不在账号里则 doctor 报 fail |
-| `projectName` / `DSH_DOUBAO_PROJECT_NAME` | 按名字查（cmd 4605），查不到就建（cmd 4600），再归档 |
+| `projectId` / `DSH_DOUBAO_PROJECT_ID` | 直接使用该 id；id 不在账号里则 doctor 报 fail |
+| `projectName` / `DSH_DOUBAO_PROJECT_NAME` | 按名字查（cmd 4605），查不到就建（cmd 4600），再建会话 |
 | 都不填 | 完全不碰项目，新会话留在「最近」 |
 
-设置文件在 `~/.dsh/dsh-connect-doubao.settings.json`（0600），也可以用探针验证一轮：
+设置文件在 `~/.dsh/dsh-connect-doubao.settings.json`（0600），也可以用探针验证一轮：探针会在
+回合前后各查一次项目会话数，只有计数真的 +1 才输出「已在项目内」：
 
 ```bash
 dsh-connect-doubao-plus-probe --prompt "hi" --project-name dsh-connect-doubao-plus

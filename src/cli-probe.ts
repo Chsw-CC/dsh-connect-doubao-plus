@@ -14,7 +14,9 @@
  * Credentials are read into memory only and are never printed.
  */
 import { loadDoubaoCredentials } from './doubao-auth.ts'
-import { streamChat, probeAccount, moveConversationToProject, listProjects, ensureProject, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { streamChat, probeAccount, listProjects, ensureProject, DoubaoUpstreamError, type ProjectBinding } from './doubao-upstream.ts'
+import { readStoredSettings } from './doubao-store.ts'
+import { projectIdOf, projectNameOf } from './doubao-config.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
 import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId, isTaskModel } from './doubao-catalog.ts'
 import { liveModels, refreshDiscovery } from './doubao-discovery.ts'
@@ -29,7 +31,7 @@ interface Options {
   modelKey?: string | undefined
   /** Reasoning level id. */
   reasoningLevel?: string | undefined
-  /** 豆包「项目」id：本回合新建的会话归档进去。 */
+  /** 豆包「项目」id：本回合新建的会话直接建在这个项目里。 */
   projectId?: string | undefined
   /** 豆包「项目」名称：按名字查找，找不到就新建。 */
   projectName?: string | undefined
@@ -58,7 +60,7 @@ function parseArgs(argv: string[]): Options {
       process.stdout.write(
         'Usage: cli-probe [--prompt <text>] [--model <key>] [--thinking <low|mid|high>]\n' +
         '                 [--project <id>] [--project-name <name>] [--json] [--timeout <ms>]\n\n' +
-        '  --project       豆包「项目」id：新会话归档进去（默认读 DSH_DOUBAO_PROJECT_ID）\n' +
+        '  --project       豆包「项目」id：新会话直接建在该项目内（默认读 DSH_DOUBAO_PROJECT_ID）\n' +
         '  --project-name  豆包「项目」名称：按名字查找，找不到就新建（默认读 DSH_DOUBAO_PROJECT_NAME）\n' +
         `  --model      any real model_item_key. Built-in keys:\n` +
         `               ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
@@ -177,12 +179,40 @@ async function main(): Promise<number> {
       }
     : `requesting: model=${requestedModel.id} (${requestedModel.name})  task=${taskMode ? '工作' : '对话'}  thinking=${requestedLevel.name}${requestedLevel.verified ? '' : ' [unverified]'}`)
 
+  // 「项目」：会话必须“出生”在项目里才有归属（事后 move 会被 712017004 拒绝）。
+  // 目标 id 优先；只配名字时先查/建，再把 project_id 带进建会话的请求体。
+  const stored = readStoredSettings()
+  const projectId = (options.projectId ?? process.env.DSH_DOUBAO_PROJECT_ID ?? projectIdOf(stored) ?? '').trim()
+  const projectName = (options.projectName ?? process.env.DSH_DOUBAO_PROJECT_NAME ?? projectNameOf(stored) ?? '').trim()
+  let projectBinding: ProjectBinding | undefined
+  let projectCreated = false
+  let projectBefore: number | null = null
+  if (projectId !== '' || projectName !== '') {
+    try {
+      if (projectId !== '') {
+        const projects = await listProjects(credentials)
+        const target = projects.find((project) => project.projectId === projectId)
+        if (target === undefined) throw new Error(`项目 ${projectId} 不在账号的项目列表中`)
+        projectBefore = target.conversationCount
+        projectBinding = { projectId, projectName: target.name }
+      } else {
+        const ensured = await ensureProject(credentials, projectName)
+        projectBefore = ensured.project.conversationCount
+        projectCreated = ensured.created
+        projectBinding = { projectId: ensured.project.projectId, projectName: ensured.project.name }
+      }
+    } catch (error) {
+      process.stderr.write(`project resolve failed: ${(error as Error).message}\n`)
+    }
+  }
+
   try {
     const result = await streamChat(options.prompt, {
       // Spread rather than assign: with exactOptionalPropertyTypes an explicit
       // `undefined` is not the same as omitting the key.
       ...options.modelKey === undefined ? {} : { modelKey: options.modelKey },
       ...taskMode ? { taskMode: true } : {},
+      ...projectBinding === undefined ? {} : { project: projectBinding },
       ...options.reasoningLevel === undefined
         ? {}
         : { reasoningLevel: options.reasoningLevel as 'low' | 'mid' | 'high' },
@@ -195,33 +225,35 @@ async function main(): Promise<number> {
       },
     })
 
-    // 「项目」归档：探针新建的会话按 --project / DSH_DOUBAO_PROJECT_ID 移入项目。
-    // 先核对项目存在，再发起归档；归档失败只降级为提示，不把一个成功的回合判失败。
-    const projectId = (options.projectId ?? process.env.DSH_DOUBAO_PROJECT_ID ?? '').trim()
-    const projectName = (options.projectName ?? process.env.DSH_DOUBAO_PROJECT_NAME ?? '').trim()
-    let projectRow: { projectId: string; name: string | null; archived: boolean; created?: boolean } | null = null
-    if ((projectId !== '' || projectName !== '') && result.conversationId !== undefined) {
-      try {
-        // id 优先：明确的 id 不做任何猜测；只给名字时才走「查—没有就建」。
-        let targetId = projectId
-        let targetName: string | null = null
-        let created = false
-        if (targetId === '') {
-          const ensured = await ensureProject(credentials, projectName)
-          targetId = ensured.project.projectId
-          targetName = ensured.project.name
-          created = ensured.created
-        } else {
-          const projects = await listProjects(credentials)
-          const target = projects.find((project) => project.projectId === targetId)
-          if (target === undefined) throw new Error(`项目 ${targetId} 不在账号的项目列表中`)
-          targetName = target.name
+    // 核实会话真的落在项目里：项目自身的会话计数必须比建会话前 +1。
+    // 计数读不到时保留 null，不把“没查着”说成“成功”。
+    let projectRow: {
+      projectId: string
+      name: string | null
+      created?: boolean
+      before: number | null
+      after: number | null
+      archived: boolean | null
+    } | null = projectBinding === undefined
+      ? null
+      : {
+          projectId: projectBinding.projectId,
+          name: projectBinding.projectName ?? null,
+          created: projectCreated,
+          before: projectBefore,
+          after: null,
+          archived: null,
         }
-        await moveConversationToProject(credentials, result.conversationId, targetId)
-        projectRow = { projectId: targetId, name: targetName, archived: true, created }
+    if (projectBinding !== undefined && result.conversationId !== undefined) {
+      try {
+        const after = await listProjects(credentials)
+        const row = after.find((project) => project.projectId === projectBinding.projectId)
+        if (projectRow !== null && row !== undefined) {
+          projectRow.after = row.conversationCount
+          projectRow.archived = projectBefore === null ? null : row.conversationCount > projectBefore
+        }
       } catch (error) {
-        projectRow = { projectId, name: null, archived: false }
-        process.stderr.write(`project archive failed: ${(error as Error).message}\n`)
+        process.stderr.write(`project verify failed: ${(error as Error).message}\n`)
       }
     }
 
@@ -248,7 +280,7 @@ async function main(): Promise<number> {
           `server tag: ${result.model ?? 'not reported'}`,
           `thinking : ${result.thinking} (effort ${requestedLevel.level}${requestedLevel.verified ? '' : ', unverified'})`,
           `conversation: ${result.conversationId ?? 'not reported'}`,
-          `project  : ${projectRow === null ? '未配置' : `${projectRow.name ?? '?'} (${projectRow.projectId})${projectRow.created === true ? ' 新建' : ''} ${projectRow.archived ? '已归档' : '归档失败'}`}`,
+          `project  : ${projectRow === null ? '未配置' : `${projectRow.name ?? '?'} (${projectRow.projectId})${projectRow.created === true ? ' 新建' : ''} 会话 ${projectRow.before ?? '?'}→${projectRow.after ?? '?'} ${projectRow.archived === true ? '已在项目内' : projectRow.archived === false ? '未落进项目' : '未核实'}`}`,
           `reply    : ${result.text}`,
         ].join('\n'))
     return 0

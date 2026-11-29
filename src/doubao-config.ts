@@ -69,20 +69,20 @@ export interface DoubaoSettings {
    */
   autoCheckin: boolean
   /**
-   * 豆包「项目」id：新会话归档到这里。
+   * 豆包「项目」id：新会话直接创建在这个项目里。
    *
-   * 豆包的会话与项目是服务端关联，聊天请求本身不带项目字段；官方做法是会话
-   * 建立后调用 `/im/project/move_conversation` 把它移入项目。填了就是「自动
-   * 归档」，留空则完全不碰项目。`DSH_DOUBAO_PROJECT_ID` 可作为同等来源，方便
-   * 探针/脚本在不改设置文件时也能归档。
+   * 归属只能“出生即确定”：建会话的请求体带
+   * `option.conversation_init_option.project_id`；事后再 move 会被服务端以
+   * 712017004（违反约束条件）拒绝。填了即生效，留空则完全不碰项目。
+   * `DSH_DOUBAO_PROJECT_ID` 可作为同等来源，方便探针/脚本不改设置文件时使用。
    */
   projectId: string
   /**
-   * 豆包「项目」名称：按名字归档，id 由插件自己解析。
+   * 豆包「项目」名称：按名字解析 id，新会话直接建在该项目里。
    *
    * `projectId` 的 id 只能从浏览器会话里抠出来，换号/换设备就失效；名字是用户
-   * 在豆包侧栏里真正看得见的那个标识，所以允许只填名字：插件先按名字在账号里
-   * 查，查不到就用 `/im/project/create` 建一个，然后把会话移进去。两者都填时
+   * 在豆包侧栏里真正看得见的标识，所以允许只填名字：插件先按名字在账号里查，
+   * 查不到就用 `/im/project/create` 建一个，再把新会话建进去。两者都填时
    * `projectId` 优先（明确的 id 不做任何猜测）。
    */
   projectName: string
@@ -196,9 +196,9 @@ export const Config: z<DoubaoSettings & { enabledModelIds: string[] }> = z.objec
   profileDir: asVolatile(z.string().default(''))
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
   projectId: asVolatile(z.string().default(''))
-    .description('豆包「项目」id（纯数字）。填写后，插件创建的新会话会自动归档到该项目；留空则不归档。也可用环境变量 DSH_DOUBAO_PROJECT_ID 指定。'),
+    .description('豆包「项目」id（纯数字）。填写后，插件创建的新会话会直接建在该项目内；留空则不启用。也可用环境变量 DSH_DOUBAO_PROJECT_ID 指定。'),
   projectName: asVolatile(z.string().default(''))
-    .description('豆包「项目」名称（如 dsh-connect-doubao-plus）。只填名字时，插件会在账号里按名字查找，找不到就新建，然后把新会话归档进去；projectId 同时存在时以 id 为准。'),
+    .description('豆包「项目」名称（如 dsh-connect-doubao-plus）。只填名字时，插件会在账号里按名字查找，找不到就新建，然后把新会话直接建进去；projectId 同时存在时以 id 为准。'),
 })
 
 /**
