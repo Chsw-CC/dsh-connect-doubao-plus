@@ -252,6 +252,24 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   // resolver — so the override has to be installed here, not lazily.
   setProfileOverride(profileDirOf(current))
 
+  // 把「宿主配置里写的项目」补进插件自己的设置文件。
+  //
+  // 两个来源都合法：用户可以在 profile 的 cordis.patch.yml 里配置（不必碰
+  // ~/.dsh），也可以走插件设置卡。但 doctor / probe 这类独立进程只读插件
+  // 文件——只配在宿主里时它们会误报「未配置」。这里做一次单向补齐（文件为
+  // 空才写），文件里的值永远不会被宿主覆盖。
+  try {
+    const stored = readStoredSettings()
+    if (typeof stored.projectId !== 'string' || stored.projectId === '') {
+      const configuredId = projectIdOf(current)
+      if (configuredId !== undefined) writeStoredSetting('projectId', configuredId)
+    }
+    if (typeof stored.projectName !== 'string' || stored.projectName === '') {
+      const configuredName = projectNameOf(current)
+      if (configuredName !== undefined) writeStoredSetting('projectName', configuredName)
+    }
+  } catch { /* 设置文件不可写也不影响服务：归档仍按 current 里的配置走 */ }
+
   let notifyAdapters = (): void => {}
 
   const stats = new DoubaoStatsTracker()
