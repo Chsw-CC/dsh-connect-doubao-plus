@@ -2018,12 +2018,45 @@ export async function stopGeneration(
   }
 }
 
-async function consumeStream(
+export async function consumeStream(
   response: Response,
   callbacks?: StreamCallbacks,
 ): Promise<DoubaoChatResult> {
   const reader = response.body?.getReader()
   if (!reader) throw new DoubaoUpstreamError('Doubao returned an empty response body.')
+  /**
+   * Silence watchdogs.
+   *
+   * Measured 2026-11-29 on an otherwise healthy session: one short turn out of
+   * six sat 83 s before the first byte, and a long DeepSeek turn took 28 s to its
+   * first token. Without a deadline those sit on `reader.read()` forever —
+   * `fetch` has no receive timeout of its own, and a stalled socket never errors.
+   * Two budgets, both env-tunable, 0 disables the watchdog:
+   *   FIRST_EVENT   nothing at all has arrived yet (thinking/prefill is silent)
+   *   IDLE          frames arrived, then the stream went quiet
+   */
+  const firstEventMs = envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000)
+  const idleMs = envDuration('DSH_DOUBAO_IDLE_MS', 240_000)
+  let sawFrame = false
+  type Chunk = Awaited<ReturnType<typeof reader.read>>
+  const readChunk = async (): Promise<Chunk> => {
+    const budget = sawFrame ? idleMs : firstEventMs
+    if (budget <= 0) return await reader.read()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DoubaoUpstreamError(
+        `豆包 ${String(Math.round(budget / 1000))} 秒没有回传任何数据，已中止这一轮（网络中断或上游卡住）。`,
+        undefined,
+        true,
+        { kind: 'network' },
+      )), budget)
+    })
+    try {
+      return await Promise.race([reader.read(), deadline])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   const decoder = new TextDecoder()
   let buffer = ''
   const texts: string[] = []
@@ -2301,12 +2334,13 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
 
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await readChunk()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const { frames, rest } = parseFrames(buffer)
       buffer = rest
       for (const frame of frames) handle(frame)
+      if (frames.length > 0) sawFrame = true
       if (ended) break
     }
     // Flush the decoder and parse whatever trailing bytes are still buffered:

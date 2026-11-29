@@ -254,7 +254,8 @@ export async function runDoctor(): Promise<DoctorReport> {
   // and never fails this check.
   let offered = liveModels()
   try {
-    offered = await refreshDiscovery()
+    // A diagnostic must test the endpoint itself, not a menu cached seconds ago.
+    offered = await refreshDiscovery({ force: true })
   } catch { /* offline: keep the cached/static view */ }
   const thirdParty = offered.filter((model) => !DOUBAO_MODELS.some((known) => known.id === model.id))
   const source = cached.length > 0 ? 'client-cache' : thirdParty.length > 0 ? 'http-discovery' : 'static-fallback'
