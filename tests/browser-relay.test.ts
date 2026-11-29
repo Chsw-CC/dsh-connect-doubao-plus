@@ -102,4 +102,103 @@ describe('official browser relay', () => {
     expect(inserted).toBe('只发这一句')
     expect(response.headers.get('content-type')).toBe('text/event-stream')
   })
+
+  /**
+   * A relayed turn is returned as a live body, not a finished buffer: the old
+   * implementation resolved only after the terminal SSE event, so every relayed
+   * answer arrived as one blob at the end of a 14–18 s turn. Text the page has
+   * already produced must reach the caller while the turn is still open.
+   */
+  it('delivers the page body before the terminal event arrives', async () => {
+    const first = 'id: 1\nevent: SSE_HEARTBEAT\ndata: {}\n\n'
+    const last = 'id: 2\nevent: SSE_REPLY_END\ndata: {}\n\n'
+    let keyUps = 0
+    let reads = 0
+    let sawLast = false
+    let releaseLast: (() => void) | undefined
+    const gate = new Promise<void>(resolve => { releaseLast = resolve })
+
+    server = createServer((req, res) => {
+      if (req.url !== '/json/list') { res.writeHead(404); res.end(); return }
+      const address = server!.address()
+      const port = typeof address === 'object' && address !== null ? address.port : 0
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify([{
+        type: 'page',
+        url: 'https://www.doubao.com/chat/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/`,
+      }]))
+    })
+    wss = new WebSocketServer({ server })
+    wss.on('connection', socket => {
+      socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as {
+          id?: number
+          method?: string
+          params?: Record<string, unknown>
+        }
+        const id = message.id
+        if (id === undefined) return
+        if (message.method === 'Runtime.evaluate') {
+          socket.send(JSON.stringify({ id, result: { result: { value: true } } }))
+          return
+        }
+        if (message.method === 'Fetch.takeResponseBodyAsStream') {
+          socket.send(JSON.stringify({ id, result: { stream: 'stream-live' } }))
+          return
+        }
+        if (message.method === 'IO.read') {
+          reads += 1
+          if (reads === 1) {
+            // One frame, no eof: the turn is demonstrably still open.
+            socket.send(JSON.stringify({ id, result: { data: first, base64Encoded: false, eof: false } }))
+            return
+          }
+          void gate.then(() => {
+            sawLast = true
+            socket.send(JSON.stringify({ id, result: { data: last, base64Encoded: false, eof: true } }))
+          })
+          return
+        }
+        socket.send(JSON.stringify({ id, result: {} }))
+        if (message.method === 'Input.dispatchKeyEvent' && message.params?.type === 'keyUp') {
+          keyUps += 1
+          if (keyUps === 1) {
+            socket.send(JSON.stringify({
+              method: 'Fetch.requestPaused',
+              params: {
+                requestId: 'chat-live',
+                responseStatusCode: 200,
+                responseStatusText: 'OK',
+                responseHeaders: [{ name: 'content-type', value: 'text/event-stream' }],
+              },
+            }))
+          }
+        }
+      })
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+
+    const response = await browserRelayChat('只看第一帧', { port, timeoutMs: 5000 })
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    const firstRead = await reader.read()
+    expect(firstRead.done).toBe(false)
+    expect(decoder.decode(firstRead.value)).toBe(first)
+    // Proof of streaming: the terminal frame has not been served yet, so what
+    // just arrived came out of an open turn rather than a buffered one.
+    expect(reads).toBeGreaterThanOrEqual(1)
+    expect(sawLast).toBe(false)
+
+    releaseLast!()
+    let rest = ''
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done === true) break
+      rest += decoder.decode(chunk.value)
+    }
+    expect(rest).toBe(last)
+  }, 20_000)
 })
