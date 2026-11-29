@@ -1531,6 +1531,16 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     let pendingText = ''
     /** A fence opener has been seen: the rest belongs to the parser, not the client. */
     let fenceStarted = false
+    /**
+     * `SSE_ACK` has answered, i.e. the thread accepted this turn.
+     *
+     * Live prose is held until then: a stale continuation id is rejected with
+     * 710020202 BEFORE the ack, and the fallback re-issues the turn as a fresh
+     * conversation — which is only possible while the client has seen no text.
+     * An ack costs ~120 ms, so gating on it keeps the fallback intact without
+     * giving up the streaming.
+     */
+    let turnAccepted = false
 
     const emitContent = (text: string): void => {
       if (text === '') return
@@ -1545,6 +1555,17 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       sendChunk({ choices: [{ index: 0, delta: { content: out }, finish_reason: null }] })
     }
 
+    /** Release everything the fence rule considers safe right now. */
+    const flushEmulatedText = (): void => {
+      if (fenceStarted) return
+      const released = releaseText(pendingText)
+      emitContent(released.emit)
+      fenceStarted = released.fenced
+      // Held-back tail is what remains undecided; a fence owns everything after
+      // its opener, and reconciliation settles that at the end of the turn.
+      if (!fenceStarted) pendingText = released.rest
+    }
+
     /** Feed one upstream piece into the live path of an emulated turn. */
     const acceptEmulatedText = (delta: string, source: 'notify' | 'chunk' | undefined): void => {
       if (source === 'notify') notifyRaw += delta
@@ -1555,10 +1576,14 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
       liveRaw = raw
       if (fresh === '' || fenceStarted) return
-      const released = releaseText(pendingText + fresh)
-      emitContent(released.emit)
-      pendingText = released.rest
-      fenceStarted = released.fenced
+      pendingText += fresh
+      if (turnAccepted) {
+        flushEmulatedText()
+      } else {
+        // Still undecided on the thread: watch for a fence so a call never gets
+        // streamed as prose, but send nothing yet.
+        fenceStarted = releaseText(pendingText).fenced
+      }
     }
 
     // Turn identity published by SSE_ACK via callbacks.onTurnIds. The local
@@ -1616,6 +1641,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
         if (ids.questionId !== undefined) turnIds.questionId = ids.questionId
+        // The thread accepted the turn: prose held for the 710020202 fallback
+        // can go out now.
+        if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
+          turnAccepted = true
+          flushEmulatedText()
+        }
       },
     }
     let result
@@ -1680,7 +1711,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // after the fence. Sending `visible` wholesale would repeat what the
         // client has read.
         const remainder = unsentRemainder(parsedCalls.text, streamedText)
-        const tail = remainderSeparator(remainder, streamedText) + remainder
+        const tail = remainderSeparator(remainder, streamedText, fenceStarted) + remainder
         if (tail !== '') emitContent(tail)
         // An empty prose turn still needs a content chunk: a client that only
         // reads deltas would otherwise see nothing at all before the finish.

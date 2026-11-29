@@ -75,10 +75,12 @@ export function unsentRemainder(finalText: string, streamed: string): string {
 /**
  * 补发时是否需要先断开一行。
  *
- * 差额往往紧跟在围栏之后出现，原文本里的换行可能已经被围栏一起解析掉了；
- * 直接拼会粘成一句（「前言后记」）。已发文本本来就在行首时不加。
+ * 只有围栏真的被解析掉时才需要：围栏两侧的换行会随围栏一起消失，直接拼会把
+ * 「前言」和「后记」粘成一句。没有围栏时差额只是被扣住的尾巴，是同一句话的
+ * 续写，插入空行反而把正文拆成两段。
  */
-export function remainderSeparator(remainder: string, streamed: string): string {
+export function remainderSeparator(remainder: string, streamed: string, fenced: boolean): string {
+  if (!fenced) return ''
   if (remainder === '' || streamed === '') return ''
   if (/^\s/.test(remainder) || /\n$/.test(streamed)) return ''
   return '\n\n'

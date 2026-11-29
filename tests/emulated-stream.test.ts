@@ -86,17 +86,17 @@ describe('releaseText', () => {
 describe('unsentRemainder', () => {
   it('returns the whole text when nothing was streamed', () => {
     expect(unsentRemainder('完整回答', '')).toBe('完整回答')
-    expect(remainderSeparator('完整回答', '')).toBe('')
+    expect(remainderSeparator('完整回答', '', false)).toBe('')
   })
 
   it('sends only the difference after live streaming', () => {
     expect(unsentRemainder('前言\n\n后记', '前言\n\n')).toBe('后记')
-    expect(remainderSeparator('后记', '前言\n\n')).toBe('')
+    expect(remainderSeparator('后记', '前言\n\n', true)).toBe('')
   })
 
   it('adds a break when the fence swallowed the newline', () => {
     expect(unsentRemainder('前言后记', '前言')).toBe('后记')
-    expect(remainderSeparator('后记', '前言')).toBe('\n\n')
+    expect(remainderSeparator('后记', '前言', true)).toBe('\n\n')
   })
 
   it('drops the tail trim instead of repeating text', () => {
@@ -279,4 +279,97 @@ describe('emulated turns stream their prose', () => {
       .join('')
     expect(content).toBe(' ')
   })
+
+  /**
+   * A continuation rejected as 710020202 is re-issued as a fresh conversation,
+   * which is only safe while the client has seen no text. Live prose is therefore
+   * gated on SSE_ACK (~120 ms): a rejected thread answers before the ack, and the
+   * fallback keeps working; an accepted one starts streaming right after it.
+   */
+  it('holds prose until the thread acknowledges the turn', async () => {
+    let upstream: ReadableStreamDefaultController<Uint8Array> | undefined
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { upstream = controller },
+    })
+    const push = (text: string): void => upstream?.enqueue(encoder.encode(text))
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as RequestInfo | URL, init)
+      if (url.includes('/quota/summary/')) {
+        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/chat/completion')) {
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      throw new Error(`unexpected fetch in test: ${url}`)
+    }))
+
+    shim = createDoubaoShim({ resolveCredentials: () => credentials, toolEmulation: () => true })
+    const base = await shim.baseUrl()
+
+    const res = await realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: '0',
+        stream: true,
+        tools: [{
+          type: 'function',
+          function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: {} } },
+        }],
+        messages: [{ role: 'user', content: '看下 a.ts' }],
+      }),
+    })
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const contentSoFar = (): string => buffer
+      .split('\n\n')
+      .filter(block => block.startsWith('data:'))
+      .map(block => {
+        const data = block.slice('data:'.length).trim()
+        if (data === '' || data === '[DONE]') return ''
+        try { return String((JSON.parse(data) as Record<string, any>).choices?.[0]?.delta?.content ?? '') } catch { return '' }
+      })
+      .join('')
+    const pump = async (): Promise<void> => {
+      const chunk = await reader.read()
+      if (chunk.done !== true) buffer += decoder.decode(chunk.value, { stream: true })
+    }
+
+    const prose = '我先打开 a.ts 看一眼，然后再决定是否修改它。'
+    push(answers(prose))
+    // The role chunk is sent at request start, so "any data" is not the signal:
+    // only visible CONTENT counts as having shown the client something.
+    const contentArrives = (async (): Promise<'content'> => {
+      while (contentSoFar() === '') await pump()
+      return 'content'
+    })()
+    const raced = await Promise.race([
+      contentArrives,
+      new Promise<'idle'>(resolve => setTimeout(() => resolve('idle'), 300)),
+    ])
+    // No ack yet: the prose is held, exactly the state where a 710020202 can
+    // still be answered by re-issuing the turn.
+    expect(raced).toBe('idle')
+    expect(contentSoFar()).toBe('')
+
+    push(frame('SSE_ACK', { ack_client_meta: { conversation_id: 'conv-ack', question_id: 'q-ack' } }))
+    await contentArrives
+    expect(contentSoFar().length).toBeGreaterThan(0)
+    expect(prose).toContain(contentSoFar())
+
+    push(frame('SSE_REPLY_END', { end_type: 1 }))
+    upstream?.close()
+    for (;;) {
+      const chunk = await reader.read()
+      if (chunk.done === true) break
+      buffer += decoder.decode(chunk.value, { stream: true })
+    }
+    expect(contentSoFar()).toContain(prose.slice(0, 8))
+  }, 20_000)
 })
