@@ -16,7 +16,7 @@
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 import { streamChat, probeAccount, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
-import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId } from './doubao-catalog.ts'
+import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId, isTaskModel } from './doubao-catalog.ts'
 import { liveModels, refreshDiscovery } from './doubao-discovery.ts'
 
 interface Options {
@@ -139,14 +139,9 @@ async function main(): Promise<number> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs)
   // Resolve against the live menu first: a third-party key such as
-  // person-deepseek-v4-1-flash-261017 has a published name there, and sending the
-  // raw key as `model_name` makes the request (and this event) report the id as
-  // the model's name.
-  // Read the live menu first (memoised for 10 min inside the process): the
-  // discovered third-party entries carry the name the menu published, and the
-  // request must not fall back to sending the raw key as `model_name`.
-  // Only a key the static catalog does NOT know needs the menu: refreshing costs
-  // one authenticated round-trip, and a built-in key already has its name.
+  // person-deepseek-v4-1-flash-261017 has a published name there. Only a key the
+  // static catalog does NOT know needs the menu: refreshing costs one
+  // authenticated round-trip, and a built-in key already has its name.
   let live = liveModels()
   if (!isKnownModelId(options.modelKey)) {
     try {
@@ -154,6 +149,11 @@ async function main(): Promise<number> {
     } catch { /* offline: keep the cached/static view */ }
   }
   const requestedModel = findDoubaoModel(options.modelKey, live)
+  // 工作模式 is a property of the model, not a preference: the live menu files
+  // every third-party model (DeepSeek / GLM / Kimi …) under agent_mode 1 /
+  // default_mode "3". Sending it down the ordinary-chat shape is what made an
+  // earlier probe answer as 豆包 对话 while claiming to test a 工作 model.
+  const taskMode = requestedModel.taskMode === true || isTaskModel(requestedModel.id)
   const requestedLevel = findReasoningLevel(options.reasoningLevel)
   out(options.json
     ? {
@@ -162,17 +162,19 @@ async function main(): Promise<number> {
         model_name: requestedModel.name,
         reasoning_effort: requestedLevel.level,
         reasoning_level: requestedLevel.id,
+        task_mode: taskMode,
         // Only 高 was observed on a real request; the others are the documented
         // 10000+level shape and are NOT confirmed.
         reasoning_verified: requestedLevel.verified,
       }
-    : `requesting: model=${requestedModel.id} (${requestedModel.name})  thinking=${requestedLevel.name}${requestedLevel.verified ? '' : ' [unverified]'}`)
+    : `requesting: model=${requestedModel.id} (${requestedModel.name})  task=${taskMode ? '工作' : '对话'}  thinking=${requestedLevel.name}${requestedLevel.verified ? '' : ' [unverified]'}`)
 
   try {
     const result = await streamChat(options.prompt, {
       // Spread rather than assign: with exactOptionalPropertyTypes an explicit
       // `undefined` is not the same as omitting the key.
       ...options.modelKey === undefined ? {} : { modelKey: options.modelKey },
+      ...taskMode ? { taskMode: true } : {},
       ...options.reasoningLevel === undefined
         ? {}
         : { reasoningLevel: options.reasoningLevel as 'low' | 'mid' | 'high' },

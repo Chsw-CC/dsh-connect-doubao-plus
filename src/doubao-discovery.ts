@@ -684,6 +684,31 @@ export function isDiscoveredTaskModel(id: string): boolean {
 }
 
 /**
+ * Task-mode verdict straight from the persisted menu.
+ *
+ * The shim asks this on every request, and a cold process must not fall back to
+ * "chat" just because no discovery ran yet: the menu on disk already says the
+ * third-party models are agent_mode 1 / default_mode "3". Without this an
+ * earlier DeepSeek turn answered as 豆包 对话 while the picker showed a 工作 model.
+ *
+ * Cheap on purpose: one small JSON read (no network, no IndexedDB scan) and the
+ * in-process copy is reused afterwards.
+ */
+export function isMenuTaskModel(id: string | undefined): boolean {
+  if (id === undefined || id === '') return false
+  if (isTaskModel(id)) return true
+  if (httpEntries === undefined) {
+    const cached = readHttpCache()
+    if (cached !== undefined) {
+      httpEntries = cached.entries
+      httpFetchedAt = cached.fetchedAt
+    }
+  }
+  const entry = httpEntries?.find((candidate) => candidate.key === id)
+  return entry !== undefined && (entry.taskOnly || entry.mode === '3')
+}
+
+/**
  * Refresh the model catalog over HTTP from Doubao's `brief_list` endpoint.
  *
  * Pure browser-login installs have no desktop `Preferences` cache at all, so

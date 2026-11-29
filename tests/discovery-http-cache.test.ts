@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import {
   DISCOVERY_TTL_MS,
   httpCachePath,
+  isMenuTaskModel,
   readHttpCache,
   writeHttpCache,
   type DiscoveredEntry,
@@ -68,6 +69,15 @@ describe('http menu cache', () => {
     const now = Date.now()
     writeHttpCache(ENTRIES, now + 5 * 60_000)
     expect(readHttpCache(now)).toBeUndefined()
+  })
+
+  it('routes a third-party menu model as 工作模式 without a refresh', () => {
+    // The shim asks on every request; a cold process must not answer "chat"
+    // for a model the menu files under default_mode "3".
+    writeHttpCache(ENTRIES)
+    expect(isMenuTaskModel('person-deepseek-v4-1-flash-261017')).toBe(true)
+    expect(isMenuTaskModel('0')).toBe(false)
+    expect(isMenuTaskModel(undefined)).toBe(false)
   })
 
   it('degrades to no cache on garbage instead of an empty picker', () => {
