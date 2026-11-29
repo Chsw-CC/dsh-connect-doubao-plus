@@ -25,7 +25,7 @@ import {
   listDoubaoProfiles,
   PROFILE_ENV,
 } from './doubao-auth.ts'
-import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, listProjects, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, formatDuration, millisUntilReset, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -34,6 +34,8 @@ import { browserRelayAvailable, openOfficialChat } from './doubao-browser-relay.
 import { homeDir } from './doubao-profile.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
+import { projectIdOf, projectNameOf } from './doubao-config.ts'
+import { readStoredSettings } from './doubao-store.ts'
 import { createDoubaoAdapter } from './doubao-adapter.ts'
 import {
   DOUBAO_MODELS,
@@ -42,7 +44,7 @@ import {
   discoverDoubaoModels,
 } from './doubao-catalog.ts'
 import { doubaoQuotaView, DOUBAO_QUOTA_PATH } from './doubao-status.ts'
-import { discoverAllCachedModels, liveModels } from './doubao-discovery.ts'
+import { discoverAllCachedModels, liveModels, refreshDiscovery } from './doubao-discovery.ts'
 
 export type CheckStatus = 'ok' | 'fail' | 'skip'
 
@@ -247,19 +249,72 @@ export async function runDoctor(): Promise<DoctorReport> {
   // between "new Doubao models show up by themselves" and "they silently don't,
   // and nobody notices until a user asks where Pro went".
   const cached = discoverAllCachedModels()
-  const offered = liveModels()
+  // Read the live menu over HTTP before reporting. A browser-only install has no
+  // desktop cache at all, so `liveModels()` alone printed "读不到客户端缓存，回落
+  // 到内置清单（6 个）" while the account actually offered 19 models (DeepSeek,
+  // GLM, Kimi and Qwen included). A failed fetch keeps the cached-or-static view
+  // and never fails this check.
+  let offered = liveModels()
+  try {
+    // A diagnostic must test the endpoint itself, not a menu cached seconds ago.
+    offered = await refreshDiscovery({ force: true })
+  } catch { /* offline: keep the cached/static view */ }
+  const thirdParty = offered.filter((model) => !DOUBAO_MODELS.some((known) => known.id === model.id))
+  const source = cached.length > 0 ? 'client-cache' : thirdParty.length > 0 ? 'http-discovery' : 'static-fallback'
   checks.push({
     name: 'models',
     status: offered.length > 0 ? 'ok' : 'fail',
     detail: cached.length > 0
-      ? `客户端缓存 ${cached.length} 个模型，开放 ${offered.length} 个（仅排除「即将下线」等不可用条目）`
-      : `读不到客户端缓存，回落到内置清单（${offered.length} 个）`,
+      ? `客户端缓存 ${cached.length} 个模型，开放 ${offered.length} 个（含第三方 ${thirdParty.length} 个）`
+      : source === 'http-discovery'
+        ? `在线发现 ${offered.length} 个模型（含第三方 ${thirdParty.length} 个）`
+        : `在线菜单不可用，回落到内置清单（${offered.length} 个）`,
     data: {
-      source: cached.length > 0 ? 'client-cache' : 'static-fallback',
+      source,
       cached: cached.map((entry) => `${entry.key}=${entry.name}${entry.taskOnly ? '[工作任务]' : ''}`),
       offered: offered.map((model) => `${model.id}=${model.name}`),
     },
   })
+
+  // ---- 6. project ------------------------------------------------------
+  // 「项目」是设置项，不是账号能力：未配置就跳过，配置了才核对 id 存在，
+  // 因为项目解析失败只会让新会话落在「最近」，不会影响聊天本身。
+  const settings = readStoredSettings()
+  const projectId = projectIdOf(settings)
+  const projectName = projectNameOf(settings)
+  if (projectId === undefined && projectName === undefined) {
+    checks.push({ name: 'project', status: 'skip', detail: '未配置项目：新会话不会进入「项目」（projectId / projectName / DSH_DOUBAO_PROJECT_ID / DSH_DOUBAO_PROJECT_NAME）' })
+  } else if (!credentials.ok) {
+    checks.push({ name: 'project', status: 'skip', detail: 'no credentials' })
+  } else {
+    try {
+      // 体检只读：按名字查，不做「找不到就建」——建项目是写操作，留给第一轮对话。
+      const projects = await listProjects(credentials)
+      const byId = projectId === undefined ? undefined : projects.find((project) => project.projectId === projectId)
+      const byName = projectName === undefined ? undefined : projects.find((project) => project.name === projectName)
+      const target = byId ?? byName
+      if (target !== undefined) {
+        checks.push({
+          name: 'project',
+          status: 'ok',
+          detail: `新会话将建在「${target.name}」(${target.projectId})，当前 ${target.conversationCount} 个会话`,
+          data: { configured: projectId ?? projectName, name: target.name, projectId: target.projectId, conversationCount: target.conversationCount },
+        })
+      } else {
+        checks.push({
+          name: 'project',
+          status: projectId === undefined ? 'skip' : 'fail',
+          // 只配名字时「还没建」是正常状态：第一轮对话会建。
+          detail: projectId === undefined
+            ? `项目「${String(projectName)}」还不存在：第一轮对话会新建，或先在豆包侧栏手动创建`
+            : `项目 ${projectId} 不在账号的项目列表中`,
+          data: { configured: projectId ?? projectName, projects: projects.length },
+        })
+      }
+    } catch (error) {
+      checks.push({ name: 'project', status: 'fail', detail: `项目接口不可用：${(error as Error).message}` })
+    }
+  }
 
   return {
     ok: checks.every((check) => check.status === 'ok'),

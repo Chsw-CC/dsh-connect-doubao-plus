@@ -405,6 +405,26 @@ export interface ChatRequestOptions {
   workspace?: string
   /** DSH functions declared on this request; never expanded to undeclared tools. */
   declaredTools?: readonly InboundTool[]
+  /**
+   * Create the conversation inside a Doubao project.
+   *
+   * The project must be bound while the conversation is BORN: the client sends
+   * `option.conversation_init_option.project_id` and repeats it in
+   * `ext.general_task_param.task_input_json.project_context`. A conversation
+   * created outside a project cannot be moved in afterwards — the move endpoint
+   * rejects it with 712017004 （违反约束条件）, measured 2026-11-29 — so this is the
+   * only reliable route. Ignored when {@link conversationId} continues a thread
+   * that already has a home.
+   */
+  project?: ProjectBinding
+}
+
+/** A Doubao project, in the two shapes the wire wants it. */
+export interface ProjectBinding {
+  /** Numeric project id, e.g. `38437326922973186`. */
+  projectId: string
+  /** Display name, echoed into `project_context`; optional but improves logs. */
+  projectName?: string
 }
 
 /* ------------------------------------------------------------------ *
@@ -458,11 +478,30 @@ export function buildGeneralTaskParam(
   localMessageId: string,
   workspace: string,
   prompt?: string,
+  project?: ProjectBinding,
 ): Record<string, unknown> {
   const userData = findDoubaoUserDataDir()
   const agentWorkspace = userData === undefined
     ? join(tmpdir(), 'dsh-doubao-agent-workspace')
     : join(userData, 'Default', '.doubao', 'agent_mode', 'workspace')
+  const taskInput = prompt === undefined
+    ? undefined
+    : JSON.stringify({
+        text: prompt,
+        files: [],
+        skills: [],
+        ...(project === undefined
+          ? {}
+          : {
+              agents_md: { files: [], state: 2 },
+              project_context: {
+                project_id: project.projectId,
+                project_name: project.projectName ?? '',
+                projectUserRole: 'owner',
+                folders: [],
+              },
+            }),
+      })
   return {
     thread_local_message_id: [localMessageId],
     client_option: {
@@ -493,9 +532,10 @@ export function buildGeneralTaskParam(
       device_changed: false,
       sandbox_auth_type_changed: false,
     },
-    ...(prompt !== undefined
-      ? { task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }) }
-      : {}),
+    ...(project === undefined
+      ? {}
+      : { project_id: project.projectId, project_version: '0' }),
+    ...(taskInput === undefined ? {} : { task_input_json: taskInput }),
   }
 }
 
@@ -534,7 +574,15 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
   prompt = withImagePrefix(prompt, options)
   const model = findDoubaoModel(options.modelKey)
   const level = findReasoningLevel(options.reasoningLevel)
-  const task = taskModeEnabled(options)
+  /**
+   * Only a NEW conversation can be born inside a project; continuations inherit
+   * the home of the thread they continue (the server ignores the field there).
+   */
+  const project = options.continueConversation === true ? undefined : options.project
+  // A project conversation is a 工作任务 by definition: the client that owns
+  // projects only offers them on the 工作 side, and its captured request carries
+  // agent_mode 1 / mode_id "3" together with the project binding.
+  const task = taskModeEnabled(options) || project !== undefined
   // A DISCOVERED 「工作任务」 model (a third-party `person-*` slug, say) is not in
   // the static catalog, so `isTaskModel` cannot recognise it; the shim resolves
   // that case from the live catalog and passes it down as `taskMode`.
@@ -585,6 +633,7 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         localMessageId,
         taskWorkspaceOf(options),
         taskModelSelected ? prompt : undefined,
+        project,
       )
     : plainTaskParam
   const modelExtraParams: Record<string, string> = taskModelSelected
@@ -641,7 +690,10 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // A continuation reuses the server-side thread: `false` + the id it issued.
       // Anything else starts a new conversation.
       need_create_conversation: options.continueConversation !== true,
-      conversation_init_option: { need_ack_conversation: true },
+      conversation_init_option: {
+        ...(project === undefined ? {} : { project_id: project.projectId }),
+        need_ack_conversation: true,
+      },
       ...(taskModelSelected && options.continueConversation !== true
         ? { conversation_mode: 2 }
         : {}),
@@ -722,7 +774,10 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       general_task_param: JSON.stringify(taskParam),
       collection_id: '',
       is_finish: '1',
-      conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
+      conversation_init_option: JSON.stringify({
+        ...(project === undefined ? {} : { project_id: project.projectId }),
+        need_ack_conversation: true,
+      }),
       commerce_credit_config_enable: '0',
       // The skill axis. Absent (or "0") is ordinary chat; `imageGen` turns the
       // reply into a creation block with generated images. A JSON STRING — the
@@ -1128,7 +1183,15 @@ function extractThinking(payload: unknown): boolean {
 }
 
 export interface StreamCallbacks {
-  onText?: (delta: string) => void
+  /**
+   * Answer text. `source` tells the two upstream shapes apart:
+   * `notify` is the `STREAM_MSG_NOTIFY` opening of the reply, `chunk` is a
+   * `STREAM_CHUNK`/`CHUNK_DELTA` patch. They are the two halves that
+   * {@link assembleReplyText} de-duplicates, so a listener that streams live
+   * needs the difference: a cumulative chunk re-sends the notify opening, and
+   * forwarding both would show the first sentence twice.
+   */
+  onText?: (delta: string, source?: 'notify' | 'chunk') => void
   /** Private reasoning deltas (deep-think turns); never part of the answer. */
   onThinking?: (delta: string) => void
   onEvent?: (event: string) => void
@@ -1638,12 +1701,55 @@ function riskStatePath(): string {
     ?? join(homeDir(), '.dsh', 'doubao-risk-circuit.json')
 }
 
+/**
+ * Last state read from (or written to) the circuit file.
+ *
+ * `enforceRiskCircuit()` runs on EVERY chat turn, and it used to stat+read+parse
+ * that file each time — a synchronous syscall on the request path for a value
+ * that changes a handful of times a day. The mirror is refreshed at most once
+ * per TTL, and every local write updates it directly, so a cooldown this process
+ * opens is enforced immediately.
+ *
+ * Cross-process reads stay correct within the TTL: a second host that opens the
+ * circuit becomes visible here within seconds, which is the most a cooldown
+ * needs to be honoured by a process that did not open it.
+ */
+const RISK_STATE_TTL_MS = 5_000
+/** Keyed by PATH as well: the mirror must never answer for another file. */
+let riskStateMirror: { path: string; at: number; state: RiskCircuitState | undefined } | undefined
+
 function readRiskState(): RiskCircuitState | undefined {
-  try {
-    return JSON.parse(readFileSync(riskStatePath(), 'utf8')) as RiskCircuitState
-  } catch {
-    return undefined
+  const path = riskStatePath()
+  const now = Date.now()
+  if (
+    riskStateMirror !== undefined
+    && riskStateMirror.path === path
+    && now - riskStateMirror.at < RISK_STATE_TTL_MS
+  ) {
+    const cachedUntil = riskStateMirror.state?.until
+    // A cached CLOSED circuit is safe to trust for the whole TTL: it can only
+    // turn OPEN by a write this process performs (which updates the mirror) or
+    // by another host (whose cooldown this process may honour a few seconds
+    // late, which is harmless). A cached OPEN circuit is re-read instead --
+    // blocking a turn on a cooldown a human has already cleared is the worse
+    // error, and blocked turns are the rare case anyway.
+    if (!(typeof cachedUntil === 'number' && cachedUntil > now)) return riskStateMirror.state
   }
+  let state: RiskCircuitState | undefined
+  try {
+    state = JSON.parse(readFileSync(path, 'utf8')) as RiskCircuitState
+  } catch {
+    state = undefined
+  }
+  riskStateMirror = { path, at: now, state }
+  return state
+}
+
+function writeRiskState(state: RiskCircuitState): void {
+  const path = riskStatePath()
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify(state), 'utf8')
+  riskStateMirror = { path, at: Date.now(), state }
 }
 
 function remainingRiskCooldown(): number {
@@ -1668,10 +1774,8 @@ function openRiskCircuit(error: unknown): void {
   if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
   const cooldownMs = envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
   if (cooldownMs <= 0) return
-  const path = riskStatePath()
   const until = Date.now() + cooldownMs
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify({ until, updatedAt: new Date().toISOString() }), 'utf8')
+  writeRiskState({ until, updatedAt: new Date().toISOString() })
   process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004\n`)
 }
 
@@ -1682,10 +1786,9 @@ export function riskCircuitRemainingMs(): number {
 
 /** Clear the local cooldown once a human has cleared the challenge upstream. */
 export function clearRiskCircuit(): void {
-  const path = riskStatePath()
   const state = readRiskState()
   if (state?.until === undefined || state.until <= 0) return
-  writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  writeRiskState({ until: 0, updatedAt: new Date().toISOString() })
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1779,9 +1882,9 @@ export async function streamChat(
 ): Promise<DoubaoChatResult> {
   let emittedText = false
   const wrapped: StreamCallbacks = {
-    onText: (delta) => {
+    onText: (delta, source) => {
       if (delta) emittedText = true
-      options.callbacks?.onText?.(delta)
+      options.callbacks?.onText?.(delta, source)
     },
     // Forwarded, or the deep-think deltas die here: consumeStream emits them
     // through this wrapper, so omitting the field silently swallowed every
@@ -1970,12 +2073,234 @@ export async function stopGeneration(
   }
 }
 
-async function consumeStream(
+/**
+ * 豆包「项目」接口。
+ *
+ * 会话与项目的绑定发生在**创建时**：新建会话的 `/chat/completion` 请求在
+ * `option.conversation_init_option.project_id` 里带上项目 id（并重复在
+ * `ext.general_task_param.task_input_json.project_context`）。事后调用
+ * `move_conversation` 补挂会被服务端以 712017004（违反约束条件）拒绝——
+ * 2026-11-29 实测，所以归档只能走「出生即在项目内」，不能靠搬。
+ */
+export const PROJECT_LIST_ENDPOINT = 'https://www.doubao.com/im/project/list'
+/** Create a project (cmd 4600). Verified 2026-11-29 against the live account. */
+export const PROJECT_CREATE_ENDPOINT = 'https://www.doubao.com/im/project/create'
+/** Delete a project (cmd 4602). */
+export const PROJECT_DELETE_ENDPOINT = 'https://www.doubao.com/im/project/delete'
+
+/** One project row as the account sees it. */
+export interface DoubaoProjectSummary {
+  projectId: string
+  name: string
+  conversationCount: number
+}
+
+/** Own timeout for project calls: they are housekeeping, never on the turn's path. */
+const PROJECT_REQUEST_TIMEOUT_MS = 8_000
+
+interface ProjectCallOptions {
+  signal?: AbortSignal
+}
+
+/**
+ * POST one `/im/*` command and return its `downlink_body`.
+ *
+ * The captured browser request carries `content-type: application/json;
+ * encoding=utf-8`; the plain `application/json` that `buildHeaders` defaults to
+ * is rejected with `712012002 不支持编码类型`, so the suffix is mandatory here.
+ */
+async function postImCommand(
+  credentials: DoubaoCredentials,
+  endpoint: string,
+  cmd: number,
+  uplinkKey: string,
+  uplinkBody: Record<string, unknown>,
+  options: ProjectCallOptions = {},
+): Promise<Record<string, unknown>> {
+  const url = buildQueryUrl(endpoint, credentials.pairs.get('msToken'))
+  const headers = buildHeaders(credentials, {
+    'content-type': 'application/json; encoding=utf-8',
+  })
+  delete headers['last-event-id']
+  const epoch = renewalEpoch
+  const timeout = AbortSignal.timeout(PROJECT_REQUEST_TIMEOUT_MS)
+  const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      cmd,
+      uplink_body: { [uplinkKey]: uplinkBody },
+      sequence_id: randomUUID(),
+      channel: 2,
+      version: '1',
+    }),
+    signal,
+  })
+  absorbSetCookies(res.headers, epoch)
+  const text = await res.text()
+  if (!res.ok) throw new Error(`Doubao ${endpoint} failed with HTTP ${res.status}.`)
+  let parsed: { status_code?: number; status_desc?: string; downlink_body?: Record<string, unknown> }
+  try {
+    parsed = JSON.parse(text) as typeof parsed
+  } catch {
+    throw new Error(`Doubao ${endpoint} returned a non-JSON response.`)
+  }
+  if (parsed.status_code !== 0) {
+    throw new Error(`Doubao ${endpoint} refused (status_code=${String(parsed.status_code)} ${parsed.status_desc ?? ''}).`)
+  }
+  return parsed.downlink_body ?? {}
+}
+
+export async function listProjects(
+  credentials: DoubaoCredentials,
+  options: ProjectCallOptions = {},
+): Promise<DoubaoProjectSummary[]> {
+  const body = await postImCommand(
+    credentials,
+    PROJECT_LIST_ENDPOINT,
+    4605,
+    'list_projects_uplink_body',
+    {
+      limit: 50,
+      include_invisible_projects: true,
+      sort_type: 1,
+      group_conversation_filter_param: { exclude_archive: true },
+    },
+    options,
+  )
+  const downlink = body.list_projects_downlink_body as { projects?: unknown } | undefined
+  const rows = Array.isArray(downlink?.projects) ? downlink.projects : []
+  return rows.flatMap((row): DoubaoProjectSummary[] => {
+    if (row === null || typeof row !== 'object') return []
+    const record = row as { project_id?: unknown; name?: unknown; conversation_count?: unknown; status?: unknown }
+    if (typeof record.project_id !== 'string') return []
+    // `include_invisible_projects: true` also returns tombstones — deleted
+    // projects linger with an empty name and `status` 0 (2026-11-29: two rows
+    // stayed for minutes after a delete). Filtering them keeps "find project by
+    // name" from matching a phantom and keeps the doctor listing honest.
+    if (record.status !== undefined && Number(record.status) !== 1) return []
+    return [{
+      projectId: record.project_id,
+      name: typeof record.name === 'string' ? record.name : '',
+      conversationCount: Number(record.conversation_count ?? 0) || 0,
+    }]
+  })
+}
+
+/**
+ * Create a project and return its id.
+ *
+ * cmd 4600 / `create_project_uplink_body` with just `{ name }`: the server fills
+ * in `display_order`, `ccm_*` and the rest itself. The created row comes back
+ * under `create_project_downlink_body.project`, which is the only place the new
+ * id appears.
+ */
+export async function createProject(
+  credentials: DoubaoCredentials,
+  name: string,
+  options: ProjectCallOptions = {},
+): Promise<DoubaoProjectSummary> {
+  const trimmed = name.trim()
+  if (trimmed === '') throw new Error('项目名不能为空。')
+  const body = await postImCommand(
+    credentials,
+    PROJECT_CREATE_ENDPOINT,
+    4600,
+    'create_project_uplink_body',
+    { name: trimmed },
+    options,
+  )
+  const downlink = body.create_project_downlink_body as { project?: unknown } | undefined
+  const project = downlink?.project as { project_id?: unknown; name?: unknown } | undefined
+  if (typeof project?.project_id !== 'string') {
+    throw new Error('豆包创建了项目但没有返回 project_id。')
+  }
+  return {
+    projectId: project.project_id,
+    name: typeof project.name === 'string' ? project.name : trimmed,
+    conversationCount: 0,
+  }
+}
+
+/** Delete one project (cmd 4602). Only used by tests and explicit cleanup. */
+export async function deleteProject(
+  credentials: DoubaoCredentials,
+  projectId: string,
+  options: ProjectCallOptions = {},
+): Promise<void> {
+  const body = await postImCommand(
+    credentials,
+    PROJECT_DELETE_ENDPOINT,
+    4602,
+    'delete_project_uplink_body',
+    { project_id: projectId },
+    options,
+  )
+  const downlink = body.delete_project_downlink_body as { success?: unknown } | undefined
+  if (downlink?.success !== true) throw new Error('豆包拒绝删除该项目（success 不是 true）。')
+}
+
+/**
+ * Find a project by its exact display name, creating it when missing.
+ *
+ * This is the "配置一次名字就够" path: the user names the target project once
+ * (`projectName` / `DSH_DOUBAO_PROJECT_NAME`) and the plugin adopts the id the
+ * account already has, or makes the project on first use — so a fresh install
+ * does not need the id pasted in from a browser session.
+ */
+export async function ensureProject(
+  credentials: DoubaoCredentials,
+  name: string,
+  options: ProjectCallOptions = {},
+): Promise<{ project: DoubaoProjectSummary; created: boolean }> {
+  const trimmed = name.trim()
+  if (trimmed === '') throw new Error('项目名不能为空。')
+  const projects = await listProjects(credentials, options)
+  const existing = projects.find((project) => project.name === trimmed)
+  if (existing !== undefined) return { project: existing, created: false }
+  return { project: await createProject(credentials, trimmed, options), created: true }
+}
+
+export async function consumeStream(
   response: Response,
   callbacks?: StreamCallbacks,
 ): Promise<DoubaoChatResult> {
   const reader = response.body?.getReader()
   if (!reader) throw new DoubaoUpstreamError('Doubao returned an empty response body.')
+  /**
+   * Silence watchdogs.
+   *
+   * Measured 2026-11-29 on an otherwise healthy session: one short turn out of
+   * six sat 83 s before the first byte, and a long DeepSeek turn took 28 s to its
+   * first token. Without a deadline those sit on `reader.read()` forever —
+   * `fetch` has no receive timeout of its own, and a stalled socket never errors.
+   * Two budgets, both env-tunable, 0 disables the watchdog:
+   *   FIRST_EVENT   nothing at all has arrived yet (thinking/prefill is silent)
+   *   IDLE          frames arrived, then the stream went quiet
+   */
+  const firstEventMs = envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000)
+  const idleMs = envDuration('DSH_DOUBAO_IDLE_MS', 240_000)
+  let sawFrame = false
+  type Chunk = Awaited<ReturnType<typeof reader.read>>
+  const readChunk = async (): Promise<Chunk> => {
+    const budget = sawFrame ? idleMs : firstEventMs
+    if (budget <= 0) return await reader.read()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DoubaoUpstreamError(
+        `豆包 ${String(Math.round(budget / 1000))} 秒没有回传任何数据，已中止这一轮（网络中断或上游卡住）。`,
+        undefined,
+        true,
+        { kind: 'network' },
+      )), budget)
+    })
+    try {
+      return await Promise.race([reader.read(), deadline])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
   const decoder = new TextDecoder()
   let buffer = ''
   const texts: string[] = []
@@ -2222,7 +2547,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           notifyTexts.push(piece)
           // Emitted live: this frame carries the OPENING of the reply, and the
           // chunk patches that follow are deltas appended after it.
-          if (callbacks?.onText) callbacks.onText(piece)
+          if (callbacks?.onText) callbacks.onText(piece, 'notify')
         }
       }
       return
@@ -2240,7 +2565,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       }
       for (const text of acc.answer) {
         if (!text) continue
-        if (callbacks?.onText) callbacks.onText(text)
+        if (callbacks?.onText) callbacks.onText(text, 'chunk')
         texts.push(text)
       }
       return
@@ -2253,12 +2578,13 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
 
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await readChunk()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const { frames, rest } = parseFrames(buffer)
       buffer = rest
       for (const frame of frames) handle(frame)
+      if (frames.length > 0) sawFrame = true
       if (ended) break
     }
     // Flush the decoder and parse whatever trailing bytes are still buffered:

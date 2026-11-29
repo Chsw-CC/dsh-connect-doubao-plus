@@ -14,9 +14,12 @@
  * Credentials are read into memory only and are never printed.
  */
 import { loadDoubaoCredentials } from './doubao-auth.ts'
-import { streamChat, probeAccount, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { streamChat, probeAccount, listProjects, ensureProject, DoubaoUpstreamError, type ProjectBinding } from './doubao-upstream.ts'
+import { readStoredSettings } from './doubao-store.ts'
+import { projectIdOf, projectNameOf } from './doubao-config.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
-import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel } from './doubao-catalog.ts'
+import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId, isTaskModel } from './doubao-catalog.ts'
+import { liveModels, refreshDiscovery } from './doubao-discovery.ts'
 
 interface Options {
   prompt: string
@@ -28,6 +31,10 @@ interface Options {
   modelKey?: string | undefined
   /** Reasoning level id. */
   reasoningLevel?: string | undefined
+  /** 豆包「项目」id：本回合新建的会话直接建在这个项目里。 */
+  projectId?: string | undefined
+  /** 豆包「项目」名称：按名字查找，找不到就新建。 */
+  projectName?: string | undefined
 }
 
 function parseArgs(argv: string[]): Options {
@@ -46,12 +53,19 @@ function parseArgs(argv: string[]): Options {
       }
       options.reasoningLevel = value
     }
+    else if (arg === '--project') options.projectId = argv[++i] ?? options.projectId
+    else if (arg === '--project-name') options.projectName = argv[++i] ?? options.projectName
     else if (arg === '--timeout') options.timeoutMs = Number(argv[++i]) || options.timeoutMs
     else if (arg === '--help' || arg === '-h') {
       process.stdout.write(
         'Usage: cli-probe [--prompt <text>] [--model <key>] [--thinking <low|mid|high>]\n' +
-        '                 [--json] [--timeout <ms>]\n\n' +
-        `  --model      one of: ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
+        '                 [--project <id>] [--project-name <name>] [--json] [--timeout <ms>]\n\n' +
+        '  --project       豆包「项目」id：新会话直接建在该项目内（默认读 DSH_DOUBAO_PROJECT_ID）\n' +
+        '  --project-name  豆包「项目」名称：按名字查找，找不到就新建（默认读 DSH_DOUBAO_PROJECT_NAME）\n' +
+        `  --model      any real model_item_key. Built-in keys:\n` +
+        `               ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
+        `               Third-party keys published by the live menu (person-…, e.g.\n` +
+        `               person-deepseek-v4-1-flash-261017) also work; \`doctor\` lists them all.\n` +
         '  --thinking   reasoning effort; default matches the desktop app\n',
       )
       process.exit(0)
@@ -134,7 +148,22 @@ async function main(): Promise<number> {
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs)
-  const requestedModel = findDoubaoModel(options.modelKey)
+  // Resolve against the live menu first: a third-party key such as
+  // person-deepseek-v4-1-flash-261017 has a published name there. Only a key the
+  // static catalog does NOT know needs the menu: refreshing costs one
+  // authenticated round-trip, and a built-in key already has its name.
+  let live = liveModels()
+  if (!isKnownModelId(options.modelKey)) {
+    try {
+      live = await refreshDiscovery()
+    } catch { /* offline: keep the cached/static view */ }
+  }
+  const requestedModel = findDoubaoModel(options.modelKey, live)
+  // 工作模式 is a property of the model, not a preference: the live menu files
+  // every third-party model (DeepSeek / GLM / Kimi …) under agent_mode 1 /
+  // default_mode "3". Sending it down the ordinary-chat shape is what made an
+  // earlier probe answer as 豆包 对话 while claiming to test a 工作 model.
+  const taskMode = requestedModel.taskMode === true || isTaskModel(requestedModel.id)
   const requestedLevel = findReasoningLevel(options.reasoningLevel)
   out(options.json
     ? {
@@ -143,17 +172,47 @@ async function main(): Promise<number> {
         model_name: requestedModel.name,
         reasoning_effort: requestedLevel.level,
         reasoning_level: requestedLevel.id,
+        task_mode: taskMode,
         // Only 高 was observed on a real request; the others are the documented
         // 10000+level shape and are NOT confirmed.
         reasoning_verified: requestedLevel.verified,
       }
-    : `requesting: model=${requestedModel.id} (${requestedModel.name})  thinking=${requestedLevel.name}${requestedLevel.verified ? '' : ' [unverified]'}`)
+    : `requesting: model=${requestedModel.id} (${requestedModel.name})  task=${taskMode ? '工作' : '对话'}  thinking=${requestedLevel.name}${requestedLevel.verified ? '' : ' [unverified]'}`)
+
+  // 「项目」：会话必须“出生”在项目里才有归属（事后 move 会被 712017004 拒绝）。
+  // 目标 id 优先；只配名字时先查/建，再把 project_id 带进建会话的请求体。
+  const stored = readStoredSettings()
+  const projectId = (options.projectId ?? process.env.DSH_DOUBAO_PROJECT_ID ?? projectIdOf(stored) ?? '').trim()
+  const projectName = (options.projectName ?? process.env.DSH_DOUBAO_PROJECT_NAME ?? projectNameOf(stored) ?? '').trim()
+  let projectBinding: ProjectBinding | undefined
+  let projectCreated = false
+  let projectBefore: number | null = null
+  if (projectId !== '' || projectName !== '') {
+    try {
+      if (projectId !== '') {
+        const projects = await listProjects(credentials)
+        const target = projects.find((project) => project.projectId === projectId)
+        if (target === undefined) throw new Error(`项目 ${projectId} 不在账号的项目列表中`)
+        projectBefore = target.conversationCount
+        projectBinding = { projectId, projectName: target.name }
+      } else {
+        const ensured = await ensureProject(credentials, projectName)
+        projectBefore = ensured.project.conversationCount
+        projectCreated = ensured.created
+        projectBinding = { projectId: ensured.project.projectId, projectName: ensured.project.name }
+      }
+    } catch (error) {
+      process.stderr.write(`project resolve failed: ${(error as Error).message}\n`)
+    }
+  }
 
   try {
     const result = await streamChat(options.prompt, {
       // Spread rather than assign: with exactOptionalPropertyTypes an explicit
       // `undefined` is not the same as omitting the key.
       ...options.modelKey === undefined ? {} : { modelKey: options.modelKey },
+      ...taskMode ? { taskMode: true } : {},
+      ...projectBinding === undefined ? {} : { project: projectBinding },
       ...options.reasoningLevel === undefined
         ? {}
         : { reasoningLevel: options.reasoningLevel as 'low' | 'mid' | 'high' },
@@ -165,6 +224,38 @@ async function main(): Promise<number> {
         },
       },
     })
+
+    // 核实会话真的落在项目里：项目自身的会话计数必须比建会话前 +1。
+    // 计数读不到时保留 null，不把“没查着”说成“成功”。
+    let projectRow: {
+      projectId: string
+      name: string | null
+      created?: boolean
+      before: number | null
+      after: number | null
+      archived: boolean | null
+    } | null = projectBinding === undefined
+      ? null
+      : {
+          projectId: projectBinding.projectId,
+          name: projectBinding.projectName ?? null,
+          created: projectCreated,
+          before: projectBefore,
+          after: null,
+          archived: null,
+        }
+    if (projectBinding !== undefined && result.conversationId !== undefined) {
+      try {
+        const after = await listProjects(credentials)
+        const row = after.find((project) => project.projectId === projectBinding.projectId)
+        if (projectRow !== null && row !== undefined) {
+          projectRow.after = row.conversationCount
+          projectRow.archived = projectBefore === null ? null : row.conversationCount > projectBefore
+        }
+      } catch (error) {
+        process.stderr.write(`project verify failed: ${(error as Error).message}\n`)
+      }
+    }
 
     out(options.json
       ? {
@@ -179,6 +270,7 @@ async function main(): Promise<number> {
           thinking: result.thinking,
           conversationId: result.conversationId ?? null,
           messageId: result.messageId ?? null,
+          project: projectRow,
           text: result.text,
         }
       : [
@@ -187,6 +279,8 @@ async function main(): Promise<number> {
           `requested: ${requestedModel.id} (${requestedModel.name})`,
           `server tag: ${result.model ?? 'not reported'}`,
           `thinking : ${result.thinking} (effort ${requestedLevel.level}${requestedLevel.verified ? '' : ', unverified'})`,
+          `conversation: ${result.conversationId ?? 'not reported'}`,
+          `project  : ${projectRow === null ? '未配置' : `${projectRow.name ?? '?'} (${projectRow.projectId})${projectRow.created === true ? ' 新建' : ''} 会话 ${projectRow.before ?? '?'}→${projectRow.after ?? '?'} ${projectRow.archived === true ? '已在项目内' : projectRow.archived === false ? '未落进项目' : '未核实'}`}`,
           `reply    : ${result.text}`,
         ].join('\n'))
     return 0
