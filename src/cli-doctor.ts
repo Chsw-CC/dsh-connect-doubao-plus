@@ -25,7 +25,7 @@ import {
   listDoubaoProfiles,
   PROFILE_ENV,
 } from './doubao-auth.ts'
-import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, listProjects, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, formatDuration, millisUntilReset, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -34,6 +34,8 @@ import { browserRelayAvailable, openOfficialChat } from './doubao-browser-relay.
 import { homeDir } from './doubao-profile.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
+import { projectIdOf, projectNameOf } from './doubao-config.ts'
+import { readStoredSettings } from './doubao-store.ts'
 import { createDoubaoAdapter } from './doubao-adapter.ts'
 import {
   DOUBAO_MODELS,
@@ -273,6 +275,46 @@ export async function runDoctor(): Promise<DoctorReport> {
       offered: offered.map((model) => `${model.id}=${model.name}`),
     },
   })
+
+  // ---- 6. project ------------------------------------------------------
+  // 「项目」归档是设置项，不是账号能力：未配置就跳过，配置了才核对 id 存在，
+  // 因为归档失败只会让新会话散落在「最近」，不会影响聊天本身。
+  const settings = readStoredSettings()
+  const projectId = projectIdOf(settings)
+  const projectName = projectNameOf(settings)
+  if (projectId === undefined && projectName === undefined) {
+    checks.push({ name: 'project', status: 'skip', detail: '未配置项目：新会话不会归档（projectId / projectName / DSH_DOUBAO_PROJECT_ID / DSH_DOUBAO_PROJECT_NAME）' })
+  } else if (!credentials.ok) {
+    checks.push({ name: 'project', status: 'skip', detail: 'no credentials' })
+  } else {
+    try {
+      // 体检只读：按名字查，不做「找不到就建」——建项目是写操作，留给第一轮对话。
+      const projects = await listProjects(credentials)
+      const byId = projectId === undefined ? undefined : projects.find((project) => project.projectId === projectId)
+      const byName = projectName === undefined ? undefined : projects.find((project) => project.name === projectName)
+      const target = byId ?? byName
+      if (target !== undefined) {
+        checks.push({
+          name: 'project',
+          status: 'ok',
+          detail: `归档到「${target.name}」(${target.projectId})，当前 ${target.conversationCount} 个会话`,
+          data: { configured: projectId ?? projectName, name: target.name, projectId: target.projectId, conversationCount: target.conversationCount },
+        })
+      } else {
+        checks.push({
+          name: 'project',
+          status: projectId === undefined ? 'skip' : 'fail',
+          // 只配名字时「还没建」是正常状态：第一轮对话会建。
+          detail: projectId === undefined
+            ? `项目「${String(projectName)}」还不存在：第一轮对话会新建，或先在豆包侧栏手动创建`
+            : `项目 ${projectId} 不在账号的项目列表中`,
+          data: { configured: projectId ?? projectName, projects: projects.length },
+        })
+      }
+    } catch (error) {
+      checks.push({ name: 'project', status: 'fail', detail: `项目接口不可用：${(error as Error).message}` })
+    }
+  }
 
   return {
     ok: checks.every((check) => check.status === 'ok'),

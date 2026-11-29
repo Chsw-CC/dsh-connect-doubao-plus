@@ -68,6 +68,24 @@ export interface DoubaoSettings {
    * make the plugin talk to Doubao unasked, so it is opt-in like tool emulation.
    */
   autoCheckin: boolean
+  /**
+   * 豆包「项目」id：新会话归档到这里。
+   *
+   * 豆包的会话与项目是服务端关联，聊天请求本身不带项目字段；官方做法是会话
+   * 建立后调用 `/im/project/move_conversation` 把它移入项目。填了就是「自动
+   * 归档」，留空则完全不碰项目。`DSH_DOUBAO_PROJECT_ID` 可作为同等来源，方便
+   * 探针/脚本在不改设置文件时也能归档。
+   */
+  projectId: string
+  /**
+   * 豆包「项目」名称：按名字归档，id 由插件自己解析。
+   *
+   * `projectId` 的 id 只能从浏览器会话里抠出来，换号/换设备就失效；名字是用户
+   * 在豆包侧栏里真正看得见的那个标识，所以允许只填名字：插件先按名字在账号里
+   * 查，查不到就用 `/im/project/create` 建一个，然后把会话移进去。两者都填时
+   * `projectId` 优先（明确的 id 不做任何猜测）。
+   */
+  projectName: string
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -78,6 +96,32 @@ export const PROFILE_DIR_FIELD = 'profileDir'
 
 /** The settings field holding the daily check-in scheduler switch. */
 export const AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** The settings field holding the target project id. */
+export const PROJECT_ID_FIELD = 'projectId'
+
+/** The settings field holding the target project NAME (id resolved at runtime). */
+export const PROJECT_NAME_FIELD = 'projectName'
+
+/** Read the target project id, falling back to `DSH_DOUBAO_PROJECT_ID`. */
+export function projectIdOf(config: unknown): string | undefined {
+  const fromConfig = (config as { projectId?: unknown } | undefined)?.projectId
+  const value = typeof fromConfig === 'string' && fromConfig.trim() !== ''
+    ? fromConfig.trim()
+    : process.env.DSH_DOUBAO_PROJECT_ID?.trim() ?? ''
+  // 项目 id 是服务端下发的十进制字符串：13–20 位数字。这里只挡明显不是 id 的
+  // 输入（空串、误填的项目名），不猜测任何具体格式。
+  return /^\d{10,20}$/.test(value) ? value : undefined
+}
+
+/** Read the target project name, falling back to `DSH_DOUBAO_PROJECT_NAME`. */
+export function projectNameOf(config: unknown): string | undefined {
+  const fromConfig = (config as { projectName?: unknown } | undefined)?.projectName
+  const value = typeof fromConfig === 'string' && fromConfig.trim() !== ''
+    ? fromConfig.trim()
+    : process.env.DSH_DOUBAO_PROJECT_NAME?.trim() ?? ''
+  return value === '' ? undefined : value
+}
 
 /** Read the check-in switch out of an arbitrary config snapshot; default OFF. */
 export function autoCheckinOf(config: unknown): boolean {
@@ -151,6 +195,10 @@ export const Config: z<DoubaoSettings & { enabledModelIds: string[] }> = z.objec
     .description('每天自动领取豆包「每日签到」额度（+200）：按北京时间日界，每天最多一次；失败会在下一轮重试。默认关闭。'),
   profileDir: asVolatile(z.string().default(''))
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
+  projectId: asVolatile(z.string().default(''))
+    .description('豆包「项目」id（纯数字）。填写后，插件创建的新会话会自动归档到该项目；留空则不归档。也可用环境变量 DSH_DOUBAO_PROJECT_ID 指定。'),
+  projectName: asVolatile(z.string().default(''))
+    .description('豆包「项目」名称（如 dsh-connect-doubao-plus）。只填名字时，插件会在账号里按名字查找，找不到就新建，然后把新会话归档进去；projectId 同时存在时以 id 为准。'),
 })
 
 /**

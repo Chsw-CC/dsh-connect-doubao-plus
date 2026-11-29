@@ -37,6 +37,8 @@ import {
   AUTO_CHECKIN_FIELD,
   ENABLED_MODEL_IDS_FIELD,
   PROFILE_DIR_FIELD,
+  PROJECT_ID_FIELD,
+  PROJECT_NAME_FIELD,
   TOOL_EMULATION_FIELD,
   enabledIdsOf,
   profileDirOf,
@@ -59,6 +61,10 @@ function normalise(raw: unknown): Partial<DoubaoSettings> {
   if (typeof profile === 'string') out.profileDir = profile
   const auto = (raw as { autoCheckin?: unknown } | undefined)?.autoCheckin
   if (typeof auto === 'boolean') out.autoCheckin = auto
+  const project = (raw as { projectId?: unknown } | undefined)?.projectId
+  if (typeof project === 'string') out.projectId = project
+  const projectName = (raw as { projectName?: unknown } | undefined)?.projectName
+  if (typeof projectName === 'string') out.projectName = projectName
   return out
 }
 
@@ -106,6 +112,12 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     toolEmulation: (config as { toolEmulation?: unknown } | undefined)?.toolEmulation !== false,
     profileDir: profileDirOf(config) ?? '',
     autoCheckin: (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true,
+    projectId: typeof (config as { projectId?: unknown } | undefined)?.projectId === 'string'
+      ? (config as { projectId: string }).projectId.trim()
+      : '',
+    projectName: typeof (config as { projectName?: unknown } | undefined)?.projectName === 'string'
+      ? (config as { projectName: string }).projectName.trim()
+      : '',
   }
   const stored = readStoredSettings(path)
   return {
@@ -115,6 +127,8 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     toolEmulation: stored.toolEmulation ?? base.toolEmulation,
     profileDir: stored.profileDir ?? base.profileDir,
     autoCheckin: stored.autoCheckin ?? base.autoCheckin,
+    projectId: stored.projectId ?? base.projectId,
+    projectName: stored.projectName ?? base.projectName,
   }
 }
 
@@ -136,6 +150,8 @@ export function writeStoredSetting(
     && field !== TOOL_EMULATION_FIELD
     && field !== PROFILE_DIR_FIELD
     && field !== AUTO_CHECKIN_FIELD
+    && field !== PROJECT_ID_FIELD
+    && field !== PROJECT_NAME_FIELD
   ) {
     throw new Error(`field ${field} is not persistable`)
   }
@@ -149,6 +165,23 @@ export function writeStoredSetting(
     if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
     if (field === TOOL_EMULATION_FIELD) next.toolEmulation = value
     else next.autoCheckin = value
+  } else if (field === PROJECT_NAME_FIELD) {
+    if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
+    const trimmedName = value.trim()
+    if (trimmedName === '') delete next.projectName
+    else next.projectName = trimmedName
+  } else if (field === PROJECT_ID_FIELD) {
+    // 项目 id 单独一支：写错分支会让 projectId 落进 profileDir，既丢配置又污染
+    // 一个毫不相干的字段（profileDir 一旦变脏，模型发现会去读一个不存在的目录）。
+    if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
+    const trimmed = value.trim()
+    if (trimmed === '') {
+      delete next.projectId
+    } else if (!/^\d{10,20}$/.test(trimmed)) {
+      throw new Error(`${field} must be a numeric project id`)
+    } else {
+      next.projectId = trimmed
+    }
   } else {
     if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
     next.profileDir = value

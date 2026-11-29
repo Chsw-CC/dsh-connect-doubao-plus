@@ -14,7 +14,7 @@
  * Credentials are read into memory only and are never printed.
  */
 import { loadDoubaoCredentials } from './doubao-auth.ts'
-import { streamChat, probeAccount, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { streamChat, probeAccount, moveConversationToProject, listProjects, ensureProject, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
 import { DOUBAO_MODELS, findDoubaoModel, findReasoningLevel, isKnownModelId, isTaskModel } from './doubao-catalog.ts'
 import { liveModels, refreshDiscovery } from './doubao-discovery.ts'
@@ -29,6 +29,10 @@ interface Options {
   modelKey?: string | undefined
   /** Reasoning level id. */
   reasoningLevel?: string | undefined
+  /** 豆包「项目」id：本回合新建的会话归档进去。 */
+  projectId?: string | undefined
+  /** 豆包「项目」名称：按名字查找，找不到就新建。 */
+  projectName?: string | undefined
 }
 
 function parseArgs(argv: string[]): Options {
@@ -47,11 +51,15 @@ function parseArgs(argv: string[]): Options {
       }
       options.reasoningLevel = value
     }
+    else if (arg === '--project') options.projectId = argv[++i] ?? options.projectId
+    else if (arg === '--project-name') options.projectName = argv[++i] ?? options.projectName
     else if (arg === '--timeout') options.timeoutMs = Number(argv[++i]) || options.timeoutMs
     else if (arg === '--help' || arg === '-h') {
       process.stdout.write(
         'Usage: cli-probe [--prompt <text>] [--model <key>] [--thinking <low|mid|high>]\n' +
-        '                 [--json] [--timeout <ms>]\n\n' +
+        '                 [--project <id>] [--project-name <name>] [--json] [--timeout <ms>]\n\n' +
+        '  --project       豆包「项目」id：新会话归档进去（默认读 DSH_DOUBAO_PROJECT_ID）\n' +
+        '  --project-name  豆包「项目」名称：按名字查找，找不到就新建（默认读 DSH_DOUBAO_PROJECT_NAME）\n' +
         `  --model      any real model_item_key. Built-in keys:\n` +
         `               ${DOUBAO_MODELS.map((m) => `${m.id} (${m.name})`).join(', ')}\n` +
         `               Third-party keys published by the live menu (person-…, e.g.\n` +
@@ -187,6 +195,36 @@ async function main(): Promise<number> {
       },
     })
 
+    // 「项目」归档：探针新建的会话按 --project / DSH_DOUBAO_PROJECT_ID 移入项目。
+    // 先核对项目存在，再发起归档；归档失败只降级为提示，不把一个成功的回合判失败。
+    const projectId = (options.projectId ?? process.env.DSH_DOUBAO_PROJECT_ID ?? '').trim()
+    const projectName = (options.projectName ?? process.env.DSH_DOUBAO_PROJECT_NAME ?? '').trim()
+    let projectRow: { projectId: string; name: string | null; archived: boolean; created?: boolean } | null = null
+    if ((projectId !== '' || projectName !== '') && result.conversationId !== undefined) {
+      try {
+        // id 优先：明确的 id 不做任何猜测；只给名字时才走「查—没有就建」。
+        let targetId = projectId
+        let targetName: string | null = null
+        let created = false
+        if (targetId === '') {
+          const ensured = await ensureProject(credentials, projectName)
+          targetId = ensured.project.projectId
+          targetName = ensured.project.name
+          created = ensured.created
+        } else {
+          const projects = await listProjects(credentials)
+          const target = projects.find((project) => project.projectId === targetId)
+          if (target === undefined) throw new Error(`项目 ${targetId} 不在账号的项目列表中`)
+          targetName = target.name
+        }
+        await moveConversationToProject(credentials, result.conversationId, targetId)
+        projectRow = { projectId: targetId, name: targetName, archived: true, created }
+      } catch (error) {
+        projectRow = { projectId, name: null, archived: false }
+        process.stderr.write(`project archive failed: ${(error as Error).message}\n`)
+      }
+    }
+
     out(options.json
       ? {
           event: 'completion',
@@ -200,6 +238,7 @@ async function main(): Promise<number> {
           thinking: result.thinking,
           conversationId: result.conversationId ?? null,
           messageId: result.messageId ?? null,
+          project: projectRow,
           text: result.text,
         }
       : [
@@ -208,6 +247,8 @@ async function main(): Promise<number> {
           `requested: ${requestedModel.id} (${requestedModel.name})`,
           `server tag: ${result.model ?? 'not reported'}`,
           `thinking : ${result.thinking} (effort ${requestedLevel.level}${requestedLevel.verified ? '' : ', unverified'})`,
+          `conversation: ${result.conversationId ?? 'not reported'}`,
+          `project  : ${projectRow === null ? '未配置' : `${projectRow.name ?? '?'} (${projectRow.projectId})${projectRow.created === true ? ' 新建' : ''} ${projectRow.archived ? '已归档' : '归档失败'}`}`,
           `reply    : ${result.text}`,
         ].join('\n'))
     return 0
