@@ -2018,6 +2018,235 @@ export async function stopGeneration(
   }
 }
 
+/**
+ * 豆包「项目」接口。
+ *
+ * 会话与项目是服务端关联，聊天请求本身没有项目字段：官方网页在会话建立后
+ * 调用 `move_conversation` 把对话移入项目（cmd 4603，实测 2026-11-29）。因此
+ * 「自动归档」= 新会话拿到 conversation_id 后补一次 move，而不是改聊天请求。
+ */
+export const PROJECT_LIST_ENDPOINT = 'https://www.doubao.com/im/project/list'
+export const PROJECT_MOVE_CONVERSATION_ENDPOINT = 'https://www.doubao.com/im/project/move_conversation'
+/** Create a project (cmd 4600). Verified 2026-11-29 against the live account. */
+export const PROJECT_CREATE_ENDPOINT = 'https://www.doubao.com/im/project/create'
+/** Delete a project (cmd 4602). */
+export const PROJECT_DELETE_ENDPOINT = 'https://www.doubao.com/im/project/delete'
+
+/** One project row as the account sees it. */
+export interface DoubaoProjectSummary {
+  projectId: string
+  name: string
+  conversationCount: number
+}
+
+/** Own timeout for project calls: they are housekeeping, never on the turn's path. */
+const PROJECT_REQUEST_TIMEOUT_MS = 8_000
+
+interface ProjectCallOptions {
+  signal?: AbortSignal
+}
+
+/**
+ * POST one `/im/*` command and return its `downlink_body`.
+ *
+ * The captured browser request carries `content-type: application/json;
+ * encoding=utf-8`; the plain `application/json` that `buildHeaders` defaults to
+ * is rejected with `712012002 不支持编码类型`, so the suffix is mandatory here.
+ */
+async function postImCommand(
+  credentials: DoubaoCredentials,
+  endpoint: string,
+  cmd: number,
+  uplinkKey: string,
+  uplinkBody: Record<string, unknown>,
+  options: ProjectCallOptions = {},
+): Promise<Record<string, unknown>> {
+  const url = buildQueryUrl(endpoint, credentials.pairs.get('msToken'))
+  const headers = buildHeaders(credentials, {
+    'content-type': 'application/json; encoding=utf-8',
+  })
+  delete headers['last-event-id']
+  const epoch = renewalEpoch
+  const timeout = AbortSignal.timeout(PROJECT_REQUEST_TIMEOUT_MS)
+  const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      cmd,
+      uplink_body: { [uplinkKey]: uplinkBody },
+      sequence_id: randomUUID(),
+      channel: 2,
+      version: '1',
+    }),
+    signal,
+  })
+  absorbSetCookies(res.headers, epoch)
+  const text = await res.text()
+  if (!res.ok) throw new Error(`Doubao ${endpoint} failed with HTTP ${res.status}.`)
+  let parsed: { status_code?: number; status_desc?: string; downlink_body?: Record<string, unknown> }
+  try {
+    parsed = JSON.parse(text) as typeof parsed
+  } catch {
+    throw new Error(`Doubao ${endpoint} returned a non-JSON response.`)
+  }
+  if (parsed.status_code !== 0) {
+    throw new Error(`Doubao ${endpoint} refused (status_code=${String(parsed.status_code)} ${parsed.status_desc ?? ''}).`)
+  }
+  return parsed.downlink_body ?? {}
+}
+
+/**
+ * Conversations already filed into a project, so a retried turn or a second
+ * continuation never re-issues the same move. Keyed `project:conversation`.
+ */
+const projectMovesDone = new Set<string>()
+
+/**
+ * Move one conversation into a project.
+ *
+ * Idempotent per (project, conversation); the server's own answer is the only
+ * success signal (`success: true`), anything else throws so the caller can log
+ * it instead of pretending the archive worked.
+ */
+export async function moveConversationToProject(
+  credentials: DoubaoCredentials,
+  conversationId: string,
+  projectId: string,
+  options: ProjectCallOptions = {},
+): Promise<void> {
+  const key = `${projectId}:${conversationId}`
+  if (projectMovesDone.has(key)) return
+  const body = await postImCommand(
+    credentials,
+    PROJECT_MOVE_CONVERSATION_ENDPOINT,
+    4603,
+    'move_conversation_to_project_uplink_body',
+    {
+      client_request_id: randomUUID(),
+      conversation_id: conversationId,
+      target_project_id: projectId,
+    },
+    options,
+  )
+  const downlink = body.move_conversation_to_project_downlink_body as { success?: unknown } | undefined
+  if (downlink?.success !== true) {
+    throw new Error('豆包拒绝了会话归档（success 不是 true）。')
+  }
+  projectMovesDone.add(key)
+}
+
+/** The account's projects, newest first, as the sidebar lists them. */
+export async function listProjects(
+  credentials: DoubaoCredentials,
+  options: ProjectCallOptions = {},
+): Promise<DoubaoProjectSummary[]> {
+  const body = await postImCommand(
+    credentials,
+    PROJECT_LIST_ENDPOINT,
+    4605,
+    'list_projects_uplink_body',
+    {
+      limit: 50,
+      include_invisible_projects: true,
+      sort_type: 1,
+      group_conversation_filter_param: { exclude_archive: true },
+    },
+    options,
+  )
+  const downlink = body.list_projects_downlink_body as { projects?: unknown } | undefined
+  const rows = Array.isArray(downlink?.projects) ? downlink.projects : []
+  return rows.flatMap((row): DoubaoProjectSummary[] => {
+    if (row === null || typeof row !== 'object') return []
+    const record = row as { project_id?: unknown; name?: unknown; conversation_count?: unknown; status?: unknown }
+    if (typeof record.project_id !== 'string') return []
+    // `include_invisible_projects: true` also returns tombstones — deleted
+    // projects linger with an empty name and `status` 0 (2026-11-29: two rows
+    // stayed for minutes after a delete). Filtering them keeps "find project by
+    // name" from matching a phantom and keeps the doctor listing honest.
+    if (record.status !== undefined && Number(record.status) !== 1) return []
+    return [{
+      projectId: record.project_id,
+      name: typeof record.name === 'string' ? record.name : '',
+      conversationCount: Number(record.conversation_count ?? 0) || 0,
+    }]
+  })
+}
+
+/**
+ * Create a project and return its id.
+ *
+ * cmd 4600 / `create_project_uplink_body` with just `{ name }`: the server fills
+ * in `display_order`, `ccm_*` and the rest itself. The created row comes back
+ * under `create_project_downlink_body.project`, which is the only place the new
+ * id appears.
+ */
+export async function createProject(
+  credentials: DoubaoCredentials,
+  name: string,
+  options: ProjectCallOptions = {},
+): Promise<DoubaoProjectSummary> {
+  const trimmed = name.trim()
+  if (trimmed === '') throw new Error('项目名不能为空。')
+  const body = await postImCommand(
+    credentials,
+    PROJECT_CREATE_ENDPOINT,
+    4600,
+    'create_project_uplink_body',
+    { name: trimmed },
+    options,
+  )
+  const downlink = body.create_project_downlink_body as { project?: unknown } | undefined
+  const project = downlink?.project as { project_id?: unknown; name?: unknown } | undefined
+  if (typeof project?.project_id !== 'string') {
+    throw new Error('豆包创建了项目但没有返回 project_id。')
+  }
+  return {
+    projectId: project.project_id,
+    name: typeof project.name === 'string' ? project.name : trimmed,
+    conversationCount: 0,
+  }
+}
+
+/** Delete one project (cmd 4602). Only used by tests and explicit cleanup. */
+export async function deleteProject(
+  credentials: DoubaoCredentials,
+  projectId: string,
+  options: ProjectCallOptions = {},
+): Promise<void> {
+  const body = await postImCommand(
+    credentials,
+    PROJECT_DELETE_ENDPOINT,
+    4602,
+    'delete_project_uplink_body',
+    { project_id: projectId },
+    options,
+  )
+  const downlink = body.delete_project_downlink_body as { success?: unknown } | undefined
+  if (downlink?.success !== true) throw new Error('豆包拒绝删除该项目（success 不是 true）。')
+}
+
+/**
+ * Find a project by its exact display name, creating it when missing.
+ *
+ * This is the "配置一次名字就够" path: the user names the target project once
+ * (`projectName` / `DSH_DOUBAO_PROJECT_NAME`) and the plugin adopts the id the
+ * account already has, or makes the project on first use — so a fresh install
+ * does not need the id pasted in from a browser session.
+ */
+export async function ensureProject(
+  credentials: DoubaoCredentials,
+  name: string,
+  options: ProjectCallOptions = {},
+): Promise<{ project: DoubaoProjectSummary; created: boolean }> {
+  const trimmed = name.trim()
+  if (trimmed === '') throw new Error('项目名不能为空。')
+  const projects = await listProjects(credentials, options)
+  const existing = projects.find((project) => project.name === trimmed)
+  if (existing !== undefined) return { project: existing, created: false }
+  return { project: await createProject(credentials, trimmed, options), created: true }
+}
+
 export async function consumeStream(
   response: Response,
   callbacks?: StreamCallbacks,

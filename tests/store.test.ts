@@ -99,7 +99,7 @@ describe('writeStoredSetting', () => {
 describe('withStoredSettings', () => {
   it('falls back to the Loader config when no file exists', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
-    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false })
+    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '' })
   })
 
   it('lets the file win over the Loader config', () => {
@@ -147,6 +147,8 @@ describe('withStoredSettings', () => {
       toolEmulation: true,
       profileDir: '',
       autoCheckin: false,
+      projectId: '',
+      projectName: '',
     })
     expect(withStoredSettings({ enabledModelIds: [] }, file).enabledModelIds).toBeUndefined()
   })

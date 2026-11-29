@@ -53,6 +53,8 @@ import {
 import {
   chat,
   assembleReplyText,
+  moveConversationToProject,
+  ensureProject,
   stopGeneration,
   DoubaoUpstreamError,
   classifyDoubaoFailure,
@@ -907,6 +909,19 @@ export interface DoubaoShimOptions {
    * setting without restarting the host.
    */
   toolEmulation?: () => boolean
+  /**
+   * 豆包「项目」id：新会话在 ACK 拿到 conversation_id 后自动归档进去。
+   *
+   * Read per request (live setting); returning `undefined` disables archiving.
+   */
+  projectId?: () => string | undefined
+  /**
+   * 豆包「项目」名称：`projectId` 未配置时按名字解析（找不到就建）。
+   *
+   * Read per request; resolved ids are cached per process for
+   * {@link PROJECT_NAME_TTL_MS} so归档不会每轮都多打一次 list/create。
+   */
+  projectName?: () => string | undefined
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
 }
@@ -1299,6 +1314,98 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
   const emulationOn = options.toolEmulation ?? (() => true)
 
+  /** 项目归档落点；未配置时返回 undefined，整套逻辑直接短路。 */
+  const projectTargetOn = options.projectId ?? (() => undefined)
+  /** 只配了名字时的解析来源；与 projectId 互斥，id 优先。 */
+  const projectNameOn = options.projectName ?? (() => undefined)
+
+  /**
+   * How long a name→id resolution is trusted.
+   *
+   * The list call costs one round trip; doing it per turn would put a项目请求 in
+   * front of every reply. Ten minutes is long enough to cover a work session and
+   * short enough that a project renamed/deleted in the Doubao UI repairs itself.
+   */
+  const PROJECT_NAME_TTL_MS = 10 * 60_000
+  let resolvedProject: { name: string; projectId: string; at: number } | undefined
+  /** One in-flight resolution per name, so concurrent turns do not create twice. */
+  let resolving: { name: string; promise: Promise<string | undefined> } | undefined
+
+  /**
+   * Resolve the archive target: a configured id wins, otherwise look the name up
+   * (creating the project on first use).
+   *
+   * Never throws —归档 is housekeeping, and the caller treats `undefined` as
+   * "nothing to do this turn".
+   */
+  const resolveProjectTarget = async (): Promise<string | undefined> => {
+    const fixed = projectTargetOn()
+    if (fixed !== undefined) return fixed
+    const name = projectNameOn()
+    if (name === undefined) return undefined
+    if (resolvedProject !== undefined && resolvedProject.name === name && Date.now() - resolvedProject.at < PROJECT_NAME_TTL_MS) {
+      return resolvedProject.projectId
+    }
+    if (resolving !== undefined && resolving.name === name) return await resolving.promise
+    let credentials: DoubaoCredentials
+    try {
+      credentials = resolveCredentials()
+    } catch {
+      return undefined
+    }
+    if (!credentials.ok) return undefined
+    const promise = ensureProject(credentials, name)
+      .then(({ project }) => {
+        resolvedProject = { name, projectId: project.projectId, at: Date.now() }
+        return project.projectId
+      })
+      .catch((error: unknown) => {
+        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+          process.stderr.write(`[project] 解析项目「${name}」失败: ${String(error)}\n`)
+        }
+        return undefined
+      })
+      .finally(() => {
+        if (resolving?.promise === promise) resolving = undefined
+      })
+    resolving = { name, promise }
+    return await promise
+  }
+
+  /**
+   * File a freshly-created conversation into the configured project.
+   *
+   * Fire-and-forget: 会话已经建好、回复照常返回，归档失败只影响「项目」侧栏
+   * 的归类，不能把一整轮成功对话标成失败。成功过的 (project, conversation)
+   * 由 `moveConversationToProject` 去重，续聊也不重复归档。
+   */
+  const archiveConversation = (
+    conversationId: string | undefined,
+    isContinuation: boolean,
+    projectId: string | undefined = projectTargetOn(),
+  ): void => {
+    if (conversationId === undefined || isContinuation) return
+    if (projectId === undefined && projectNameOn() === undefined) return
+    let credentials: DoubaoCredentials
+    try {
+      credentials = resolveCredentials()
+    } catch {
+      return
+    }
+    if (!credentials.ok) return
+    const target = projectId === undefined ? resolveProjectTarget() : Promise.resolve(projectId)
+    void target
+      .then(async (resolved) => {
+        if (resolved === undefined) return
+        await moveConversationToProject(credentials, conversationId, resolved)
+      })
+      .catch((error: unknown) => {
+        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+          process.stderr.write(`[project] 归档 ${conversationId} 失败: ${String(error)}\n`)
+        }
+      })
+  }
+
   // Per-process shared secret. In memory only; pi-ai sends it as
   // `Authorization: Bearer`, the shim validates it, and it is never
   // forwarded upstream — Doubao authenticates on its own cookie jar.
@@ -1648,6 +1755,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
           turnAccepted = true
           flushEmulatedText()
+        }
+        // 新会话已建好：归档到配置的「项目」。续聊不重复归档，
+        // (project, conversation) 的成功记录由上游去重。
+        if (ids.conversationId !== undefined && !accounting.isContinuationTurn) {
+          archiveConversation(ids.conversationId, false)
         }
       },
     }
@@ -2107,6 +2219,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         }
         const completedAt = Date.now()
         remember(result.conversationId)
+        // 非流式路径没有 SSE_ACK 回调，会话 id 只在结果里：同样归档一次。
+        archiveConversation(result.conversationId, isContinuationTurn)
         // Same contract as the streaming path: the fence is parsed out of the
         // visible text and becomes tool_calls, never prose the user must read.
         const emulated = emulate

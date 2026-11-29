@@ -38,7 +38,7 @@ import {
   discoverDoubaoModels,
   enabledModelsOf,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
+import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
@@ -224,7 +224,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '' }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -260,6 +260,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     shim = createDoubaoShim({
       // Read live so a settings change takes effect without a host restart.
       toolEmulation: () => toolEmulationOf(current),
+      // 新会话自动归档到配置的豆包「项目」；留空则不归档。
+      projectId: () => projectIdOf(current),
+      // 只填名字也能归档：先按名字查账号里的项目，没有就建一个。
+      projectName: () => projectNameOf(current),
       stats,
     })
     let invalidateAdapter: (() => void) | undefined
