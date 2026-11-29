@@ -23,99 +23,146 @@
  */
 export const DOUBAO_CARD_CSS = `
 .dbq-card { display: flex; flex-direction: column; gap: 16px; padding: 16px 18px;
-  border: 1px solid #262b33; border-radius: 14px; color: #e8eaed;
+  border: 1px solid var(--dsw-alias-border-l4, #262b33); border-radius: 14px;
+  color: var(--dsw-alias-label-primary, #e8eaed);
   background:
     radial-gradient(120% 150% at 0% 0%, rgba(74, 158, 255, .12), transparent 58%),
-    linear-gradient(180deg, #191c22 0%, #14161b 100%);
+    linear-gradient(180deg, rgba(255, 255, 255, .03), transparent 60%),
+    var(--dsw-alias-bg-layer-3, #14161b);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 12px 30px -14px rgba(0, 0, 0, .8);
   font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
 
 .dbq-head { display: flex; align-items: baseline; justify-content: space-between;
   gap: 12px; padding-bottom: 2px; }
 .dbq-title { font-weight: 600; font-size: 15px; letter-spacing: .01em; }
-.dbq-sub { color: #9aa0a6; font-size: 12px; }
+.dbq-sub { color: var(--dsw-alias-label-secondary, #9aa0a6); font-size: 12px; }
 
 .dbq-section { display: flex; flex-direction: column; gap: 10px; }
 /* Hairline instead of a box per section: five bordered boxes read as a form,
    one card with dividers reads as a panel. */
-.dbq-section + .dbq-section { padding-top: 16px; border-top: 1px solid #21252c; }
+.dbq-section + .dbq-section {
+  padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l4, #21252c); }
 .dbq-section-title { font-weight: 600; font-size: 12px; letter-spacing: .05em;
-  color: #b6bdc7; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  color: var(--dsw-alias-label-secondary, #b6bdc7); display: flex; align-items: center;
+  justify-content: space-between; gap: 8px; }
 /* Counts and the plan name double as a pill, so they stop competing with the
    section label for the same visual weight. */
-.dbq-count { color: #a8bdd4; font-size: 11px; font-weight: 500; letter-spacing: 0;
-  background: #1e242c; border: 1px solid #2b323c; border-radius: 999px; padding: 1px 8px; }
-.dbq-note { color: #9aa0a6; font-size: 12px; }
+.dbq-count { color: var(--dsw-alias-label-secondary, #a8bdd4); font-size: 11px;
+  font-weight: 500; letter-spacing: 0; background: var(--dsw-alias-bg-module-platform, #1e242c);
+  border: 1px solid var(--dsw-alias-border-l4, #2b323c); border-radius: 999px; padding: 1px 8px; }
+.dbq-note { color: var(--dsw-alias-label-secondary, #9aa0a6); font-size: 12px; }
 
 /* One raised panel per window: the row is the unit of the quota area, so it
    carries the surface instead of sitting bare on the card. */
 .dbq-row { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
-  background: #13161b; border: 1px solid #20242b; border-radius: 10px;
+  background: var(--dsw-alias-bg-module-platform, #13161b);
+  border: 1px solid var(--dsw-alias-border-l4, #20242b); border-radius: 10px;
   transition: border-color .15s ease, background .15s ease; }
-.dbq-row:hover { border-color: #2c333d; background: #151920; }
+.dbq-row:hover { background: var(--dsw-alias-interactive-bg-hover, #151920); }
 .dbq-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.dbq-label { font-weight: 500; font-size: 12.5px; color: #dfe3e8; }
+.dbq-label { font-weight: 500; font-size: 12.5px; color: var(--dsw-alias-label-primary, #dfe3e8); }
 /* The loud element of the row: what is left, at a size the eye lands on first. */
-.dbq-figure { font-size: 14px; font-weight: 600; color: #eef2f7; white-space: nowrap; }
-.dbq-figure-sub { color: #9aa0a6; font-size: 12px; font-weight: 400; }
+.dbq-figure { font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary, #eef2f7);
+  white-space: nowrap; }
+.dbq-figure-sub { color: var(--dsw-alias-label-secondary, #9aa0a6);
+  font-size: 12px; font-weight: 400; }
 .dbq-row-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.dbq-meta { color: #9aa0a6; font-size: 11.5px; white-space: nowrap; }
-.dbq-bar { height: 8px; border-radius: 999px; background: #1c2027; overflow: hidden;
+.dbq-meta { color: var(--dsw-alias-label-secondary, #9aa0a6); font-size: 11.5px;
+  white-space: nowrap; }
+.dbq-bar { height: 8px; border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform, #1c2027); overflow: hidden;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .03); }
-.dbq-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #60a5fa);
+.dbq-fill { height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg,
+    var(--dsw-alias-state-business-primary, #3b82f6),
+    color-mix(in srgb, var(--dsw-alias-state-business-primary, #60a5fa) 62%, transparent));
   box-shadow: 0 0 10px rgba(74, 158, 255, .4);
   transition: width .5s cubic-bezier(.22, .61, .36, 1), background .2s ease; }
-.dbq-fill.dbq-warn { background: linear-gradient(90deg, #d97706, #fbbf24);
+.dbq-fill.dbq-warn { background: linear-gradient(90deg,
+    var(--dsw-alias-state-warn-primary, #d97706),
+    color-mix(in srgb, var(--dsw-alias-state-warn-primary, #fbbf24) 78%, transparent));
   box-shadow: 0 0 10px rgba(245, 166, 35, .38); }
-.dbq-fill.dbq-full { background: linear-gradient(90deg, #dc2626, #ef4444);
+.dbq-fill.dbq-full { background: linear-gradient(90deg,
+    var(--dsw-alias-state-error-primary, #dc2626),
+    color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 72%, transparent));
   box-shadow: 0 0 10px rgba(229, 83, 75, .42); }
 
 .dbq-state { display: flex; align-items: center; gap: 8px; }
-.dbq-dot { width: 8px; height: 8px; border-radius: 999px; flex: none; background: #4a9eff;
+.dbq-dot { width: 8px; height: 8px; border-radius: 999px; flex: none;
+  background: var(--dsw-alias-state-business-primary, #4a9eff);
   box-shadow: 0 0 0 3px rgba(74, 158, 255, .18); }
-.dbq-dot.dbq-warn { background: #f5a623; box-shadow: 0 0 0 3px rgba(245, 166, 35, .18); }
-.dbq-dot.dbq-bad { background: #e5534b; box-shadow: 0 0 0 3px rgba(229, 83, 75, .2); }
-.dbq-state-text { color: #e8eaed; }
-.dbq-profile { color: #8b929b; font-size: 11.5px; word-break: break-all; }
+.dbq-dot.dbq-warn {
+  background: var(--dsw-alias-state-warn-primary, #f5a623);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f5a623) 18%, transparent); }
+.dbq-dot.dbq-bad {
+  background: var(--dsw-alias-state-error-primary, #e5534b);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 20%, transparent); }
+.dbq-state-text { color: var(--dsw-alias-label-primary, #e8eaed); }
+.dbq-profile { color: var(--dsw-alias-label-tertiary, #8b929b); font-size: 11.5px;
+  word-break: break-all; }
 
 .dbq-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.dbq-btn { appearance: none; border: 1px solid #333a44; background: #20242b; color: #e8eaed;
+.dbq-btn { appearance: none; border: 1px solid var(--dsw-alias-border-l4, #333a44);
+  background: var(--dsw-alias-bg-module-platform, #20242b);
+  color: var(--dsw-alias-label-primary, #e8eaed);
   border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 500; cursor: pointer;
   transition: background .15s ease, border-color .15s ease, transform .06s ease; }
-.dbq-btn:hover:not(:disabled) { background: #272d36; border-color: #3f4956; }
+.dbq-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, #272d36); border-color: var(--dsw-alias-border-l4, #3f4956); }
 .dbq-btn:active:not(:disabled) { transform: translateY(1px); }
-.dbq-btn:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+.dbq-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #60a5fa); outline-offset: 2px; }
 .dbq-btn:disabled { opacity: .45; cursor: not-allowed; }
-.dbq-btn.dbq-primary { border-color: #3b82f6; background: #2563eb; color: #fff; }
-.dbq-btn.dbq-primary:hover:not(:disabled) { background: #2f6ff0; border-color: #60a5fa; }
-.dbq-btn.dbq-dirty { border-color: #f5a623; background: #3a2c15; color: #ffd79a; }
-.dbq-dirty-flag { color: #f5a623; font-size: 12px; }
+.dbq-btn.dbq-primary {
+  border-color: var(--dsw-alias-state-business-primary, #3b82f6);
+  background: var(--dsw-alias-state-business-primary, #2563eb); color: #fff; }
+.dbq-btn.dbq-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2f6ff0) 84%, #fff);
+  border-color: var(--dsw-alias-state-business-primary, #60a5fa); }
+.dbq-btn.dbq-dirty {
+  border-color: var(--dsw-alias-state-warn-primary, #f5a623);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #3a2c15) 18%, transparent);
+  color: var(--dsw-alias-state-warn-primary, #ffd79a); }
+.dbq-dirty-flag {
+  color: var(--dsw-alias-state-warn-primary, #f5a623); font-size: 12px; }
 
 .dbq-models { display: flex; flex-direction: column; gap: 6px; }
 .dbq-model { display: flex; align-items: flex-start; gap: 9px; padding: 7px 10px; cursor: pointer;
-  border: 1px solid #20242b; border-radius: 8px; background: #13161b;
+  border: 1px solid var(--dsw-alias-border-l4, #20242b); border-radius: 8px;
+  background: var(--dsw-alias-bg-module-platform, #13161b);
   transition: background .15s ease, border-color .15s ease; }
-.dbq-model:hover { background: #161a20; border-color: #2b323c; }
-.dbq-model input[type=checkbox] { margin: 2px 0 0; flex: none; accent-color: #4a9eff; }
+.dbq-model:hover { background: var(--dsw-alias-interactive-bg-hover, #161a20); }
+.dbq-model input[type=checkbox] { margin: 2px 0 0; flex: none;
+  accent-color: var(--dsw-alias-state-business-primary, #4a9eff); }
 .dbq-model-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dbq-model-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.dbq-badge { font-size: 11px; color: #9fb2c8; background: #1e242c; border: 1px solid #2f3641;
+.dbq-badge { font-size: 11px; color: var(--dsw-alias-label-secondary, #9fb2c8);
+  background: var(--dsw-alias-bg-module-platform, #1e242c);
+  border: 1px solid var(--dsw-alias-border-l4, #2f3641);
   border-radius: 999px; padding: 0 7px; }
 /* The multiplier the client menu prints next to a model. Monospace-ish and
    narrow so a column of them lines up; a campaign tag is outlined instead of
    filled so a temporary promo cannot read as the standing price. */
-.dbq-rate { font-size: 11px; color: #ffcf7a; background: #2a2418; border: 1px solid #4a3c22;
+.dbq-rate { font-size: 11px; color: var(--dsw-alias-state-warn-primary, #ffcf7a);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #2a2418) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #4a3c22) 34%, transparent);
   border-radius: 999px; padding: 0 7px; font-variant-numeric: tabular-nums; }
-.dbq-rate-promo { color: #ffb4a8; background: transparent; border-style: dashed; }
+.dbq-rate-promo {
+  color: var(--dsw-alias-state-error-primary, #ffb4a8);
+  background: transparent; border-style: dashed; }
 /* The thinking ladder a model offers. A level the client declares but no real
    request has exercised yet is dimmed and dotted, never silently dropped. */
 .dbq-levels { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-.dbq-level { font-size: 11px; color: #8fa6bd; border: 1px solid #2f3641; border-radius: 6px;
+.dbq-level { font-size: 11px; color: var(--dsw-alias-label-secondary, #8fa6bd);
+  border: 1px solid var(--dsw-alias-border-l4, #2f3641); border-radius: 6px;
   padding: 0 5px; }
-.dbq-level-unverified { color: #7b8a99; border-style: dotted; }
-.dbq-model-desc { color: #9aa0a6; font-size: 11px; }
-.dbq-saved { color: #7fd18a; font-size: 12px; }
-.dbq-error { color: #ff9d99; font-size: 12px; }
+.dbq-level-unverified { color: var(--dsw-alias-label-tertiary, #7b8a99);
+  border-style: dotted; }
+.dbq-model-desc { color: var(--dsw-alias-label-secondary, #9aa0a6); font-size: 11px; }
+.dbq-saved {
+  color: var(--dsw-alias-state-success-primary, #7fd18a); font-size: 12px; }
+.dbq-error {
+  color: var(--dsw-alias-state-error-primary, #ff9d99); font-size: 12px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dbq-fill, .dbq-btn, .dbq-row, .dbq-model, .dbq-rate-trigger { transition: none; }
@@ -345,5 +392,42 @@ export const DOUBAO_CARD_CSS = `
   color: var(--dsw-alias-label-tertiary, #9aa0a6);
   border-top: 0.5px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.2));
   padding-top: 6px;
+}
+
+/* ---- light appearance ----------------------------------------------
+   The card used to be dark by construction: every surface was a literal
+   hex value, so it stayed a dark slab inside a light host no matter what
+   the system was set to. The host tokens are the seam, but they are not
+   guaranteed to track the appearance (their own scale is named "static"),
+   so follow the system here instead of assuming someone else will.
+
+   These names are re-declared, not invented: the values above already read
+   them, and a custom property cascades, so this block restyles the whole
+   card without repeating a single rule. Scoped to the card and to the
+   popover, which is portalled out of it and would otherwise keep the dark
+   values of whatever ancestor it lands in.
+
+   Contrast was re-checked against the light surfaces, not inherited: the
+   warm and cool accents are darkened until body text clears 4.5:1. */
+@media (prefers-color-scheme: light) {
+  .dbq-card,
+  .dbq-rate-popover {
+    --dsw-alias-bg-layer-3: #f7f8fa;
+    --dsw-alias-bg-module-platform: #eef1f5;
+    --dsw-alias-interactive-bg-hover: #e4e9f0;
+    --dsw-alias-border-l4: #d3d9e0;
+    --dsw-alias-label-primary: #1b1f24;
+    --dsw-alias-label-secondary: #4c5561;
+    --dsw-alias-label-tertiary: #5f6976;
+    --dsw-alias-state-business-primary: #1d4ed8;
+    --dsw-alias-state-warn-primary: #a3590b;
+    --dsw-alias-state-error-primary: #c0281f;
+    --dsw-alias-state-success-primary: #15733c;
+  }
+  .dbq-card {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7), 0 12px 30px -18px rgba(15, 23, 42, .28);
+  }
+  .dbq-bar { box-shadow: inset 0 0 0 1px rgba(15, 23, 42, .06); }
+  .dbq-fill { box-shadow: 0 0 10px rgba(29, 78, 216, .28); }
 }
 `
