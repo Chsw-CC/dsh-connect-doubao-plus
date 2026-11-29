@@ -277,13 +277,13 @@ export async function runDoctor(): Promise<DoctorReport> {
   })
 
   // ---- 6. project ------------------------------------------------------
-  // 「项目」归档是设置项，不是账号能力：未配置就跳过，配置了才核对 id 存在，
-  // 因为归档失败只会让新会话散落在「最近」，不会影响聊天本身。
+  // 「项目」是设置项，不是账号能力：未配置就跳过，配置了才核对 id 存在，
+  // 因为项目解析失败只会让新会话落在「最近」，不会影响聊天本身。
   const settings = readStoredSettings()
   const projectId = projectIdOf(settings)
   const projectName = projectNameOf(settings)
   if (projectId === undefined && projectName === undefined) {
-    checks.push({ name: 'project', status: 'skip', detail: '未配置项目：新会话不会归档（projectId / projectName / DSH_DOUBAO_PROJECT_ID / DSH_DOUBAO_PROJECT_NAME）' })
+    checks.push({ name: 'project', status: 'skip', detail: '未配置项目：新会话不会进入「项目」（projectId / projectName / DSH_DOUBAO_PROJECT_ID / DSH_DOUBAO_PROJECT_NAME）' })
   } else if (!credentials.ok) {
     checks.push({ name: 'project', status: 'skip', detail: 'no credentials' })
   } else {
@@ -297,7 +297,7 @@ export async function runDoctor(): Promise<DoctorReport> {
         checks.push({
           name: 'project',
           status: 'ok',
-          detail: `归档到「${target.name}」(${target.projectId})，当前 ${target.conversationCount} 个会话`,
+          detail: `新会话将建在「${target.name}」(${target.projectId})，当前 ${target.conversationCount} 个会话`,
           data: { configured: projectId ?? projectName, name: target.name, projectId: target.projectId, conversationCount: target.conversationCount },
         })
       } else {

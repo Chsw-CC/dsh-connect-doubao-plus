@@ -161,3 +161,54 @@ describe('settings: project fields', () => {
     expect(readStoredSettings(file).projectName).toBeUndefined()
   })
 })
+
+describe('buildChatBody 的项目绑定', () => {
+  it('把 project_id 写进建会话的两处字段，并按工作任务形态发出', async () => {
+    const { buildChatBody } = await import('../src/doubao-upstream.ts')
+    const body = buildChatBody('hi', {
+      modelKey: 'person-deepseek-v4-1-flash-261017',
+      taskMode: true,
+      project: { projectId: '38437326922973186', projectName: 'dsh-connect-doubao-plus' },
+    }) as {
+      option: {
+        agent_mode: number
+        conversation_init_option: { project_id?: string; need_ack_conversation?: boolean }
+        conversation_init_ext: { mode_id: string }
+        general_task_param: { project_id?: string; task_input_json?: string }
+      }
+      ext: { conversation_init_option: string; general_task_param: string }
+    }
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.conversation_init_option).toEqual({
+      project_id: '38437326922973186',
+      need_ack_conversation: true,
+    })
+    expect(JSON.parse(body.ext.conversation_init_option)).toEqual({
+      project_id: '38437326922973186',
+      need_ack_conversation: true,
+    })
+    expect(body.option.general_task_param.project_id).toBe('38437326922973186')
+    const taskInput = JSON.parse(body.option.general_task_param.task_input_json ?? '{}') as {
+      project_context?: { project_id?: string; project_name?: string; projectUserRole?: string }
+    }
+    expect(taskInput.project_context).toMatchObject({
+      project_id: '38437326922973186',
+      project_name: 'dsh-connect-doubao-plus',
+      projectUserRole: 'owner',
+    })
+    expect(JSON.parse(body.ext.general_task_param).project_id).toBe('38437326922973186')
+  })
+
+  it('续聊不带项目字段：项目只决定会话出生地', async () => {
+    const { buildChatBody } = await import('../src/doubao-upstream.ts')
+    const body = buildChatBody('hi', {
+      modelKey: 'person-deepseek-v4-1-flash-261017',
+      taskMode: true,
+      conversationId: '38457322720226050',
+      continueConversation: true,
+      project: { projectId: '38437326922973186' },
+    }) as { option: { conversation_init_option: Record<string, unknown> } }
+    expect(body.option.conversation_init_option.project_id).toBeUndefined()
+  })
+})

@@ -405,6 +405,26 @@ export interface ChatRequestOptions {
   workspace?: string
   /** DSH functions declared on this request; never expanded to undeclared tools. */
   declaredTools?: readonly InboundTool[]
+  /**
+   * Create the conversation inside a Doubao project.
+   *
+   * The project must be bound while the conversation is BORN: the client sends
+   * `option.conversation_init_option.project_id` and repeats it in
+   * `ext.general_task_param.task_input_json.project_context`. A conversation
+   * created outside a project cannot be moved in afterwards — the move endpoint
+   * rejects it with 712017004 （违反约束条件）, measured 2026-11-29 — so this is the
+   * only reliable route. Ignored when {@link conversationId} continues a thread
+   * that already has a home.
+   */
+  project?: ProjectBinding
+}
+
+/** A Doubao project, in the two shapes the wire wants it. */
+export interface ProjectBinding {
+  /** Numeric project id, e.g. `38437326922973186`. */
+  projectId: string
+  /** Display name, echoed into `project_context`; optional but improves logs. */
+  projectName?: string
 }
 
 /* ------------------------------------------------------------------ *
@@ -458,11 +478,30 @@ export function buildGeneralTaskParam(
   localMessageId: string,
   workspace: string,
   prompt?: string,
+  project?: ProjectBinding,
 ): Record<string, unknown> {
   const userData = findDoubaoUserDataDir()
   const agentWorkspace = userData === undefined
     ? join(tmpdir(), 'dsh-doubao-agent-workspace')
     : join(userData, 'Default', '.doubao', 'agent_mode', 'workspace')
+  const taskInput = prompt === undefined
+    ? undefined
+    : JSON.stringify({
+        text: prompt,
+        files: [],
+        skills: [],
+        ...(project === undefined
+          ? {}
+          : {
+              agents_md: { files: [], state: 2 },
+              project_context: {
+                project_id: project.projectId,
+                project_name: project.projectName ?? '',
+                projectUserRole: 'owner',
+                folders: [],
+              },
+            }),
+      })
   return {
     thread_local_message_id: [localMessageId],
     client_option: {
@@ -493,9 +532,10 @@ export function buildGeneralTaskParam(
       device_changed: false,
       sandbox_auth_type_changed: false,
     },
-    ...(prompt !== undefined
-      ? { task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }) }
-      : {}),
+    ...(project === undefined
+      ? {}
+      : { project_id: project.projectId, project_version: '0' }),
+    ...(taskInput === undefined ? {} : { task_input_json: taskInput }),
   }
 }
 
@@ -534,7 +574,15 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
   prompt = withImagePrefix(prompt, options)
   const model = findDoubaoModel(options.modelKey)
   const level = findReasoningLevel(options.reasoningLevel)
-  const task = taskModeEnabled(options)
+  /**
+   * Only a NEW conversation can be born inside a project; continuations inherit
+   * the home of the thread they continue (the server ignores the field there).
+   */
+  const project = options.continueConversation === true ? undefined : options.project
+  // A project conversation is a 工作任务 by definition: the client that owns
+  // projects only offers them on the 工作 side, and its captured request carries
+  // agent_mode 1 / mode_id "3" together with the project binding.
+  const task = taskModeEnabled(options) || project !== undefined
   // A DISCOVERED 「工作任务」 model (a third-party `person-*` slug, say) is not in
   // the static catalog, so `isTaskModel` cannot recognise it; the shim resolves
   // that case from the live catalog and passes it down as `taskMode`.
@@ -585,6 +633,7 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         localMessageId,
         taskWorkspaceOf(options),
         taskModelSelected ? prompt : undefined,
+        project,
       )
     : plainTaskParam
   const modelExtraParams: Record<string, string> = taskModelSelected
@@ -641,7 +690,10 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // A continuation reuses the server-side thread: `false` + the id it issued.
       // Anything else starts a new conversation.
       need_create_conversation: options.continueConversation !== true,
-      conversation_init_option: { need_ack_conversation: true },
+      conversation_init_option: {
+        ...(project === undefined ? {} : { project_id: project.projectId }),
+        need_ack_conversation: true,
+      },
       ...(taskModelSelected && options.continueConversation !== true
         ? { conversation_mode: 2 }
         : {}),
@@ -722,7 +774,10 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       general_task_param: JSON.stringify(taskParam),
       collection_id: '',
       is_finish: '1',
-      conversation_init_option: JSON.stringify({ need_ack_conversation: true }),
+      conversation_init_option: JSON.stringify({
+        ...(project === undefined ? {} : { project_id: project.projectId }),
+        need_ack_conversation: true,
+      }),
       commerce_credit_config_enable: '0',
       // The skill axis. Absent (or "0") is ordinary chat; `imageGen` turns the
       // reply into a creation block with generated images. A JSON STRING — the
@@ -2021,12 +2076,13 @@ export async function stopGeneration(
 /**
  * 豆包「项目」接口。
  *
- * 会话与项目是服务端关联，聊天请求本身没有项目字段：官方网页在会话建立后
- * 调用 `move_conversation` 把对话移入项目（cmd 4603，实测 2026-11-29）。因此
- * 「自动归档」= 新会话拿到 conversation_id 后补一次 move，而不是改聊天请求。
+ * 会话与项目的绑定发生在**创建时**：新建会话的 `/chat/completion` 请求在
+ * `option.conversation_init_option.project_id` 里带上项目 id（并重复在
+ * `ext.general_task_param.task_input_json.project_context`）。事后调用
+ * `move_conversation` 补挂会被服务端以 712017004（违反约束条件）拒绝——
+ * 2026-11-29 实测，所以归档只能走「出生即在项目内」，不能靠搬。
  */
 export const PROJECT_LIST_ENDPOINT = 'https://www.doubao.com/im/project/list'
-export const PROJECT_MOVE_CONVERSATION_ENDPOINT = 'https://www.doubao.com/im/project/move_conversation'
 /** Create a project (cmd 4600). Verified 2026-11-29 against the live account. */
 export const PROJECT_CREATE_ENDPOINT = 'https://www.doubao.com/im/project/create'
 /** Delete a project (cmd 4602). */
@@ -2096,47 +2152,6 @@ async function postImCommand(
   return parsed.downlink_body ?? {}
 }
 
-/**
- * Conversations already filed into a project, so a retried turn or a second
- * continuation never re-issues the same move. Keyed `project:conversation`.
- */
-const projectMovesDone = new Set<string>()
-
-/**
- * Move one conversation into a project.
- *
- * Idempotent per (project, conversation); the server's own answer is the only
- * success signal (`success: true`), anything else throws so the caller can log
- * it instead of pretending the archive worked.
- */
-export async function moveConversationToProject(
-  credentials: DoubaoCredentials,
-  conversationId: string,
-  projectId: string,
-  options: ProjectCallOptions = {},
-): Promise<void> {
-  const key = `${projectId}:${conversationId}`
-  if (projectMovesDone.has(key)) return
-  const body = await postImCommand(
-    credentials,
-    PROJECT_MOVE_CONVERSATION_ENDPOINT,
-    4603,
-    'move_conversation_to_project_uplink_body',
-    {
-      client_request_id: randomUUID(),
-      conversation_id: conversationId,
-      target_project_id: projectId,
-    },
-    options,
-  )
-  const downlink = body.move_conversation_to_project_downlink_body as { success?: unknown } | undefined
-  if (downlink?.success !== true) {
-    throw new Error('豆包拒绝了会话归档（success 不是 true）。')
-  }
-  projectMovesDone.add(key)
-}
-
-/** The account's projects, newest first, as the sidebar lists them. */
 export async function listProjects(
   credentials: DoubaoCredentials,
   options: ProjectCallOptions = {},
