@@ -65,6 +65,26 @@ describe('710020202 — a continuation the server rejects', () => {
     expect(fit.messages[fit.messages.length - 1]!.content).toContain('第199轮')
   })
 
+  it('keeps the LONGEST suffix that fits, and returns its prompt', () => {
+    // Every turn is 1 000 bytes, so the boundary is arithmetic rather than
+    // vibes: one more turn must break the budget, and the returned prompt must
+    // be exactly what buildPrompt would produce for those turns.
+    const turn = 'A'.repeat(998)
+    const turns = Array.from({ length: 120 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content: turn }))
+    const contract = 'x'.repeat(120_000)
+    const fit = fitPromptToByteBudget(turns, contract)
+    const kept = Buffer.byteLength(buildPrompt(fit.messages), 'utf8')
+    const budget = 220_000 - 8_192 - contract.length
+    expect(kept).toBeLessThanOrEqual(budget)
+    // Minimality: putting back the newest DROPPED turn must break the budget,
+    // otherwise the fitter dropped history it did not have to.
+    expect(fit.dropped).toBeGreaterThan(0)
+    const withOneMore = [turns[fit.dropped - 1]!, ...fit.messages]
+    expect(Buffer.byteLength(buildPrompt(withOneMore), 'utf8')).toBeGreaterThan(budget)
+    expect(fit.prompt).toBe(buildPrompt(fit.messages))
+    expect(fit.messages[fit.messages.length - 1]!.content).toBe(turn)
+  })
+
   it('leaves a transcript that already fits untouched', () => {
     const turns = [{ role: 'user', content: '你好' }]
     const fit = fitPromptToByteBudget(turns, '')

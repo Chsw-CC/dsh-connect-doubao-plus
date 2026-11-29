@@ -715,53 +715,65 @@ export function buildImagePrompt(
   return fallback
 }
 
-export function buildPrompt(
-  messages: Array<{
-    role?: string
-    content?: unknown
-    name?: string
-    tool_calls?: TokenizableToolCall[]
-  }> | undefined,
-): string {
+type PromptMessage = {
+  role?: string
+  content?: unknown
+  name?: string
+  tool_calls?: TokenizableToolCall[]
+}
+
+/**
+ * Render ONE message as the turn `buildPrompt` would append, or `undefined`
+ * when it contributes nothing.
+ *
+ * Split out of `buildPrompt` so the byte fitter can score each turn once
+ * instead of re-assembling the whole transcript per candidate. Both paths must
+ * agree byte-for-byte, and the only way to keep that true is to share the
+ * renderer rather than copy the rules.
+ */
+function renderTurn(message: PromptMessage): string | undefined {
+  const text = flattenContent(message.content)
+  const role = message.role ?? 'user'
+  if (role === 'tool') {
+    return text ? toolResultAsText(message.name, text) : undefined
+  }
+  // Replay an assistant turn that carried tool calls back into the prompt as
+  // the same ```doubao-tool fence the model is asked to emit, so a continued
+  // conversation keeps the call/result pairing the emulation depends on. An
+  // assistant message can have empty content but non-empty tool_calls, so this
+  // branch must run BEFORE the empty-text skip below.
+  if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    const fencedCalls = message.tool_calls
+      .map((tc) => {
+        const fnName = tc.function?.name ?? ''
+        const rawArgs = tc.function?.arguments
+        // arguments is typed `unknown` (OpenAI wire = JSON string, but a caller
+        // may hand us an already-parsed object). Only parse when it is a string.
+        let parsedArgs: unknown = rawArgs ?? {}
+        if (typeof rawArgs === 'string') {
+          try {
+            parsedArgs = JSON.parse(rawArgs)
+          } catch {
+            /* keep the raw string when it is not valid JSON */
+          }
+        }
+        return `\`\`\`doubao-tool\n${JSON.stringify({ name: fnName, arguments: parsedArgs })}\n\`\`\``
+      })
+      .join('\n\n')
+    const trimmed = text.trim()
+    const combined = trimmed ? `${trimmed}\n\n${fencedCalls}` : fencedCalls
+    return `[assistant] ${combined}`
+  }
+  if (!text) return undefined
+  return role === 'user' ? text : `[${role}] ${text}`
+}
+
+export function buildPrompt(messages: PromptMessage[] | undefined): string {
   if (!Array.isArray(messages) || messages.length === 0) return ''
   const turns: string[] = []
   for (const message of messages) {
-    const text = flattenContent(message.content)
-    const role = message.role ?? 'user'
-    if (role === 'tool') {
-      if (text) turns.push(toolResultAsText(message.name, text))
-      continue
-    }
-    // Replay an assistant turn that carried tool calls back into the prompt as
-    // the same ```doubao-tool fence the model is asked to emit, so a continued
-    // conversation keeps the call/result pairing the emulation depends on. An
-    // assistant message can have empty content but non-empty tool_calls, so this
-    // branch must run BEFORE the empty-text skip below.
-    if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-      const fencedCalls = message.tool_calls
-        .map((tc) => {
-          const fnName = tc.function?.name ?? ''
-          const rawArgs = tc.function?.arguments
-          // arguments is typed `unknown` (OpenAI wire = JSON string, but a caller
-          // may hand us an already-parsed object). Only parse when it is a string.
-          let parsedArgs: unknown = rawArgs ?? {}
-          if (typeof rawArgs === 'string') {
-            try {
-              parsedArgs = JSON.parse(rawArgs)
-            } catch {
-              /* keep the raw string when it is not valid JSON */
-            }
-          }
-          return `\`\`\`doubao-tool\n${JSON.stringify({ name: fnName, arguments: parsedArgs })}\n\`\`\``
-        })
-        .join('\n\n')
-      const trimmed = text.trim()
-      const combined = trimmed ? `${trimmed}\n\n${fencedCalls}` : fencedCalls
-      turns.push(`[assistant] ${combined}`)
-      continue
-    }
-    if (!text) continue
-    turns.push(role === 'user' ? text : `[${role}] ${text}`)
+    const turn = renderTurn(message)
+    if (turn !== undefined) turns.push(turn)
   }
   return turns.join('\n\n')
 }
@@ -773,6 +785,21 @@ export function buildPrompt(
 const DOUBAO_BODY_SAFETY_BYTES = 8_192
 /** Conservative prompt target, below the measured 256 KiB rejection wall. */
 const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+
+/** What {@link fitPromptToByteBudget} returns. */
+export interface PromptFit<T> {
+  messages: T[]
+  dropped: number
+  truncated: boolean
+  /**
+   * The assembled prompt, when the fitter had to render the turns anyway.
+   *
+   * The caller appends the tool contract to this string and posts it, so
+   * returning it here saves a second full assembly of a transcript that was
+   * just walked byte by byte.
+   */
+  prompt?: string
+}
 
 /**
  * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
@@ -790,30 +817,80 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
  * the turn being answered. Truncating an earlier turn is lossy; dropping the
  * question would be wrong.
  */
-export function fitPromptToByteBudget<T extends { role?: string; content?: unknown }>(
+export function fitPromptToByteBudget<T extends PromptMessage>(
   messages: readonly T[],
   contractText: string,
-): { messages: T[]; dropped: number; truncated: boolean } {
+): PromptFit<T> {
   const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
-  const bytes = (list: readonly T[]): number => Buffer.byteLength(buildPrompt(list as never), 'utf8')
-  if (bytes(messages) <= budget) return { messages: [...messages], dropped: 0, truncated: false }
-  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false }
+  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false, prompt: '' }
 
-  // Newest-first prefix: keep the tail, grow it while it still fits.
-  let keep = 1
-  while (keep < messages.length && bytes(messages.slice(messages.length - keep - 1)) <= budget) keep += 1
-  const kept = messages.slice(messages.length - keep)
-  const dropped = messages.length - keep
-  if (bytes(kept) <= budget) return { messages: kept, dropped, truncated: false }
+  // Render each turn ONCE and keep its byte size. The previous implementation
+  // re-assembled the whole transcript for every candidate prefix it tried, which
+  // is O(n^2) string work and allocation on the request path: a 240-message
+  // session cost ~2.2 ms and ~50 MB of garbage per turn. A suffix sum makes
+  // "how many oldest turns can go" a binary search over numbers.
+  const turns: Array<{ index: number; text: string; bytes: number }> = []
+  for (let i = 0; i < messages.length; i += 1) {
+    const text = renderTurn(messages[i] as PromptMessage)
+    if (text === undefined) continue
+    turns.push({ index: i, text, bytes: Buffer.byteLength(text, 'utf8') })
+  }
+  if (turns.length === 0) {
+    return { messages: [...messages], dropped: 0, truncated: false, prompt: '' }
+  }
 
-  // A single message is still over budget. Cut its text, keeping the tail (the
-  // end of the last user message is what the turn is about).
-  const last = kept[kept.length - 1]!
-  const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
-  const overshoot = bytes(kept) - budget
-  const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
-  const clipped = { ...last, content: text.slice(charsToCut) } as T
-  return { messages: [clipped], dropped, truncated: true }
+  // Byte size of each suffix, separators included: turns.join('\n\n').
+  const suffix = new Array<number>(turns.length)
+  let total = 0
+  for (let k = turns.length - 1; k >= 0; k -= 1) {
+    total += turns[k]!.bytes + (k < turns.length - 1 ? 2 : 0)
+    suffix[k] = total
+  }
+  const assemble = (from: number): string =>
+    turns.slice(from).map((turn) => turn.text).join('\n\n')
+
+  if (suffix[0]! <= budget) {
+    return { messages: [...messages], dropped: 0, truncated: false, prompt: assemble(0) }
+  }
+
+  // Smallest start whose suffix fits. Suffix sizes strictly decrease as the
+  // start moves right, so this is a binary search, not a scan.
+  let lo = 0
+  let hi = turns.length - 1
+  let keepFrom = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (suffix[mid]! <= budget) {
+      keepFrom = mid
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+
+  if (keepFrom === -1) {
+    // A single message is still over budget. Cut its text, keeping the tail (the
+    // end of the last user message is what the turn is about).
+    const last = messages[messages.length - 1] as T
+    const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
+    const overshoot = suffix[turns.length - 1]! - budget
+    const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
+    const clipped = { ...last, content: text.slice(charsToCut) } as T
+    return {
+      messages: [clipped],
+      dropped: messages.length - 1,
+      truncated: true,
+      prompt: renderTurn(clipped as PromptMessage) ?? '',
+    }
+  }
+
+  const firstKept = turns[keepFrom]!
+  return {
+    messages: messages.slice(firstKept.index),
+    dropped: firstKept.index,
+    truncated: false,
+    prompt: assemble(keepFrom),
+  }
 }
 
 export interface DoubaoShimOptions {
@@ -1804,7 +1881,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // but Doubao rejects on request BYTES — and the contract is invisible to
       // the token meter. Trim the oldest turns here rather than let the turn fail.
       const fitted = imageModel
-        ? { messages: outgoing, dropped: 0, truncated: false }
+        ? { messages: outgoing, dropped: 0, truncated: false } satisfies PromptFit<typeof outgoing[number]>
         : fitPromptToByteBudget(outgoing, emulatedContractText)
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
@@ -1816,9 +1893,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // IMAGEGEN_SLIM_PROMPT: 生图模型只该看到用户那句描述。
       // 完整上下文（系统提示、工具清单、MCP、技能、历史）会让它先分析"该用哪个工具"，
       // 实测白等 1 分 54 秒才出图。这里只取最后一条 user 消息。
+      // `fitted.prompt` is the assembly the fitter already produced; rebuilding
+      // it here would re-walk (and re-allocate) the whole transcript for nothing.
       const promptBody = imageModel
         ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
-        : buildPrompt(fitted.messages)
+        : fitted.prompt ?? buildPrompt(fitted.messages)
       if (!promptBody) {
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
         return

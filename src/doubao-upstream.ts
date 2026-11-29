@@ -1638,12 +1638,55 @@ function riskStatePath(): string {
     ?? join(homeDir(), '.dsh', 'doubao-risk-circuit.json')
 }
 
+/**
+ * Last state read from (or written to) the circuit file.
+ *
+ * `enforceRiskCircuit()` runs on EVERY chat turn, and it used to stat+read+parse
+ * that file each time — a synchronous syscall on the request path for a value
+ * that changes a handful of times a day. The mirror is refreshed at most once
+ * per TTL, and every local write updates it directly, so a cooldown this process
+ * opens is enforced immediately.
+ *
+ * Cross-process reads stay correct within the TTL: a second host that opens the
+ * circuit becomes visible here within seconds, which is the most a cooldown
+ * needs to be honoured by a process that did not open it.
+ */
+const RISK_STATE_TTL_MS = 5_000
+/** Keyed by PATH as well: the mirror must never answer for another file. */
+let riskStateMirror: { path: string; at: number; state: RiskCircuitState | undefined } | undefined
+
 function readRiskState(): RiskCircuitState | undefined {
-  try {
-    return JSON.parse(readFileSync(riskStatePath(), 'utf8')) as RiskCircuitState
-  } catch {
-    return undefined
+  const path = riskStatePath()
+  const now = Date.now()
+  if (
+    riskStateMirror !== undefined
+    && riskStateMirror.path === path
+    && now - riskStateMirror.at < RISK_STATE_TTL_MS
+  ) {
+    const cachedUntil = riskStateMirror.state?.until
+    // A cached CLOSED circuit is safe to trust for the whole TTL: it can only
+    // turn OPEN by a write this process performs (which updates the mirror) or
+    // by another host (whose cooldown this process may honour a few seconds
+    // late, which is harmless). A cached OPEN circuit is re-read instead --
+    // blocking a turn on a cooldown a human has already cleared is the worse
+    // error, and blocked turns are the rare case anyway.
+    if (!(typeof cachedUntil === 'number' && cachedUntil > now)) return riskStateMirror.state
   }
+  let state: RiskCircuitState | undefined
+  try {
+    state = JSON.parse(readFileSync(path, 'utf8')) as RiskCircuitState
+  } catch {
+    state = undefined
+  }
+  riskStateMirror = { path, at: now, state }
+  return state
+}
+
+function writeRiskState(state: RiskCircuitState): void {
+  const path = riskStatePath()
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify(state), 'utf8')
+  riskStateMirror = { path, at: Date.now(), state }
 }
 
 function remainingRiskCooldown(): number {
@@ -1668,10 +1711,8 @@ function openRiskCircuit(error: unknown): void {
   if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
   const cooldownMs = envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
   if (cooldownMs <= 0) return
-  const path = riskStatePath()
   const until = Date.now() + cooldownMs
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify({ until, updatedAt: new Date().toISOString() }), 'utf8')
+  writeRiskState({ until, updatedAt: new Date().toISOString() })
   process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004\n`)
 }
 
@@ -1682,10 +1723,9 @@ export function riskCircuitRemainingMs(): number {
 
 /** Clear the local cooldown once a human has cleared the challenge upstream. */
 export function clearRiskCircuit(): void {
-  const path = riskStatePath()
   const state = readRiskState()
   if (state?.until === undefined || state.until <= 0) return
-  writeFileSync(path, JSON.stringify({ until: 0, updatedAt: new Date().toISOString() }), 'utf8')
+  writeRiskState({ until: 0, updatedAt: new Date().toISOString() })
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
