@@ -50,7 +50,8 @@
     "doctor": "node lib/cli-doctor.js",
     "test": "vitest run",
     "check": "npm run typecheck && npm run build && npm run test && npm run check:locale",
-    "check:locale": "node scripts/check-locale-literals.mjs"
+    "check:locale": "node scripts/check-locale-literals.mjs",
+    "release:all": "node scripts/release-and-market.mjs"
   },
   "repository": {
     "type": "git",
