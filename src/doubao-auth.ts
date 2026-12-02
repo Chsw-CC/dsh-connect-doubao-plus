@@ -30,7 +30,7 @@
  *
  * @module dsh-connect-doubao-plus/auth
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
@@ -416,6 +416,10 @@ export function saveBrowserCredentials(pairs: Map<string, string>): void {
   const sealed = sealBlob(Buffer.from(payload, 'utf8'))
   mkdirSync(dirname(browserCachePath()), { recursive: true })
   writeFileSync(browserCachePath(), sealed, { mode: 0o600 })
+  // A fresh sign-in supersedes whatever was parked: keeping it would leave a
+  // restorable SECOND account on disk, and 「恢复上次登录」 would silently switch
+  // the user away from the account they just scanned in.
+  clearQuarantinedBrowserCredentials()
 }
 
 /** Read the sealed browser session along with a failure diagnosis when unusable. */
@@ -492,9 +496,85 @@ export function hasBrowserCredentials(): boolean {
   return loadBrowserCredentials() !== undefined
 }
 
-/** Drop the sealed session (a re-login always overwrites it). */
+/**
+ * Where a revoked sealed session is parked instead of being destroyed.
+ *
+ * One file, not a history: a second revocation before a successful sign-in
+ * overwrites the first, and the surviving copy is still the most recent login.
+ */
+function browserCacheQuarantinePath(): string {
+  return `${browserCachePath()}.dead`
+}
+
+/**
+ * Drop the sealed session (a re-login always overwrites it).
+ *
+ * QUARANTINE, not deletion. The caller reaches this by reading the server's
+ * 401/403 as "this login is dead", which is the right reading only MOST of the
+ * time: an intermediate proxy, a risk-control false positive, a second account
+ * overwriting the jar, or any 401 that says nothing about the cookie jar all
+ * leave a session that still works. Destroying the only local copy of it made
+ * every one of those a full QR re-scan, and the user's fix (「重新登录」) the only
+ * way back.
+ *
+ * So the file is renamed aside. Every normal read still sees "not signed in"
+ * -- the behaviour the delete was protecting -- while recovery stays a rename
+ * away. `saveBrowserCredentials` deletes it once a fresh sign-in has actually
+ * succeeded, so the quarantined copy never outlives a real login as a stale
+ * second account.
+ */
 export function clearBrowserCredentials(): void {
-  try { unlinkSync(browserCachePath()) } catch { /* already gone */ }
+  const live = browserCachePath()
+  try {
+    if (!existsSync(live)) {
+      try { unlinkSync(browserCacheQuarantinePath()) } catch { /* nothing parked */ }
+      return
+    }
+    // rename overwrites on both Windows and POSIX, which is the behaviour we
+    // want: the newest revoked session replaces the older parked one.
+    renameSync(live, browserCacheQuarantinePath())
+  } catch {
+    // A rename that fails (different volume, exotic permissions) must still
+    // leave the caller in a logged-out state, so fall back to the delete.
+    try { unlinkSync(live) } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Put a quarantined session back, for recovery when the 401 was not the account's.
+ *
+ * `loadDoubaoCredentials` never calls this: serving an unverified parked session
+ * automatically would recreate the staleness problem that deleting it was
+ * meant to fix (see the module header). It exists for the explicit user action
+ * -- 「恢复上次登录」 -- where the human is the verification.
+ *
+ * Returns false when nothing is parked, so the caller can say so honestly.
+ */
+export function restoreBrowserCredentials(): boolean {
+  const parked = browserCacheQuarantinePath()
+  if (!existsSync(parked)) return false
+  try {
+    renameSync(parked, browserCachePath())
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** True when a revoked session is still parked and could be restored. */
+export function hasQuarantinedBrowserCredentials(): boolean {
+  return existsSync(browserCacheQuarantinePath())
+}
+
+/**
+ * Delete a parked revoked session.
+ *
+ * Called once a fresh sign-in succeeds, so the parked file cannot outlive it as
+ * a restorable SECOND account: 「恢复上次登录」 would otherwise put the user back
+ * on the account they just signed out of.
+ */
+export function clearQuarantinedBrowserCredentials(): void {
+  try { unlinkSync(browserCacheQuarantinePath()) } catch { /* nothing parked */ }
 }
 
 /* ------------------------------------------------------------------ *
