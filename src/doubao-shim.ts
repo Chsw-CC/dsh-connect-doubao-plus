@@ -59,6 +59,7 @@ import {
   classifyDoubaoFailure,
   invalidateRenewals,
   isInvalidParamFailure,
+  isProjectRejectedFailure,
   isRetryableFailure,
   type ChatRequestOptions,
   type DoubaoErrorKind,
@@ -156,6 +157,10 @@ const KIND_STATUS: Readonly<Record<DoubaoErrorKind, number>> = {
   // 400: the content was refused by policy. A 5xx would tell the user "the
   // server broke" and invite a retry of text the server has already rejected.
   content_blocked: 400,
+  // 400: the id names something this account cannot open. Nothing is broken on
+  // the wire, and a 5xx would both misreport it and invite the retry that
+  // cannot help.
+  project_rejected: 400,
 }
 
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -980,6 +985,7 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
   // A policy refusal is neither a transient fault nor a rate limit; naming it
   // keeps it out of the host's retry set and tells the user what to change.
   if (kind === 'content_blocked') return 'CONTENT_BLOCKED'
+  if (kind === 'project_rejected') return 'PROJECT_REJECTED'
   if (kind === 'network') return retryable ? 'TIMEOUT' : 'SERVER'
   return 'SERVER'
 }
@@ -1328,6 +1334,16 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    */
   const PROJECT_NAME_TTL_MS = 10 * 60_000
   let resolvedProject: { projectName: string; projectId: string; at: number } | undefined
+  /**
+   * The configured id the server has rejected as belonging to somebody else.
+   *
+   * `projectId` is a per-account handle: it stays valid across restarts, but a
+   * sign-in to a DIFFERENT Doubao account (or a deleted project) turns it into an
+   * id this account cannot open. Trusting it forever means every turn fails with
+   * 712017004 forever, so a rejection demotes it for this process and the name
+   * path takes over until a restart re-reads the config.
+   */
+  const rejectedProjectIds = new Set<string>()
   /** One in-flight resolution per name, so concurrent turns do not create twice. */
   let resolving: { name: string; promise: Promise<ProjectBinding | undefined> } | undefined
 
@@ -1340,7 +1356,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * project, which is visible in the UI, not a reason to fail the reply.
    */
   const resolveProjectBinding = async (): Promise<ProjectBinding | undefined> => {
-    const fixed = projectTargetOn()
+    const configured = projectTargetOn()
+    const fixed = configured !== undefined && !rejectedProjectIds.has(configured) ? configured : undefined
     if (fixed !== undefined) {
       const hint = projectNameOn()
       return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
@@ -1384,7 +1401,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * project instead of blocking the reply — the next turn lands correctly.
    */
   const currentProjectBinding = (): ProjectBinding | undefined => {
-    const fixed = projectTargetOn()
+    const configured = projectTargetOn()
+    const fixed = configured !== undefined && !rejectedProjectIds.has(configured) ? configured : undefined
     if (fixed !== undefined) {
       const hint = projectNameOn()
       return hint === undefined ? { projectId: fixed } : { projectId: fixed, projectName: hint }
@@ -1399,6 +1417,36 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     }
     void resolveProjectBinding()
     return undefined
+  }
+
+  /**
+   * Retire the configured id after the server refused it.
+   *
+   * Only a 712017004 refusal is grounds for demoting the id. That code is the
+   * constraint-violation family this codebase already documents for project
+   * boundaries (`doubao-upstream.ts`, the move endpoint, measured 2026-11-29);
+   * the quota, network and risk classes describe the account or the turn and
+   * must NOT demote it, or a single 710022004 would silently move every later
+   * conversation out of a project that is perfectly fine.
+   *
+   * This does NOT rescue the turn that failed -- that one is already lost by the
+   * time the caller sees the error. It buys the NEXT turn: a process that keeps
+   * re-sending tenant A's id on tenant B's cookie fails every time, so the id is
+   * dropped and the name path resolves it inside the account that is actually
+   * signed in. Returns true only on that first transition, so callers can tell
+   * the one demotion apart from later recurrences.
+   */
+  const retireProjectBinding = (projectId: string | undefined): boolean => {
+    if (projectId === undefined) return false
+    if (rejectedProjectIds.has(projectId)) return false
+    rejectedProjectIds.add(projectId)
+    const fallback = projectNameOn()
+    process.stderr.write(fallback === undefined
+      // No name configured: the honest outcome is "next turn starts outside any
+      // project", not a claim that it moved into one.
+      ? `[project] 服务端拒绝项目 ${projectId}（712017004），未配置 projectName，后续新会话将不归属项目\n`
+      : `[project] 服务端拒绝项目 ${projectId}（712017004），后续新会话改用项目名「${fallback}」解析\n`)
+    return true
   }
 
   /** Spread into upstream request options: only new conversations carry it. */
@@ -1936,6 +1984,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // Without this drop, every later turn resends the same rejected id and
         // fails identically until the store's TTL lapses.
         forget()
+      } else if (isProjectRejectedFailure(error) && retireProjectBinding(upstreamOptions.project?.projectId)) {
+        // The configured project id was refused, so it is retired for the rest
+        // of this process and the NEXT turn resolves the project by name (or
+        // starts outside one). THIS turn still fails and the user still sees the
+        // error: the turn is only re-issued automatically when nothing visible
+        // went out, and the branch above is the only one that can promise that.
+        // Demoting on a refusal nobody saw would be a second bug, not a fix.
       }
       // The client hung up (Stop button, window closed, Harness shutting down).
       // Nothing to report and nobody listening — writing here only produces

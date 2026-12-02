@@ -1783,6 +1783,14 @@ let lastNodeAttemptAt = 0
 interface RiskCircuitState {
   until?: number
   updatedAt?: string
+  /**
+   * Consecutive 710022004 openings, cleared by the first turn that gets through.
+   *
+   * The cooldown grows with this count: a slider that returns minutes after the
+   * last cooldown expired is not the first event, and a flat hour each time both
+   * hides that from the user and keeps the account on the challenge hot path.
+   */
+  strikes?: number
 }
 
 function envDuration(name: string, fallback: number): number {
@@ -1866,13 +1874,25 @@ function enforceRiskCircuit(): void {
   )
 }
 
+/** Cooldown ladder, in ms, indexed by consecutive strike count - 1. */
+const RISK_COOLDOWN_LADDER_MS: readonly number[] = [5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60 * 1000]
+
 function openRiskCircuit(error: unknown): void {
   if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
-  const cooldownMs = envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
-  if (cooldownMs <= 0) return
+  const override = process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
+  const overridden = override !== undefined && override.trim() !== ''
+  // A cooldown of 0 is the documented breaker-off switch. Honour it without
+  // counting a strike, so switching the breaker back on starts from rung one.
+  if (envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS) <= 0) return
+  const previous = readRiskState()
+  const strikes = Math.max(0, Math.floor(previous?.strikes ?? 0)) + 1
+  const rung = Math.min(strikes, RISK_COOLDOWN_LADDER_MS.length) - 1
+  const cooldownMs = overridden
+    ? envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
+    : RISK_COOLDOWN_LADDER_MS[rung] ?? DEFAULT_RISK_COOLDOWN_MS
   const until = Date.now() + cooldownMs
-  writeRiskState({ until, updatedAt: new Date().toISOString() })
-  process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004\n`)
+  writeRiskState({ until, updatedAt: new Date().toISOString(), strikes })
+  process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004 (strike ${String(strikes)})\n`)
 }
 
 /** Milliseconds left on the local risk cooldown (0 when it is not open). */
@@ -1883,8 +1903,11 @@ export function riskCircuitRemainingMs(): number {
 /** Clear the local cooldown once a human has cleared the challenge upstream. */
 export function clearRiskCircuit(): void {
   const state = readRiskState()
-  if (state?.until === undefined || state.until <= 0) return
-  writeRiskState({ until: 0, updatedAt: new Date().toISOString() })
+  if ((state?.until ?? 0) <= 0 && (state?.strikes ?? 0) <= 0) return
+  // A human clearing the challenge proves the account is fine again, so this
+  // also resets the ladder -- otherwise a verified turn would still be followed
+  // by the next rung of a cooldown nobody can now justify.
+  writeRiskState({ until: 0, updatedAt: new Date().toISOString(), strikes: 0 })
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2908,6 +2931,16 @@ export type DoubaoErrorKind =
    * text only adds to the same record.
    */
   | 'content_blocked'
+  /**
+   * The server refused the PROJECT the turn asked to be born in (712017004).
+   *
+   * Its own class because the fix belongs to the user and is in the config, not
+   * in the prompt: the configured `projectId` names another account's project,
+   * or one deleted since. Left in `upstream` it surfaced as a 502 「SERVER」.
+   * which reads as "豆包崩了" and invites a retry -- the one action that cannot
+   * help, because every retry carries the same id.
+   */
+  | 'project_rejected'
 
 /** The server's business code for "this session is not valid". */
 const CODE_SESSION_DEAD = 710012001
@@ -2952,6 +2985,23 @@ export function isInvalidParamFailure(error: unknown): boolean {
   return error instanceof DoubaoUpstreamError && error.code === CODE_INVALID_PARAM
 }
 
+/** The server's business code for 「违反约束条件」, i.e. this project id is refused. */
+const CODE_PROJECT_CONSTRAINT = 712017004
+
+/**
+ * Whether the server refused the PROJECT binding rather than the turn.
+ *
+ * 712017004 answers a `conversation_init` whose `project_id` the signed-in account
+ * cannot open -- another account's project, or one deleted since. It is the only
+ * failure that proves the configured id itself is wrong, which is why it alone
+ * demotes the id: the risk (710022004), quota and network classes all describe the
+ * turn or the account, and demoting on those would silently move every later
+ * conversation out of a project that is perfectly fine.
+ */
+export function isProjectRejectedFailure(error: unknown): boolean {
+  return error instanceof DoubaoUpstreamError && error.code === CODE_PROJECT_CONSTRAINT
+}
+
 /**
  * Map one upstream error onto its class.
  *
@@ -2965,6 +3015,7 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
   if (error.rateLimited || error.code === CODE_RATE_LIMITED) return 'rate_limited'
   if (error.code === CODE_TASK_RUNTIME_UNAVAILABLE) return 'task_runtime_unavailable'
   if (error.code === CODE_SESSION_DEAD) return 'session_dead'
+  if (error.code === CODE_PROJECT_CONSTRAINT) return 'project_rejected'
   if (error.httpStatus === 401 || error.httpStatus === 403) return 'session_dead'
   if (error.httpStatus === 429) return 'quota_exhausted'
   if (error.transport) return 'network'
@@ -3010,6 +3061,10 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
     '豆包把这个账号路由到了「工作任务」代理，而该任务的执行运行时只存在于豆包客户端进程里，外部客户端接不上。请打开豆包客户端，把输入框上方的开关切回「对话」，然后重试；需要多步执行的话，交给 DSH 自己的工具来做。',
   upstream:
     '豆包返回了错误响应（不是网络问题，重试通常无效）。',
+  project_rejected:
+    '豆包拒绝了配置里的「项目」（712017004）：这个 projectId 属于另一个账号，或该项目已被删除。'
+    + '事后无法把会话移进项目，所以本轮也不会自动重试。'
+    + '只填 projectName（插件会按名字重新解析）或清空两项即可恢复；换号后尤其要检查这里。',
   content_blocked:
     '豆包的内容审核拦截了这条消息 —— 不是网络、额度或滑块风控的问题。插件不会也无法绕过内容审核。'
     + '请换一种表达、或把问题拆小后重试；如果是误判，在豆包客户端长按该条消息 →「反馈与举报」。'
