@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.18.0-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.21.0-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -31,7 +31,7 @@
 ## 核心能力
 
 - **模型目录自动发现** —— 读 `Default/Preferences` 里的菜单缓存，按 `model_item_key` 路由；对话模型与「工作任务」模型（走会员付费额度）分开标注，选任务模型即自动切换完整请求形态。设置卡里的勾选是**唯一依据**：没勾的模型（包括豆包新上线、从菜单里刚发现的 `person-*`）不会出现在下拉框里；「全不选」是真正的空选择器，从未保存过才服务整份目录。
-- **思考链与思考档位** —— 思考过程逐字透传；档位阶梯来自菜单 `reasoning_effort_config`，逐模型不同，实测值 3 / 4 / 5，更高档仅见菜单声明。深度思考默认开启，`DSH_DOUBAO_DEEP_THINK=0` 可关。
+- **思考链与思考档位** —— 思考过程逐字透传（豆包以**累积快照**下发推理，插件按块只转发新增部分，推理段不会重复叠加）；若思考陷入病态重复，守卫会停止转发并说明原因（不中止回合），`DSH_DOUBAO_THINKING_GUARD=0` 可关；档位阶梯来自菜单 `reasoning_effort_config`，逐模型不同，实测值 3 / 4 / 5，更高档仅见菜单声明。深度思考默认开启，`DSH_DOUBAO_DEEP_THINK=0` 可关。
 - **Seedream 生图** —— 端到端打通；图片流式落盘，单图 24 MB、单轮 8 张上限；超限保留远程 URL，不落盘。
 - **项目归档** —— 新会话**直接创建**在豆包「项目」里（建会话请求带 `option.conversation_init_option.project_id`），「最近」栏只留用户自己的对话。事后调用 `/im/project/move_conversation` 会被服务端以 `712017004` 拒绝，所以归属只能建会话时一次确定。只填项目**名字**也能用：插件先在账号里按名字查，没有就用 `/im/project/create` 建一个，再把会话建进去；填了 id 则以 id 为准。名字解析结果进程内缓存 10 分钟，不在每轮对话前多打一次请求。
 - **额度看板与签到** —— 顶部「可用额度」汇总剩余合计，下面分月度与赠送双窗口、各自倒计时；「天天领额度」一键领取（+200/天），可选每天自动签到（默认关闭，按北京时间日界）。
@@ -69,7 +69,7 @@
 
 ```bash
 # 从 tarball 安装（推荐）
-dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.18.0.tgz"
+dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.21.0.tgz"
 ```
 
 > 本插件不走 npm registry，也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。

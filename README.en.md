@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.18.0-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.21.0-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -35,7 +35,7 @@
 ## What it does
 
 - **Automatic model discovery** — reads the menu cache under `Default/Preferences` and routes by `model_item_key`; chat models and 「工作任务」 (task-mode, paid membership quota) models are labelled separately, and picking a task model switches the full request shape. The card's tick list is the **only** input: an unticked model — including one Doubao just shipped and discovery surfaced — does not appear in the picker, while "ticked none" really means an empty picker and only a never-saved install serves the whole catalog.
-- **Reasoning passthrough and effort ladders** — thinking content is streamed verbatim; the ladder comes from the per-model `reasoning_effort_config`, measured values 3 / 4 / 5, higher levels declared only in the menu. Deep thinking is on by default; `DSH_DOUBAO_DEEP_THINK=0` turns it off.
+- **Reasoning passthrough and effort ladders** — thinking content is streamed verbatim (Doubao sends it as cumulative snapshots, so only the growth per block is forwarded — the reasoning no longer repeats itself); a guard stops relaying and explains when the thinking degenerates into pathological repetition (the turn is not cancelled; `DSH_DOUBAO_THINKING_GUARD=0` disables it); the ladder comes from the per-model `reasoning_effort_config`, measured values 3 / 4 / 5, higher levels declared only in the menu. Deep thinking is on by default; `DSH_DOUBAO_DEEP_THINK=0` turns it off.
 - **Seedream image generation** — end to end; images stream to disk with a 24 MB per-image and 8-per-turn ceiling; over-limit images keep their remote URL instead of being written locally.
 - **Quota panel and daily check-in** — an available-credits total on top, then monthly and grant windows with separate countdowns; one-click 「天天领额度」 (+200/day), plus an optional automatic check-in (off by default, Beijing-time day boundary).
 - **Tool emulation (on by default)** — OpenAI `tools` → `doubao-tool` fence → `tool_calls`, so Doubao can drive DSH's local tools. Parsing only accepts tools the request actually declared; workspace permissions and execution stay on the Harness side. Disable with `toolEmulation: false`.
@@ -66,7 +66,7 @@
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.18.0.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.21.0.tgz"
 ```
 
 > This plugin is not on the npm registry and does not support `dsh plugin add <git url>`: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.

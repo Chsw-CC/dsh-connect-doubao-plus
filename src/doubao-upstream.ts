@@ -24,6 +24,11 @@ import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
 import { homeDir } from './doubao-profile.ts'
 import {
+  createThinkingLoopGuard,
+  thinkingGuardEnabled,
+  type ThinkingLoopGuard,
+} from './doubao-thinking-guard.ts'
+import {
   browserRelayAvailable,
   browserRelayChat,
   browserRelayEnabled,
@@ -906,8 +911,37 @@ export interface BlockCollectState {
   seenTitles?: Set<string>
   /** Last seen cumulative/snapshot `text_block.summary` per block id. */
   lastSummaries?: Map<string, string>
-  /** True once full CoT `text_block.text` has appeared for a thinking block. */
+  /**
+   * True once full CoT `text_block.text` has appeared for a thinking block.
+   *
+   * Deliberately NOT used to suppress later `text` frames any more: on a real
+   * deep-think turn the full text keeps GROWING (the server re-sends the whole
+   * reasoning so far and appends), so a gate on this flag dropped every
+   * continuation and the reasoning the user saw jumped.
+   */
   hasFullThinkingText?: boolean
+  /**
+   * Last full `text_block.text` snapshots, keyed by block id.
+   *
+   * A deep-think turn sends the reasoning as CUMULATIVE snapshots, not deltas:
+   * each frame carries the whole text so far. Appending them verbatim repeated
+   * the whole reasoning on every frame, which is what made the streamed
+   * thinking look disjointed. Keeping the previous snapshot per block lets the
+   * collector emit only the增长部分, and fall back to a single append when the
+   * server rewrote instead of extended.
+   */
+  lastTexts?: Map<string, string>
+  /**
+   * Blocks whose `text_block.text` has PROVED cumulative (a later frame
+   * extended an earlier one).
+   *
+   * The two shapes are indistinguishable on a single frame: a delta stream may
+   * legitimately repeat itself ("ha" then "ha" is two tokens), while a snapshot
+   * stream repeats the whole prefix. So the first repeat is emitted verbatim and
+   * only an observed extension marks the block cumulative — after that, repeats
+   * are recognised as replays instead of duplicated output.
+   */
+  cumulativeTexts?: Set<string>
   /** True when a `10040` thinking container or thinking content appeared. */
   sawThinkingBlock?: boolean
   hasEmittedThinking?: boolean
@@ -920,11 +954,51 @@ export function createBlockCollectState(): BlockCollectState {
     lastTitles: new Map<string, string>(),
     seenTitles: new Set<string>(),
     lastSummaries: new Map<string, string>(),
+    lastTexts: new Map<string, string>(),
+    cumulativeTexts: new Set<string>(),
     hasFullThinkingText: false,
     sawThinkingBlock: false,
     hasEmittedThinking: false,
     trailingNewlines: 2,
   }
+}
+
+/**
+ * Longest suffix of `prev` that is also a prefix of `next`.
+ *
+ * Used when a cumulative snapshot does not extend its predecessor cleanly (the
+ * server rewrote a clause instead of appending): the overlap is what has
+ * already been shown, so only the tail after it is new. Capped because a
+ * pathological input would make the scan quadratic for no benefit — above the
+ * cap we fall back to emitting the whole replacement.
+ */
+function overlapLength(prev: string, next: string): number {
+  const max = Math.min(prev.length, next.length, 4096)
+  for (let length = max; length > 0; length -= 1) {
+    if (prev.endsWith(next.slice(0, length))) return length
+  }
+  return 0
+}
+
+/**
+ * The piece to emit for a CUMULATIVE thinking snapshot.
+ *
+ * Three shapes occur on a live turn:
+ *
+ *   - `next` extends `prev` → the tail is new (the common case);
+ *   - `next` equals `prev` → nothing new (the server repeats the snapshot);
+ *   - `next` neither extends nor matches → the server rewrote the block, so
+ *     everything after the longest shared overlap is new.
+ *
+ * Returning `''` means "emit nothing", never "emit a separator": a separator
+ * for an unchanged snapshot is exactly what produced stray blank lines in the
+ * reasoning panel.
+ */
+function thinkingSnapshotDelta(prev: string, next: string): string {
+  if (prev === '') return next
+  if (next === prev) return ''
+  if (next.startsWith(prev)) return next.slice(prev.length)
+  return next.slice(overlapLength(prev, next))
 }
 
 function pushThinkingPiece(
@@ -1041,7 +1115,25 @@ export function collectBlocks(
       if (typeof text === 'string' && text !== '') {
         state.hasFullThinkingText = true
         state.sawThinkingBlock = true
-        pushThinkingPiece(state, into, text, false)
+        state.lastTexts ??= new Map<string, string>()
+        state.cumulativeTexts ??= new Set<string>()
+        const textKey = blockId ?? '__thinking_text__'
+        const prevText = state.lastTexts.get(textKey) ?? ''
+        state.lastTexts.set(textKey, text)
+        // An extension is the proof that this block streams cumulative
+        // snapshots; a delta stream never reproduces the previous token as a
+        // prefix unless it really is growing.
+        if (prevText !== '' && text.length > prevText.length && text.startsWith(prevText)) {
+          state.cumulativeTexts.add(textKey)
+        }
+        if (state.cumulativeTexts.has(textKey)) {
+          // Emit only the growth: appending every snapshot repeated the whole
+          // reasoning on each frame, which is what looked disjointed.
+          const growth = thinkingSnapshotDelta(prevText, text)
+          if (growth !== '') pushThinkingPiece(state, into, growth, false)
+        } else {
+          pushThinkingPiece(state, into, text, false)
+        }
       } else if (typeof summary === 'string' && summary.trim() !== '') {
         const trimmedSummary = summary.trim()
         if (!PLACEHOLDER_THINKING_TITLE_RE.test(trimmedSummary)) {
@@ -1054,9 +1146,13 @@ export function collectBlocks(
             state.lastSummaries.set(summaryKey, summary)
           } else if (summary !== prev) {
             state.lastSummaries.set(summaryKey, summary)
-            if (prev !== '' && summary.startsWith(prev)) {
-              const delta = summary.slice(prev.length)
-              pushThinkingPiece(state, into, delta, false)
+            if (prev !== '') {
+              // Same cumulative-snapshot rule as `text_block.text`: emit the
+              // growth, and for a rewrite emit only the tail after the shared
+              // overlap. A discrete separator here used to duplicate whole
+              // clauses in the reasoning panel.
+              const delta = thinkingSnapshotDelta(prev, summary)
+              if (delta !== '') pushThinkingPiece(state, into, delta, false)
             } else {
               state.seenTitles.add(trimmedSummary)
               pushThinkingPiece(state, into, summary, true)
@@ -2310,6 +2406,39 @@ export async function consumeStream(
   const images: DoubaoImage[] = []
   /** Private reasoning (deep-think turns), kept out of the answer. */
   const reasoningParts: string[] = []
+  /**
+   * Reasoning deltas are the ONLY thing this guard sees: repetition in the
+   * answer body is normal (code blocks, enumerations), and cutting those would
+   * destroy a perfectly good reply.
+   */
+  const thinkingGuard: ThinkingLoopGuard | undefined = thinkingGuardEnabled()
+    ? createThinkingLoopGuard()
+    : undefined
+  /** Set once the guard speaks; the reasoning is then closed for this turn. */
+  let thinkingLooped = false
+  /**
+   * Stop relaying a reasoning stream that has stopped saying anything new.
+   *
+   * Returns `true` once, on the transition: the caller forwards a single note
+   * so the user learns WHY the thinking stopped instead of watching it freeze,
+   * and nothing more is relayed for the rest of this turn. The upstream turn is
+   * deliberately NOT cancelled — Doubao can still finish and answer, and killing
+   * the socket would throw away an answer already on its way.
+   */
+  const relayThinking = (piece: string): void => {
+    if (thinkingLooped || piece === '') return
+    if (thinkingGuard?.observe(piece) === true) {
+      thinkingLooped = true
+      const note =
+        '\n\n⚠️ 思考陷入重复，已停止展示（本轮未中止，仍在生成回答）。\n'
+        + '若回答也停在原地，可降低思考档位或换个模型重试。'
+      reasoningParts.push(note)
+      if (callbacks?.onThinking) callbacks.onThinking(note)
+      return
+    }
+    reasoningParts.push(piece)
+    if (callbacks?.onThinking) callbacks.onThinking(piece)
+  }
   /** Shared per-stream state across `10040` / `10000` / `CHUNK_DELTA` frames. */
   const blockState = createBlockCollectState()
   let conversationId: string | undefined
@@ -2532,15 +2661,16 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
         thinking = thinking || extractThinking(payload)
         const acc = { answer: [] as string[], thinking: [] as string[], images }
         collectBlocks(record.content?.content_block, acc, blockState)
+        // A task turn re-sends the reasoning inside the notify frame, usually
+        // the SAME text that already streamed as deltas. Append only what is
+        // new: skipping on exact equality missed the common "prefix + more"
+        // case (the response then contained each clause twice), and appending
+        // unconditionally duplicated the whole reasoning.
         const joinedAccThinking = acc.thinking.join('')
         const priorThinking = reasoningParts.join('')
-        const isDuplicateThinkingReplay = joinedAccThinking !== '' && priorThinking !== '' && joinedAccThinking === priorThinking
-        if (!isDuplicateThinkingReplay) {
-          for (const piece of acc.thinking) {
-            if (!piece) continue
-            reasoningParts.push(piece)
-            if (callbacks?.onThinking) callbacks.onThinking(piece)
-          }
+        const growth = joinedAccThinking === '' ? '' : thinkingSnapshotDelta(priorThinking, joinedAccThinking)
+        if (joinedAccThinking === '' || !priorThinking.startsWith(joinedAccThinking)) {
+          if (growth !== '') relayThinking(growth)
         }
         for (const piece of acc.answer) {
           if (!piece) continue
@@ -2560,8 +2690,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       collectBlocks(payload, acc, blockState)
       for (const piece of acc.thinking) {
         if (!piece) continue
-        reasoningParts.push(piece)
-        if (callbacks?.onThinking) callbacks.onThinking(piece)
+        relayThinking(piece)
       }
       for (const text of acc.answer) {
         if (!text) continue
