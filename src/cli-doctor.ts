@@ -4,6 +4,12 @@
  *
  *   node lib/cli-doctor.js
  *   node lib/cli-doctor.js --json
+ *   node lib/cli-doctor.js --restore-login   put a revoked session back
+ *
+ * A session the server refused is quarantined (renamed `*.dead`) rather than
+ * deleted, because a single 401 does not prove the login is gone: a proxy, a
+ * risk-control false positive, or another account overwriting the jar all
+ * produce one. `--restore-login` is the human reading that decides otherwise.
  *
  * Four checks, each reported independently so one failure does not hide the
  * rest:
@@ -24,6 +30,8 @@ import {
   REQUIRED_COOKIE_NAMES,
   listDoubaoProfiles,
   PROFILE_ENV,
+  hasQuarantinedBrowserCredentials,
+  restoreBrowserCredentials,
 } from './doubao-auth.ts'
 import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, listProjects, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, formatDuration, millisUntilReset, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
@@ -420,6 +428,19 @@ async function runCli(): Promise<void> {
   if (process.argv.includes('--resume')) {
     clearRiskCircuit()
     process.stdout.write('已解除插件本地的风控冷却；下一次请求会真正发往豆包。\n')
+    return
+  }
+  if (process.argv.includes('--restore-login')) {
+    if (!hasQuarantinedBrowserCredentials()) {
+      process.stderr.write('没有可恢复的登录态：上次被吊销的会话不在本机。请重新扫码登录。\n')
+      process.exitCode = 1
+      return
+    }
+    const restored = restoreBrowserCredentials()
+    process.stdout.write(restored
+      ? '已恢复上次被吊销的登录态。如果它其实真的过期了，下一次请求仍会要求重新登录。\n'
+      : '恢复失败：无法把隔离文件移回原位。请重新扫码登录。\n')
+    process.exitCode = restored ? 0 : 1
     return
   }
   const json = process.argv.includes('--json')

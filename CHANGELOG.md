@@ -4,6 +4,22 @@
 
 ---
 
+## 0.21.2 — 2026-12-02
+
+> 登录态被吊销后**不再当场销毁**，改为改名隔离（`*.dead`）：一次 401/403 不足以证明 cookie 真的失效，但旧实现据此删掉磁盘上唯一的副本，于是代理误判、风控误伤、多账号互顶的代价都是重新扫码。
+
+### 修复
+
+- **吊销 = 隔离，不是删除**（`doubao-auth` 的 `clearBrowserCredentials`）：密封会话被 `rename` 到 `doubao-credentials-browser.dpapi.dead`。所有常规读取（`loadDoubaoCredentials` / `hasBrowserCredentials`）仍然看不到它，卡片照常显示「需要登录」——被删掉时守护的行为一条没少，只是恢复从「重新扫码」变成一次改名。
+  - 仅保留**一份**：第二次吊销覆盖第一份，不留历史，避免「该恢复哪一个」的问题。
+  - rename 失败（跨卷、异常权限）时回退到删除，保证任何情况下都不会让用户卡在「看似已登录、实际不可用」。
+- **恢复入口**：新增 `restoreBrowserCredentials()` / `hasQuarantinedBrowserCredentials()`，以及 `dsh-connect-doubao-doctor --restore-login`。恢复后如果会话其实真的过期，下一次请求仍会要求重新登录——不会假装成功。
+- **新登录会清掉残留隔离文件**：`saveBrowserCredentials` 成功后删除 `.dead`。否则「恢复上次登录」会把用户悄悄切回刚刚登出的那个账号（多账号场景下这是串号）。
+
+### 测试
+
+- 新增 `tests/credential-quarantine.test.ts`（5 例）：隔离后读不到但文件仍在、恢复后 `header` 与吊销前逐字相等、新登录清空隔离、无文件时不抛错、二次吊销只留一份。
+- 全量 **427 通过 / 7 跳过**；`tsc --noEmit` 通过。
 ## 0.21.1 — 2026-12-02
 
 > **风控冷却改为阶梯退避**，并把「项目 id 被服务端拒绝」从笼统的 upstream 里拆出来：前者让同一小时内反复触发的滑块挑战不再每次都等满一小时，后者让换号后的配置错误以一个能读懂、且不会被宿主任性重试的错误报出来。
