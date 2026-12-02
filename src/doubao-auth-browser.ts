@@ -264,6 +264,9 @@ export async function waitForDevtools(
  * while CDP on our dynamic port stays up for the whole sign-in. Callers must
  * probe the endpoint before telling the user their browser closed (#41).
  */
+/** The one wording for "the browser we drove is gone", used by both exits. */
+const BROWSER_GONE_REASON = '浏览器窗口已关闭，登录未完成。'
+
 export async function isBrowserGone(
   childExited: boolean,
   attachedExisting: boolean,
@@ -476,14 +479,14 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
     let preferredWaitStartedAt: number | undefined
     while (Date.now() < deadline) {
       if (await isBrowserGone(childExited, attachedExisting, activePort)) {
-        return { ok: false, reason: '浏览器窗口已关闭，登录未完成。' }
+        return { ok: false, reason: BROWSER_GONE_REASON }
       }
       let cookies: CdpCookie[] = []
       try {
         cookies = await readCookies(wsUrl)
       } catch (error: unknown) {
         if (await isBrowserGone(childExited, attachedExisting, activePort)) {
-          return { ok: false, reason: '浏览器窗口已关闭，登录未完成。' }
+          return { ok: false, reason: BROWSER_GONE_REASON }
         }
         // The page may be mid-navigation; retry until the deadline.
         say(`读取登录态失败，重试中：${(error as Error).message}`)
