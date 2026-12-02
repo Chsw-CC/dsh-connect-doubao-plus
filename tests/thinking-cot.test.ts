@@ -432,3 +432,42 @@ describe('shim reasoning_content & requestOptions behaviors', () => {
     expect(rawSse).toContain('"content":"答案是 42"')
   })
 })
+
+describe('cumulative thinking snapshots (reasoning continuity)', () => {
+  it('emits only the growth when a 10000 block re-sends the whole reasoning', () => {
+    const state = createBlockCollectState()
+    const into = { answer: [] as string[], thinking: [] as string[] }
+    const shell = { block_type: 10040, block_id: 'shell', parent_id: '', content: { thinking_block: { streaming_title: '正在思考' } }, is_finish: false }
+    collectBlocks(shell, into, state)
+    const textFrame = (text: string) => ({
+      block_type: 10000,
+      block_id: 'reason-1',
+      parent_id: 'shell',
+      content: { text_block: { text } },
+      is_finish: false,
+    })
+    // The server re-sends the WHOLE reasoning so far on every frame.
+    collectBlocks(textFrame('先看题。'), into, state)
+    collectBlocks(textFrame('先看题。再比较整数部分。'), into, state)
+    collectBlocks(textFrame('先看题。再比较整数部分。结论是 0.9。'), into, state)
+    // Repeating an unchanged snapshot adds nothing.
+    collectBlocks(textFrame('先看题。再比较整数部分。结论是 0.9。'), into, state)
+    const joined = into.thinking.join('')
+    expect(joined).toBe('先看题。再比较整数部分。结论是 0.9。')
+    // Every clause appears exactly once — the old collector repeated them.
+    expect(joined.match(/先看题。/g)?.length).toBe(1)
+    expect(joined.match(/结论是 0\.9。/g)?.length).toBe(1)
+  })
+
+  it('keeps a genuine delta stream verbatim, including repeated tokens', () => {
+    const state = createBlockCollectState()
+    const into = { answer: [] as string[], thinking: [] as string[] }
+    collectBlocks({ block_type: 10040, block_id: 'shell', parent_id: '', content: { thinking_block: { streaming_title: '正在思考' } }, is_finish: false }, into, state)
+    // A delta stream can legitimately repeat a token; nothing here proves the
+    // frames are cumulative, so both are emitted.
+    collectBlocks({ text: 'ha' }, into, state)
+    collectBlocks({ text: 'ha' }, into, state)
+    expect(into.thinking.join('')).toBe('haha')
+  })
+})
+
