@@ -18,7 +18,11 @@ describe('project refusal surfaces as its own class', () => {
     expect(classifyDoubaoFailure(rejected)).toBe('project_rejected')
     // A slider challenge must stay rate_limited: demoting the project on one
     // of those would move every later conversation out of a healthy project.
-    expect(classifyDoubaoFailure(new DoubaoUpstreamError('风控', CODE_RATE_LIMITED))).toBe('rate_limited')
+    // A bare 710022004 is the umbrella code with no graded slider evidence, so it
+    // must NOT read as a challenge: that is what sent users to a nonexistent slider.
+    expect(classifyDoubaoFailure(new DoubaoUpstreamError('风控', CODE_RATE_LIMITED))).toBe('upstream')
+    const graded = new DoubaoUpstreamError('滑块', CODE_RATE_LIMITED, true)
+    expect(classifyDoubaoFailure(graded)).toBe('rate_limited')
   })
 
   it('reports a config code the host will not retry', () => {
