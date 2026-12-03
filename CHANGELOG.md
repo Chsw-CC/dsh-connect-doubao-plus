@@ -4,6 +4,27 @@
 
 ---
 
+## 0.21.3 — 2026-12-03
+
+> 把 `710022004` 从「一律当作滑块」改成**按服务端判定分流**：这个码是风控的**上位码**，只有带 `extra.decision` 的 `verify/slide` 才是真正的人机验证，没有判定块时是上游限流。此前把限流也报成滑块，用户被要求去过一个根本不存在的验证。思路来自上游 PR #43（Wahwayhale，MIT），按本仓库的分层手工融合。
+
+### 修复
+
+- **按 `extra.decision` 分流**（`doubao-upstream` 的 `STREAM_ERROR` 处理）：`{ from: 'shark_admin', type: 'verify', subtype: 'slide' }` 才置 `rateLimited`；缺失判定块时按上游限流处理，不再误报为人机验证。
+- **熔断只在真滑块时开启**：`openRiskCircuit` 的判据从 `code === 710022004` 收窄为 `error.rateLimited`。此前一次模型级限流就会触发本地冷却，把几十秒的抖动放大成分钟级停机。本仓库的阶梯退避（5m→15m→1h→6h）保持不变，只是入口判据更准。
+- **`isRiskChallengeFailure` / 官方页面救援 / `classifyDoubaoFailure` 同步收窄**：三者原本都接受 `code === 710022004 || rateLimited`，现在只看 `rateLimited`，避免无判定的限流被当作挑战而触发页面救援。
+- **错误文案同步**：`rate_limited` 改为明确写「服务端返回了 verify/slide 判定」；`upstream` 补充「带 710022004 但无判定时更像上游限流，换模型或等几分钟，不必去过滑块」。
+
+### 测试
+
+- 新增 `tests/risk-umbrella.test.ts`（4 例）：钉住「有判定 → `rate_limited`」「无判定 → `upstream`，且不触发挑战」「本地冷却不算挑战」「限流提示不出现 `--verify`」。
+- `risk-controls` / `risk-fallback` / `risk-recovery` / `project-fallback-risk` 的夹具补上 `extra.decision`，否则会从滑块路径静默滑到限流路径、失去原本覆盖意图。
+- 全量 **431 通过 / 7 跳过**。
+
+### 其他
+
+- README 中英文版本徽章与安装示例从 `0.21.0` 更新为 `0.21.3`。
+
 ## 0.21.2 — 2026-12-02
 
 > 登录态被吊销后**不再当场销毁**，改为改名隔离（`*.dead`）：一次 401/403 不足以证明 cookie 真的失效，但旧实现据此删掉磁盘上唯一的副本，于是代理误判、风控误伤、多账号互顶的代价都是重新扫码。

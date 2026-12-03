@@ -1878,7 +1878,10 @@ function enforceRiskCircuit(): void {
 const RISK_COOLDOWN_LADDER_MS: readonly number[] = [5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60 * 1000]
 
 function openRiskCircuit(error: unknown): void {
-  if (!(error instanceof DoubaoUpstreamError) || error.code !== CODE_RATE_LIMITED) return
+  // Only a GRADED slider opens the breaker. A bare 710022004 is upstream
+  // throttling, which usually clears in seconds -- halting for minutes over it
+  // turned a small jitter into an outage.
+  if (!(error instanceof DoubaoUpstreamError) || !error.rateLimited) return
   const override = process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
   const overridden = override !== undefined && override.trim() !== ''
   // A cooldown of 0 is the documented breaker-off switch. Honour it without
@@ -2037,7 +2040,7 @@ export async function streamChat(
   const rescueThroughOfficialPage = async (error: unknown): Promise<DoubaoChatResult> => {
     const recoverable = error instanceof DoubaoUpstreamError
       && !error.local
-      && (error.code === CODE_RATE_LIMITED || error.rateLimited)
+      && error.rateLimited
       && !emittedText
       && !taskModeEnabled(options)
       // Only when the user has NOT opted into the relay: if they did, the turn
@@ -2615,10 +2618,26 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     collectTelemetry(payload, telemetry)
 
     if (name === 'STREAM_ERROR') {
-      const record = payload as { error_code?: number; error_msg?: string }
+      const record = payload as { error_code?: number; error_msg?: string; extra?: { decision?: unknown } }
       const code = record.error_code
       const message = record.error_msg ?? 'unknown stream error'
-      const rateLimited = code === 710022004 || /rate limit/i.test(message)
+      /**
+       * 710022004 is the risk-control UMBRELLA code, not the slider itself.
+       *
+       * The server says which meaning it is in `extra.decision`:
+       *   { from: 'shark_admin', type: 'verify', subtype: 'slide' }  → a real CAPTCHA
+       * and a payload with NO decision block is upstream throttling (model-level
+       * or account-level rate limiting). Reading the bare code as "slider" sent
+       * users to complete a challenge that was never asked for, so the two are
+       * split here and only the graded evidence counts as `rateLimited`.
+       */
+      const decision = record.extra?.decision as { type?: unknown; subtype?: unknown } | undefined
+      const sliderChallenge = decision !== undefined
+        && decision !== null
+        && typeof decision === 'object'
+        && decision.type === 'verify'
+        && decision.subtype === 'slide'
+      const rateLimited = sliderChallenge || (code !== 710022004 && /rate limit/i.test(message))
       // Content moderation is a different stop than the slider: no retry will
       // clear it, and the user can actually fix the wording.
       if (isContentModerationNotice(message)) {
@@ -3012,7 +3031,7 @@ export function isProjectRejectedFailure(error: unknown): boolean {
  */
 export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKind {
   if (error.kindHint !== undefined) return error.kindHint
-  if (error.rateLimited || error.code === CODE_RATE_LIMITED) return 'rate_limited'
+  if (error.rateLimited) return 'rate_limited'
   if (error.code === CODE_TASK_RUNTIME_UNAVAILABLE) return 'task_runtime_unavailable'
   if (error.code === CODE_SESSION_DEAD) return 'session_dead'
   if (error.code === CODE_PROJECT_CONSTRAINT) return 'project_rejected'
@@ -3047,7 +3066,7 @@ export function isRetryableFailure(error: unknown): boolean {
  */
 export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   rate_limited:
-    '豆包请求触发风控（710022004）—— 这是人机验证（滑块），不是普通限流，插件不会也无法绕过。'
+    '豆包返回了滑块人机验证判定（710022004 + extra.decision 的 verify/slide）—— 插件不会也无法绕过。'
     + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-doctor --fingerprint，'
     + '再 --resume 解除本地冷却；仍被要求验证时用 --verify 打开官方页面人工过滑块；'
     + '想彻底避开就用 --relay on 让对话请求走真实浏览器。',
@@ -3060,7 +3079,10 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   task_runtime_unavailable:
     '豆包把这个账号路由到了「工作任务」代理，而该任务的执行运行时只存在于豆包客户端进程里，外部客户端接不上。请打开豆包客户端，把输入框上方的开关切回「对话」，然后重试；需要多步执行的话，交给 DSH 自己的工具来做。',
   upstream:
-    '豆包返回了错误响应（不是网络问题，重试通常无效）。',
+    '豆包返回了错误响应（不是网络问题，重试通常无效）。'
+    // 710022004 without a decision block lands here, and saying "slider" for it
+    // sent users to a challenge the server never asked for.
+    + '如果错误里带 710022004 但服务端没有给出滑块判定（extra.decision 缺失），那更可能是上游限流：换一个模型或等几分钟再试，不必去过滑块。',
   project_rejected:
     '豆包拒绝了配置里的「项目」（712017004）：这个 projectId 属于另一个账号，或该项目已被删除。'
     + '事后无法把会话移进项目，所以本轮也不会自动重试。'
@@ -3104,7 +3126,7 @@ export function isContentModerationNotice(text: string): boolean {
 export function isRiskChallengeFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
   if (error.local) return false
-  return error.code === CODE_RATE_LIMITED || error.rateLimited
+  return error.rateLimited
 }
 
 export function describeDoubaoFailure(error: unknown): string {
