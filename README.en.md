@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.21.3-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.21.4-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -66,7 +66,7 @@
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.21.3.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.21.4.tgz"
 ```
 
 > This plugin is not on the npm registry and does not support `dsh plugin add <git url>`: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
@@ -79,7 +79,7 @@ dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.21.3.tgz"
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host measured `0.87.1`) |
 | Operating system | Windows / macOS / Linux — differences under [Platform support](#platform-support) |
-| Browser | A local Chromium-based browser (Chrome / Edge / Chromium); `DSH_DOUBAO_CHROME` can point at any binary |
+| Browser | A local Chromium-based browser (Chrome / Edge / Chromium); on Linux this covers deb/rpm, Flatpak (`/var/lib/flatpak`), Snap (`/snap/bin`) and AppImage or `/opt` layouts findable on PATH; `DSH_DOUBAO_CHROME` can point at any binary |
 | Account | One QR sign-in; free accounts connect but have a small quota |
 
 With no session the plugin fails loudly ("还没有浏览器登录态…") instead of silently.
