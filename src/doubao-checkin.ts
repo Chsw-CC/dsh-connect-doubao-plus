@@ -87,8 +87,20 @@ const CAMPAIGN_PARAMS: Readonly<Record<string, string>> = {
 /** "This cookie is dead" -- distinct from "this account has no such task". */
 const CODE_LOGIN_INVALID = 710012001
 
-/** "Cookie is fine, nothing claimable here" -- the work / Feishu account shape. */
-const CODE_NO_ACTIVITY = 710010702
+/**
+ * The server's generic "system error" business code.
+ *
+ * NOT "this account has no check-in activity". Measured 2026-12-04: a claim
+ * answered `{code:710010702, msg:'系统错误', message:'system error'}` while the
+ * panel for the SAME session read checked_in_today false, streak 9 and a 200
+ * grant -- the activity plainly existed. The same code is the documented
+ * generic failure elsewhere in this plugin (see doubao-upstream's task-runtime
+ * notes), so it must degrade to `failed` and stay retryable.
+ *
+ * Reporting it as "no activity" told the user their account does not have the
+ * feature, which is the one wrong answer retrying cannot recover from.
+ */
+const CODE_SYSTEM_ERROR = 710010702
 
 /** What the card shows. Every value is produced here; nothing is passed through. */
 export type DoubaoCheckinOutcome =
@@ -192,10 +204,37 @@ type CampaignReply =
  * alternative -- an exception -- trips the card's error boundary and blanks the
  * whole slot over a bonus nobody asked for.
  */
+/**
+ * Minimum gap between two campaign calls, in ms.
+ *
+ * These endpoints are a BONUS surface with no retry budget of their own: a burst
+ * of probes (a debugger, a card that re-renders, a scheduler tick landing next
+ * to a manual press) reaches the same account-level risk control that gates
+ * chat, and once that fires the manual button fails too. Measured 2026-12-04:
+ * six variant probes inside a minute were enough to get the claim endpoint
+ * answering 710010702 for everything, including the user's own click.
+ */
+const CAMPAIGN_MIN_GAP_MS = 3_000
+
+/** How long to stop calling the campaign surface after a refusal, in ms. */
+const CAMPAIGN_COOLDOWN_MS = 15 * 60 * 1000
+
+let lastCampaignAt = 0
+let campaignBlockedUntil = 0
+
+/** True when a refusal happened recently enough that we must not call again. */
+function campaignCoolingDown(): boolean {
+  return Date.now() < campaignBlockedUntil
+}
+
 async function postCampaign(
   endpoint: string,
   body: Readonly<Record<string, unknown>>,
 ): Promise<CampaignReply> {
+  if (campaignCoolingDown()) {
+    const minutes = Math.max(1, Math.ceil((campaignBlockedUntil - Date.now()) / 60_000))
+    return { kind: 'failed', error: `签到接口冷却中，约 ${String(minutes)} 分钟后再试。本次没有发出请求。` }
+  }
   const credentials = loadDoubaoCredentials()
   if (!credentials.ok) {
     return {
@@ -203,6 +242,10 @@ async function postCampaign(
       error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
     }
   }
+
+  const wait = Math.max(0, lastCampaignAt + CAMPAIGN_MIN_GAP_MS - Date.now())
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+  lastCampaignAt = Date.now()
 
   let response: Response
   try {
@@ -245,8 +288,15 @@ async function postCampaign(
   if (code === CODE_LOGIN_INVALID) {
     return { kind: 'needs_login', error: '豆包登录已过期，请重新扫码登录一次' }
   }
-  if (code === CODE_NO_ACTIVITY) {
-    return { kind: 'no_task', error: '这个豆包账号没有每日签到活动（企业 / 飞书账号没有这个玩法）' }
+  if (code === CODE_SYSTEM_ERROR) {
+    // A generic system error from THIS surface is the shape an account-level
+    // risk refusal takes, so stop touching it for a while instead of letting a
+    // scheduler tick hammer the endpoint every ten minutes.
+    campaignBlockedUntil = Date.now() + CAMPAIGN_COOLDOWN_MS
+    return {
+      kind: 'failed',
+      error: `豆包签到接口返回「系统错误」（${String(code)}）：上游拒绝了这次领取，多为账号级风控，已暂停 ${String(Math.round(CAMPAIGN_COOLDOWN_MS / 60_000))} 分钟。不是账号没有该活动。`,
+    }
   }
   if (code !== 0) {
     const hint = textOf(envelope.msg) ?? textOf(envelope.message) ?? ''
@@ -318,6 +368,11 @@ export function invalidateCheckinCache(): void {
   cached = undefined
   claimedDay = undefined
   inFlight = undefined
+  // The campaign throttle is module state too: leaving it armed would let one
+  // refusal strand every later call, which in a test run means the fixtures
+  // after the first one silently see a cooldown instead of their own stub.
+  lastCampaignAt = 0
+  campaignBlockedUntil = 0
 }
 
 function view(
