@@ -100,6 +100,16 @@ export type DoubaoCheckinOutcome =
   | 'needs_login'
   /** Signed in, but this account has no check-in activity (work / Feishu account). */
   | 'no_task'
+  /**
+   * The panel answered and the grant is still unclaimed today.
+   *
+   * Distinct from `failed`: nothing went wrong, there is simply nothing to show
+   * yet. The scheduler treats `failed` as retryable and everything else as
+   * settled, so filing "not claimed yet" under `failed` made a healthy panel
+   * look like a broken one -- and a reader of the JSON had no way to tell
+   * "the server refused" from "nobody has pressed the button".
+   */
+  | 'pending'
   /** Not claimable right now, or anything else went wrong. */
   | 'failed'
 
@@ -362,7 +372,7 @@ export async function readDoubaoCheckin(
     const reward = rewardOf(daily)
     const checkedInToday = daily.checked_in_today === true
     const progress = reply.body.progress
-    return view(checkedInToday ? 'already' : 'failed', day, {
+    return view(checkedInToday ? 'already' : 'pending', day, {
       continuousDays: numberOf(daily.continuous_days),
       checkedInToday,
       rewardAmount: reward.amount,
@@ -474,7 +484,9 @@ export function startDoubaoAutoCheckin(deps: {
     )
     deps.onResult?.(result)
     // 'failed' stays unsettled on purpose: a transport blip must not cost the
-    // day's grant, so the next tick tries again.
+    // day's grant, so the next tick tries again. Everything else is a definite
+    // answer for the day -- including 'pending', which a claim cannot produce
+    // (the claim either granted or was idempotent) but a panel read can.
     if (result.outcome !== 'failed') settledDay = day
     return result
   }

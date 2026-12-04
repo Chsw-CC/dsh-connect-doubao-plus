@@ -109,7 +109,10 @@ describe('readDoubaoCheckin', () => {
     const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: false })))
     vi.stubGlobal('fetch', fetchMock)
     const view = await readDoubaoCheckin({ force: true })
-    expect(view.outcome).toBe('failed')
+    // 'pending', not 'failed': the panel answered and the day is simply unclaimed.
+    // Filing it under 'failed' made a healthy panel indistinguishable from one
+    // the server refused, and 'failed' is the one outcome the scheduler retries.
+    expect(view.outcome).toBe('pending')
     expect(view.checkedInToday).toBe(false)
     expect(view.error).toBe('今日还未领取')
     expect(fetchMock).toHaveBeenCalledTimes(1)

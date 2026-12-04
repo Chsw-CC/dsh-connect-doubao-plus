@@ -1175,7 +1175,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
                     ? t('checkin.needsLogin')
                     : checkin?.outcome === 'no_task'
                       ? t('checkin.noTask')
-                      : '今日还未领取'}
+                      : '今日还未领取' /* covers 'pending' and 'failed' */}
             </span>
             <button
               type="button"
