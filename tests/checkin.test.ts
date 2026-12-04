@@ -9,12 +9,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  CHECKIN_SEALED,
   beijingDayKey,
   claimDoubaoCheckin,
   invalidateCheckinCache,
   readDoubaoCheckin,
   startDoubaoAutoCheckin,
 } from '../src/doubao-checkin.ts'
+
+/**
+ * While the check-in surface is SEALED the module refuses before touching the
+ * network, so every behavioural test below would assert on a local refusal.
+ * They are skipped rather than deleted: they are the specification to satisfy
+ * once the claim flow gains its landing/report step and the seal is lifted.
+ */
+const SEALED_REASON = 'check-in is sealed: postCampaign refuses before the network'
 
 /**
  * A signed-in session, unconditionally.
@@ -88,7 +97,7 @@ describe('beijingDayKey', () => {
   })
 })
 
-describe('readDoubaoCheckin', () => {
+describe.skipIf(CHECKIN_SEALED)('readDoubaoCheckin', () => {
   it('reports a claimed day with its streak and grant', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       calls.push(String(input))
@@ -162,7 +171,7 @@ describe('readDoubaoCheckin', () => {
   })
 })
 
-describe('claimDoubaoCheckin', () => {
+describe.skipIf(CHECKIN_SEALED)('claimDoubaoCheckin', () => {
   it('maps a fresh grant to claimed', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const url = String(input)
@@ -190,7 +199,7 @@ describe('claimDoubaoCheckin', () => {
   })
 })
 
-describe('startDoubaoAutoCheckin', () => {
+describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
   it('does not call out at all while disabled', async () => {
     const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: false })))
     vi.stubGlobal('fetch', fetchMock)

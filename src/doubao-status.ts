@@ -25,7 +25,7 @@ import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
-import { claimDoubaoCheckin, readDoubaoCheckin } from './doubao-checkin.ts'
+import { CHECKIN_SEALED, claimDoubaoCheckin, readDoubaoCheckin } from './doubao-checkin.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
 
 /** Route path, relative to the plugin mount point. */
@@ -469,6 +469,11 @@ export function registerDoubaoCheckinRoute(
     kind: 'exact',
     path: DOUBAO_CHECKIN_PATH,
     handler: async (req, res) => {
+      // Sealed: answer without reading credentials or reaching Doubao.
+      if (CHECKIN_SEALED) {
+        json(res, 503, { ok: false, outcome: 'sealed', error: '签到功能已暂时封存' })
+        return
+      }
       if (req.method !== 'GET' && req.method !== 'POST') {
         json(res, 405, { error: 'method not allowed' })
         return
