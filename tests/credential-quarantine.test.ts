@@ -98,4 +98,33 @@ describe('revoked session is quarantined, not destroyed', () => {
     const parked = join(home, '.dsh', 'doubao-credentials-browser.dpapi.dead')
     expect(existsSync(parked)).toBe(true)
   })
+
+  it('keeps a parked session when there is nothing live to revoke', () => {
+    // A no-op revoke must not consume the recovery copy: the card may call
+    // this while already signed out, and discarding it would take away the one
+    // thing 「恢复上次登录」 needs.
+    saveBrowserCredentials(fullJar())
+    clearCredentialCache()
+    expect(hasQuarantinedBrowserCredentials()).toBe(true)
+
+    clearBrowserCredentials()
+
+    expect(hasQuarantinedBrowserCredentials()).toBe(true)
+  })
+
+  it('parks the bytes even when the live file is still readable', () => {
+    // Guards the copy-then-delete branch: whatever the filesystem does with a
+    // rename, the sealed bytes must end up in the parked file rather than
+    // vanishing with the live one.
+    saveBrowserCredentials(fullJar())
+    const before = loadDoubaoCredentials({ force: true })
+    expect(before.ok).toBe(true)
+
+    clearCredentialCache()
+
+    expect(restoreBrowserCredentials()).toBe(true)
+    const after = loadDoubaoCredentials({ force: true })
+    expect(after.ok).toBe(true)
+    expect(after.header).toBe(before.header)
+  })
 })
