@@ -525,17 +525,34 @@ function browserCacheQuarantinePath(): string {
  */
 export function clearBrowserCredentials(): void {
   const live = browserCachePath()
+  const parked = browserCacheQuarantinePath()
+  if (!existsSync(live)) {
+    // Nothing live to park. Do NOT touch `parked` here: an earlier revocation
+    // may have left a recoverable session the user has not acted on yet, and
+    // clearing it on a no-op call would silently discard the one thing
+    // 「恢复上次登录」 depends on.
+    return
+  }
   try {
-    if (!existsSync(live)) {
-      try { unlinkSync(browserCacheQuarantinePath()) } catch { /* nothing parked */ }
-      return
-    }
-    // rename overwrites on both Windows and POSIX, which is the behaviour we
-    // want: the newest revoked session replaces the older parked one.
-    renameSync(live, browserCacheQuarantinePath())
+    // rename overwrites on both Windows and POSIX, which is what we want: the
+    // newest revoked session replaces the older parked one.
+    renameSync(live, parked)
+    return
   } catch {
-    // A rename that fails (different volume, exotic permissions) must still
-    // leave the caller in a logged-out state, so fall back to the delete.
+    // Windows refuses a rename while another handle holds the file open (an
+    // antivirus scan, a lingering reader). Losing the session there meant a
+    // full re-scan, so fall back to copy-then-delete: it survives the case
+    // rename cannot, and only gives up if the READ itself fails.
+  }
+  try {
+    const bytes = readFileSync(live)
+    writeFileSync(parked, bytes, { mode: 0o600 })
+    unlinkSync(live)
+  } catch {
+    // Last resort: leaving a stale live file would keep serving a dead
+    // session, so it still goes -- but this is now the only branch that can
+    // lose the bytes, and it covers an unreadable file rather than a merely
+    // occupied one.
     try { unlinkSync(live) } catch { /* already gone */ }
   }
 }
