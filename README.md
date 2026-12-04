@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.21.3-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.21.4-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -69,7 +69,7 @@
 
 ```bash
 # 从 tarball 安装（推荐）
-dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.21.3.tgz"
+dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.21.4.tgz"
 ```
 
 > 本插件不走 npm registry，也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。
@@ -82,7 +82,7 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.21.3.tgz"
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测 `0.87.1`） |
 | 操作系统 | Windows / macOS / Linux，差异见 [平台支持](#平台支持) |
-| 浏览器 | 本机 Chromium 内核（Chrome / Edge / Chromium）；`DSH_DOUBAO_CHROME` 可指定任意二进制 |
+| 浏览器 | 本机 Chromium 内核（Chrome / Edge / Chromium）；Linux 覆盖 deb/rpm、Flatpak（`/var/lib/flatpak`）、Snap（`/snap/bin`）与 PATH 里的 AppImage / `/opt` 布局；`DSH_DOUBAO_CHROME` 可指定任意二进制 |
 | 账号 | 扫码登录一次；免费账号也能连，但配额很小 |
 
 没有登录态时插件会明确报错（「还没有浏览器登录态……」），不会静默失败。

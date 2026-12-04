@@ -4,6 +4,29 @@
 
 ---
 
+## 0.21.4 — 2026-12-04
+
+> 补齐 **Linux 上浏览器装不到 `/usr/bin` 的情况**：Flatpak 导出在 `/var/lib/flatpak`，Snap 在 `/snap/bin`，AppImage 与 `/opt` 布局则只能靠 PATH 找到。此前只扫 `/usr/bin`，这些安装形态一律报「没找到 Chrome 或 Edge」。
+
+### 改进
+
+- **`posixCandidates()` 扩充发行版二进制名**：新增 `google-chrome-beta` / `-unstable`、`microsoft-edge-stable` / `-beta` / `-dev` / `msedge`，以及 `brave-browser`、`brave-browser-stable`、`opera`、`vivaldi`。
+- **Flatpak 导出**：`/var/lib/flatpak/app/com.google.Chrome|com.microsoft.Edge|org.chromium.Chromium/current/active/export/bin/...`。
+- **Snap**：`/snap/bin/chromium`、`/snap/bin/google-chrome`。
+- **PATH 兜底**（新增 `whichBinary()`）：用 `which` 解析 `google-chrome` / `chromium` / `chromium-browser` / `microsoft-edge` / `brave-browser`，覆盖 AppImage、`/opt/<name>/bin` 与发行版 alternatives 包装器。找不到时返回 `undefined` 而不是抛错，交给下一个候选。
+
+### 来源
+
+融合自上游 PR #46（pengtang1024，MIT）的 Linux 路径清单与 PATH 查找思路。本 fork 已有的 `posixCandidates()` / `browserCandidates()` 分层与 macOS 分支保持不变——上游那版把 Windows 与 POSIX 逻辑混在单个函数里，并用「环境里有没有 `LOCALAPPDATA`」做启发式判断，与本仓库的按平台分派方式冲突。
+
+### 测试
+
+- 新增 `tests/browser-candidates.test.ts`（5 例）：钉住 Flatpak、Snap、多发行版二进制名、PATH 兜底的存在，以及 `which` 不可用时不抛错。
+- 全量 **436 通过 / 7 跳过**；`tsc`、客户端 `tsc`、构建、locale 检查全绿。
+
+### 说明
+
+Linux 仍未在真机走过完整登录链路（README 中保持这一表述）。本轮只是让候选路径覆盖更全，不改变这条路「未实测」的事实。
 ## 0.21.3 — 2026-12-03
 
 > 把 `710022004` 从「一律当作滑块」改成**按服务端判定分流**：这个码是风控的**上位码**，只有带 `extra.decision` 的 `verify/slide` 才是真正的人机验证，没有判定块时是上游限流。此前把限流也报成滑块，用户被要求去过一个根本不存在的验证。思路来自上游 PR #43（Wahwayhale，MIT），按本仓库的分层手工融合。

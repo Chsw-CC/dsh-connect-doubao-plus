@@ -106,13 +106,59 @@ function posixCandidates(): string[] {
     candidates.push(join(home, 'Applications', app, inside))
   }
   candidates.push(
+    // Chrome / Chromium
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome-beta',
+    '/usr/bin/google-chrome-unstable',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+    // Edge
     '/usr/bin/microsoft-edge',
+    '/usr/bin/microsoft-edge-stable',
+    '/usr/bin/microsoft-edge-beta',
+    '/usr/bin/microsoft-edge-dev',
+    '/usr/bin/msedge',
+    // Other Chromium-based browsers the CDP flow works with
+    '/usr/bin/brave-browser',
+    '/usr/bin/brave-browser-stable',
+    '/usr/bin/opera',
+    '/usr/bin/vivaldi',
+    // Flatpak exports: the wrapper under /var/lib is what exists without a
+    // PATH entry, so an app installed as a Flatpak is invisible to a bare
+    // /usr/bin scan.
+    '/var/lib/flatpak/app/com.google.Chrome/current/active/export/bin/com.google.Chrome',
+    '/var/lib/flatpak/app/com.microsoft.Edge/current/active/export/bin/com.microsoft.Edge',
+    '/var/lib/flatpak/app/org.chromium.Chromium/current/active/export/bin/org.chromium.Chromium',
+    // Snap
+    '/snap/bin/chromium',
+    '/snap/bin/google-chrome',
   )
+  // Last resort: ask PATH. Covers AppImage, /opt/<name>/bin layouts and
+  // distro-specific alternative wrappers that put the binary nowhere above.
+  for (const name of ['google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser']) {
+    const found = whichBinary(name)
+    if (found !== undefined) candidates.push(found)
+  }
   return candidates
+}
+
+/**
+ * Resolve one executable name through PATH.
+ *
+ * Returns undefined instead of throwing: a missing `which` (or a host that
+ * sandboxes child processes) must degrade to "not found here", because the
+ * caller's next step is simply the next candidate.
+ */
+function whichBinary(name: string): string | undefined {
+  try {
+    const res = spawnSync('which', [name], { encoding: 'utf8' })
+    if (res.status !== 0 || typeof res.stdout !== 'string') return undefined
+    const first = res.stdout.split(/\r?\n/).find((line) => line.trim() !== '')
+    return first === undefined ? undefined : first.trim()
+  } catch {
+    return undefined
+  }
 }
 
 /** Candidate Chrome/Edge binary locations on win32, system and per-user installs. */
