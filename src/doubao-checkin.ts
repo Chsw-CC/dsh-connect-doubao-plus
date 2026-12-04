@@ -40,6 +40,26 @@ export const CHECKIN_CLAIM_ENDPOINT = `${CHECKIN_ORIGIN}/alice/ug/campaign/landi
 /** Campaign group this client is enrolled in; the claim carries it as scene. */
 export const CHECKIN_CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3'
 
+/**
+ * SEALED. The check-in surface is switched off on purpose.
+ *
+ * The claim endpoint does not work by itself. The page's own flow is a PAIR of
+ * calls -- `landing/report` records the click on a specific card, and only then
+ * does `landing/checkin` perform it. Calling the check-in alone is refused with
+ * `710010702 系统错误` no matter which body is sent (verified independently by
+ * XDTrees/dsh-xdpool's probe scripts, which enumerate seven body shapes and get
+ * the same refusal for every one). That code is a refusal of the OPERATION, not
+ * of its parameters -- a bad body produces 710010202 instead.
+ *
+ * Sealed rather than deleted: the endpoints, parsing and UI are all correct once
+ * the report step is implemented, and re-discovering the card/report contract
+ * costs real requests against an account that already answered "system error".
+ *
+ * While sealed: no scheduler, no HTTP route, no card section, and postCampaign
+ * refuses before touching the network, so nothing here can reach Doubao.
+ */
+export const CHECKIN_SEALED = true
+
 /** Ceiling on one check-in call, in ms. It is a bonus; it never owns the turn. */
 export const CHECKIN_REQUEST_TIMEOUT_MS = 15_000
 
@@ -122,6 +142,8 @@ export type DoubaoCheckinOutcome =
    * "the server refused" from "nobody has pressed the button".
    */
   | 'pending'
+  /** Switched off in code for now; the card shows nothing for this. */
+  | 'sealed'
   /** Not claimable right now, or anything else went wrong. */
   | 'failed'
 
@@ -193,6 +215,8 @@ type CampaignReply =
   | { kind: 'json'; body: Record<string, unknown> }
   /** Missing credentials, code 710012001, or HTTP 401/403: one fix, one message. */
   | { kind: 'needs_login'; error: string }
+  /** Temporarily switched off in code; never reaches the network. */
+  | { kind: 'sealed'; error: string }
   /** The cookie works but the account has no such activity. */
   | { kind: 'no_task'; error: string }
   | { kind: 'failed'; error: string }
@@ -231,6 +255,11 @@ async function postCampaign(
   endpoint: string,
   body: Readonly<Record<string, unknown>>,
 ): Promise<CampaignReply> {
+  // Sealed: refuse before any credential read or network call, so a scheduler
+  // tick, a card render and a manual press all become local no-ops.
+  if (CHECKIN_SEALED) {
+    return { kind: 'sealed', error: '签到功能已暂时封存：领取接口单独调用会被服务端拒绝，需要补上 report 步骤后再启用。' }
+  }
   if (campaignCoolingDown()) {
     const minutes = Math.max(1, Math.ceil((campaignBlockedUntil - Date.now()) / 60_000))
     return { kind: 'failed', error: `签到接口冷却中，约 ${String(minutes)} 分钟后再试。本次没有发出请求。` }
@@ -414,6 +443,7 @@ export async function readDoubaoCheckin(
     const reply = await postCampaign(CHECKIN_DETAIL_ENDPOINT, {
       campaign_group_code: CHECKIN_CAMPAIGN_GROUP,
     })
+    if (reply.kind === 'sealed') return view('sealed', day, { error: reply.error })
     if (reply.kind === 'needs_login') return view('needs_login', day, { error: reply.error })
     if (reply.kind === 'no_task') return view('no_task', day, { error: reply.error })
     if (reply.kind === 'failed') return view('failed', day, { error: reply.error })
@@ -464,6 +494,7 @@ export async function readDoubaoCheckin(
 export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
   const day = beijingDayKey()
   const reply = await postCampaign(CHECKIN_CLAIM_ENDPOINT, { scene: CHECKIN_CAMPAIGN_GROUP })
+  if (reply.kind === 'sealed') return view('sealed', day, { error: reply.error })
   if (reply.kind === 'needs_login') return view('needs_login', day, { error: reply.error })
   if (reply.kind === 'no_task') return view('no_task', day, { error: reply.error })
   if (reply.kind === 'failed') return view('failed', day, { error: reply.error })

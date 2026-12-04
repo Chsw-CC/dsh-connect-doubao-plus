@@ -41,7 +41,7 @@ import {
 import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
-import { startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
+import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
 import { fetchQuota, invalidateQuotaCache } from './doubao-quota.ts'
 import type { DoubaoSettings } from './doubao-config.ts'
 
@@ -319,7 +319,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     // `enabled` is re-read on every tick, so turning the switch on or off in the
     // card takes effect without a host restart, and a disabled plugin idles on one
     // timer wake-up per ten minutes rather than on a request.
-    const checkinTimer = startDoubaoAutoCheckin({ enabled: () => autoCheckinOf(current) })
+    // Sealed: no timer at all, so a sealed build cannot wake up and call out.
+    const checkinTimer = CHECKIN_SEALED
+      ? { stop: () => {}, runNow: async () => null }
+      : startDoubaoAutoCheckin({ enabled: () => autoCheckinOf(current) })
 
     ctx.effect(() => () => {
       disposed = true

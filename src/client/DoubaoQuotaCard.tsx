@@ -51,6 +51,16 @@ import type {
   DoubaoCheckinView,
 } from './contract.ts'
 import type { DoubaoCardKey, Translate } from './locales.ts'
+
+/**
+ * Mirrors CHECKIN_SEALED in src/doubao-checkin.ts.
+ *
+ * Duplicated on purpose: the card bundle must not import a server module (it
+ * would drag node-only APIs into the browser build). When the check-in flow is
+ * re-enabled, flip BOTH constants -- the route answers 503 while sealed, so a
+ * mismatch shows an empty section rather than a button that cannot work.
+ */
+const CHECKIN_SEALED = true
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
 
@@ -1155,7 +1165,9 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       </div>
 
       {/* ---- daily check-in -------------------------------------------- */}
-      <div className="dbq-section">
+      {/* Sealed: the claim endpoint needs a preceding landing/report call, so the
+          section is hidden rather than shown with a button that cannot work. */}
+      {!CHECKIN_SEALED && <div className="dbq-section">
         <div className="dbq-section-title">
           <span>{t('checkin.title')}</span>
           <span className="dbq-count">
@@ -1201,7 +1213,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
             <span className="dbq-note dbq-warn">{checkin.error}</span>
           )}
         </div>
-      </div>
+      </div>}
 
       {/* ---- experimental: tool emulation ------------------------------ */}
       <div className="dbq-section">
