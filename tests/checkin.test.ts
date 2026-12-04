@@ -127,10 +127,14 @@ describe('readDoubaoCheckin', () => {
     expect(view.error).toContain('登录')
   })
 
-  it('turns an account with no activity into no_task', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 710010702 })))
+  it('treats 710010702 as a system error, not as "no activity"', async () => {
+    // Measured 2026-12-04: the claim answered {code:710010702,msg:'系统错误'}
+    // while the same session's panel read streak 9 and a 200 grant. Calling that
+    // "no activity" told the user their account lacks the feature, which is the
+    // one answer retrying can never fix.
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 710010702, msg: '系统错误' })))
     const view = await readDoubaoCheckin({ force: true })
-    expect(view.outcome).toBe('no_task')
+    expect(view.outcome).toBe('failed')
     expect(view.ok).toBe(false)
   })
 
