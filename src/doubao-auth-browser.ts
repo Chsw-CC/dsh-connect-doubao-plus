@@ -98,6 +98,10 @@ function posixCandidates(): string[] {
     ['Microsoft Edge.app', 'Microsoft Edge'],
     ['Chromium.app', 'Chromium'],
     ['Google Chrome Canary.app', 'Google Chrome Canary'],
+    // Arc is Chromium-based and supports the same CDP flow; upstream PR #46
+    // added it, and a Mac user whose only browser is Arc otherwise gets
+    // 「没找到 Chrome 或 Edge」.
+    ['Arc.app', 'Arc'],
   ] as const
   const candidates: string[] = []
   for (const [app, binary] of bundles) {
