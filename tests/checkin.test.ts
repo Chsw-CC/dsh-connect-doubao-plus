@@ -16,6 +16,7 @@ import {
   readDoubaoCheckin,
   startDoubaoAutoCheckin,
 } from '../src/doubao-checkin.ts'
+import { CheckinBrowserError } from '../src/doubao-checkin-browser.ts'
 
 /**
  * While the check-in surface is SEALED the module refuses before touching the
@@ -35,6 +36,16 @@ const SEALED_REASON = 'check-in is sealed: postCampaign refuses before the netwo
  * assertions are about protocol handling (idempotency, the 710012001 code, the
  * day boundary), none of which involves a live account.
  */
+const browserClaim = vi.hoisted(() => ({ impl: vi.fn() }))
+
+vi.mock('../src/doubao-checkin-browser.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/doubao-checkin-browser.ts')>()
+  return {
+    ...actual,
+    claimCheckinWithBrowser: (...args: Parameters<typeof actual.claimCheckinWithBrowser>) => browserClaim.impl(...args),
+  }
+})
+
 vi.mock('../src/doubao-auth.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/doubao-auth.ts')>()
   return {
@@ -79,6 +90,7 @@ let calls: string[]
 
 beforeEach(() => {
   calls = []
+  browserClaim.impl.mockReset()
   invalidateCheckinCache()
 })
 
@@ -172,34 +184,88 @@ describe.skipIf(CHECKIN_SEALED)('readDoubaoCheckin', () => {
 })
 
 describe.skipIf(CHECKIN_SEALED)('claimDoubaoCheckin', () => {
-  it('maps a fresh grant to claimed', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
-      const url = String(input)
-      if (url.includes('landing/checkin')) return jsonResponse({ code: 0, data: { reward_amount: 200 } })
-      return jsonResponse(panelBody({ checked: true }))
-    }))
+  it('maps a fresh browser grant to claimed and enriches from the panel', async () => {
+    browserClaim.impl.mockResolvedValue({ status: 'claimed', reward: 200 })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: true }))))
     const view = await claimDoubaoCheckin()
     expect(view.outcome).toBe('claimed')
     expect(view.ok).toBe(true)
     expect(view.rewardAmount).toBe(200)
     expect(view.continuousDays).toBe(27)
+    // The direct claim endpoint is never called: the page owns that request.
+    expect(calls.some((url) => url.includes('landing/checkin'))).toBe(false)
+    const args = browserClaim.impl.mock.calls[0]?.[0] as { session: { cookie: string }; directory: string }
+    expect(args.session.cookie).toContain('sessionid=test')
+    expect(args.directory).toContain('checkin-browser')
   })
 
   it('maps an idempotent replay to already, not to a second grant', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
-      const url = String(input)
-      if (url.includes('landing/checkin')) {
-        return jsonResponse({ code: 0, data: { idempotent: true, reward_amount: 200 } })
-      }
-      return jsonResponse(panelBody({ checked: true }))
-    }))
+    browserClaim.impl.mockResolvedValue({ status: 'already', reward: 200 })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: true }))))
     const view = await claimDoubaoCheckin()
     expect(view.outcome).toBe('already')
     expect(view.ok).toBe(true)
   })
+
+  it('maps an unavailable activity to no_task without pretending it failed', async () => {
+    browserClaim.impl.mockResolvedValue({ status: 'unavailable' })
+    const view = await claimDoubaoCheckin()
+    expect(view.outcome).toBe('no_task')
+    expect(view.ok).toBe(false)
+  })
+
+  it('turns a dead session in the browser into needs_login', async () => {
+    browserClaim.impl.mockRejectedValue(new CheckinBrowserError('豆包未接受当前登录会话，请重新登录。', 'SESSION_EXPIRED', 401))
+    const view = await claimDoubaoCheckin()
+    expect(view.outcome).toBe('needs_login')
+    expect(view.ok).toBe(false)
+  })
+
+  it('keeps an unconfirmed click retryable instead of claiming success', async () => {
+    browserClaim.impl.mockRejectedValue(new CheckinBrowserError('尚未确认签到及奖励结果。', 'CHECKIN_UNCONFIRMED'))
+    const view = await claimDoubaoCheckin()
+    expect(view.outcome).toBe('failed')
+    expect(view.ok).toBe(false)
+    expect(view.error).toContain('尚未确认')
+  })
 })
 
 describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
+  it('stops after the daily attempt budget instead of launching a browser every tick', async () => {
+    browserClaim.impl.mockRejectedValue(new CheckinBrowserError('上游暂时失败', 'CHECKIN_UPSTREAM_ERROR'))
+    const seen: string[] = []
+    const handle = startDoubaoAutoCheckin({
+      enabled: () => true,
+      onResult: (view) => seen.push(view.outcome),
+      tickMs: 60_000,
+      firstTickMs: 60_000,
+      maxAttempts: 2,
+      retryGapMs: 0,
+    })
+    await handle.runNow()
+    await handle.runNow()
+    const third = await handle.runNow()
+    handle.stop()
+    expect(seen).toEqual(['failed', 'failed'])
+    expect(third).toBeNull()
+  })
+
+  it('leaves an hour between failed attempts', async () => {
+    browserClaim.impl.mockRejectedValue(new CheckinBrowserError('上游暂时失败', 'CHECKIN_UPSTREAM_ERROR'))
+    const handle = startDoubaoAutoCheckin({
+      enabled: () => true,
+      tickMs: 60_000,
+      firstTickMs: 60_000,
+      maxAttempts: 3,
+      retryGapMs: 60_000,
+    })
+    await handle.runNow()
+    const second = await handle.runNow()
+    handle.stop()
+    expect(second).toBeNull()
+    expect(browserClaim.impl).toHaveBeenCalledTimes(1)
+  })
+
   it('does not call out at all while disabled', async () => {
     const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: false })))
     vi.stubGlobal('fetch', fetchMock)
@@ -215,11 +281,8 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
   })
 
   it('claims once and then leaves the day settled', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const url = String(input)
-      if (url.includes('landing/checkin')) return jsonResponse({ code: 0, data: { reward_amount: 200 } })
-      return jsonResponse(panelBody({ checked: true }))
-    })
+    browserClaim.impl.mockResolvedValue({ status: 'claimed', reward: 200 })
+    const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: true })))
     vi.stubGlobal('fetch', fetchMock)
     const seen: string[] = []
     const handle = startDoubaoAutoCheckin({

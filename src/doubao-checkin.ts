@@ -26,7 +26,15 @@
  *
  * @module dsh-connect-doubao-plus/checkin
  */
-import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { join } from 'node:path'
+
+import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
+import { readBrowserFingerprint } from './doubao-auth-browser.ts'
+import {
+  CheckinBrowserError,
+  claimCheckinWithBrowser,
+} from './doubao-checkin-browser.ts'
+import { homeDir } from './doubao-profile.ts'
 import { buildHeaders } from './doubao-upstream.ts'
 
 export const CHECKIN_ORIGIN = 'https://www.doubao.com'
@@ -41,24 +49,29 @@ export const CHECKIN_CLAIM_ENDPOINT = `${CHECKIN_ORIGIN}/alice/ug/campaign/landi
 export const CHECKIN_CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3'
 
 /**
- * SEALED. The check-in surface is switched off on purpose.
+ * The check-in surface is ENABLED again — through the official activity page.
  *
- * The claim endpoint does not work by itself. The page's own flow is a PAIR of
- * calls -- `landing/report` records the click on a specific card, and only then
- * does `landing/checkin` perform it. Calling the check-in alone is refused with
- * `710010702 系统错误` no matter which body is sent (verified independently by
- * XDTrees/dsh-xdpool's probe scripts, which enumerate seven body shapes and get
- * the same refusal for every one). That code is a refusal of the OPERATION, not
- * of its parameters -- a bad body produces 710010202 instead.
+ * History: this flag sealed a direct-HTTP claim that could never work. The
+ * claim endpoint is only one half of the page's own flow (`landing/report`
+ * records the click, `landing/checkin` performs it), and the page additionally
+ * refuses a claim whose click was synthesised by script. Calling the claim
+ * alone answered `710010702 系统错误` for every body shape.
  *
- * Sealed rather than deleted: the endpoints, parsing and UI are all correct once
- * the report step is implemented, and re-discovering the card/report contract
- * costs real requests against an account that already answered "system error".
- *
- * While sealed: no scheduler, no HTTP route, no card section, and postCampaign
- * refuses before touching the network, so nothing here can reach Doubao.
+ * The flow now lives in `doubao-checkin-browser.ts`: a disposable headless
+ * browser loads the official page with the saved session, the page's own SDK
+ * builds the request, a native CDP mouse event clicks the real button, and
+ * exactly one claim request is allowed through. The HTTP path below still
+ * reads the panel (cheap, no browser) and is used for status and enrichment.
  */
-export const CHECKIN_SEALED = true
+export const CHECKIN_SEALED = false
+
+/** Where disposable check-in browsers keep their profiles. */
+export function checkinBrowserDir(): string {
+  return join(homeDir(), '.dsh', 'checkin-browser')
+}
+
+/** How long one browser-driven claim may take before it is abandoned. */
+const CHECKIN_BROWSER_TIMEOUT_MS = 90_000
 
 /** Ceiling on one check-in call, in ms. It is a bonus; it never owns the turn. */
 export const CHECKIN_REQUEST_TIMEOUT_MS = 15_000
@@ -68,6 +81,18 @@ export const CHECKIN_STATUS_TTL_MS = 60_000
 
 /** How often the scheduler looks at the clock, in ms. Cheap: the key is local. */
 export const CHECKIN_TICK_MS = 10 * 60 * 1000
+
+/**
+ * Automatic retry budget.
+ *
+ * A failed claim is usually transient, but each attempt now costs a real
+ * browser launch and a request against the account's risk surface. Retrying
+ * every tick turned one bad afternoon into dozens of attempts; the budget is
+ * three per Beijing day, with an hour between failures. Manual presses are
+ * never limited by this.
+ */
+export const CHECKIN_AUTO_MAX_ATTEMPTS = 3
+export const CHECKIN_AUTO_RETRY_GAP_MS = 60 * 60 * 1000
 
 /** First look after startup, in ms, so a host booted at noon still claims today. */
 export const CHECKIN_FIRST_TICK_MS = 45 * 1000
@@ -482,40 +507,118 @@ export async function readDoubaoCheckin(
   }
 }
 
+function checkinErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message === '' ? '未知错误' : message.slice(0, 300)
+}
+
 /**
- * Claim today's grant.
+ * Read the signed-in account id over HTTP, best-effort.
  *
- * The claim is idempotent server-side, so this deliberately does NOT read first:
- * one POST settles it, and a redundant press costs one no-op rather than two
- * round trips per click. The follow-up read is best-effort enrichment (streak,
- * lifetime total) and its failure must not turn a successful claim into an
- * error.
+ * The browser flow compares this id before and after the click, so a session
+ * that was silently swapped for another account can never claim on the wrong
+ * one. When the read fails the flow still verifies that the page is signed in
+ * and that the id stayed stable across the claim.
+ */
+async function readAccountUserId(credentials: DoubaoCredentials): Promise<string | undefined> {
+  try {
+    const response = await fetch(
+      `${CHECKIN_ORIGIN}/passport/account/info/v2/?aid=497858&device_platform=web`,
+      {
+        method: 'GET',
+        headers: buildHeaders(credentials, { accept: 'application/json' }),
+        signal: AbortSignal.timeout(5_000),
+        redirect: 'error',
+      },
+    )
+    if (!response.ok) return undefined
+    const body = await response.json() as {
+      data?: { user_id_str?: unknown; user_id?: unknown; uid?: unknown }
+    }
+    const raw = body.data?.user_id_str ?? body.data?.user_id ?? body.data?.uid
+    if (typeof raw === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(raw)) return raw
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return String(raw)
+  } catch {
+    /* Identity is an extra guard, not the product. */
+  }
+  return undefined
+}
+
+/**
+ * Claim today's grant through the official page in a disposable browser.
+ *
+ * The direct claim endpoint is never called: alone it is refused with
+ * `710010702`, because the page's own flow reports the click before claiming
+ * and the upstream rejects a synthesised click. The browser module forwards
+ * exactly one real click's claim; this function only maps its result.
+ *
+ * The follow-up HTTP panel read is best-effort enrichment (streak, lifetime
+ * total) and never turns a confirmed claim into an error.
  */
 export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
   const day = beijingDayKey()
-  const reply = await postCampaign(CHECKIN_CLAIM_ENDPOINT, { scene: CHECKIN_CAMPAIGN_GROUP })
-  if (reply.kind === 'sealed') return view('sealed', day, { error: reply.error })
-  if (reply.kind === 'needs_login') return view('needs_login', day, { error: reply.error })
-  if (reply.kind === 'no_task') return view('no_task', day, { error: reply.error })
-  if (reply.kind === 'failed') return view('failed', day, { error: reply.error })
+  if (CHECKIN_SEALED) {
+    return view('sealed', day, { error: '签到功能已暂时封存，需要补上 report 步骤后再启用。' })
+  }
+  const credentials = loadDoubaoCredentials()
+  if (!credentials.ok) {
+    return view('needs_login', day, {
+      error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
+    })
+  }
 
-  const outcome: DoubaoCheckinOutcome = reply.body.idempotent === true ? 'already' : 'claimed'
-  const granted = numberOf(reply.body.reward_amount)
+  const expectedUserId = await readAccountUserId(credentials)
+  const fingerprint = readBrowserFingerprint()
 
+  let result: Awaited<ReturnType<typeof claimCheckinWithBrowser>>
+  try {
+    result = await claimCheckinWithBrowser({
+      session: {
+        cookie: credentials.header,
+        ...(fingerprint?.userAgent !== undefined ? { userAgent: fingerprint.userAgent } : {}),
+      },
+      ...(expectedUserId !== undefined ? { expectedUserId } : {}),
+      directory: checkinBrowserDir(),
+      timeoutMs: CHECKIN_BROWSER_TIMEOUT_MS,
+    })
+  } catch (error: unknown) {
+    if (error instanceof CheckinBrowserError) {
+      // A risk refusal or a throttle on this surface is account-level: stop
+      // touching the campaign endpoints for a while instead of letting the
+      // scheduler walk back into it every ten minutes.
+      if (error.code === 'RISK_CONTROL' || error.code === 'RATE_LIMITED') {
+        campaignBlockedUntil = Date.now() + CAMPAIGN_COOLDOWN_MS
+      }
+      if (error.code === 'SESSION_EXPIRED' || error.code === 'IDENTITY_INCOMPLETE') {
+        return view('needs_login', day, { error: error.message })
+      }
+      return view('failed', day, { error: error.message })
+    }
+    return view('failed', day, { error: checkinErrorMessage(error) })
+  }
+
+  if (result.status === 'unavailable') {
+    return view('no_task', day, {
+      error: '豆包没有向这个账号提供「每日签到」任务（企业 / 飞书账号没有这个玩法）',
+    })
+  }
+
+  const outcome: DoubaoCheckinOutcome = result.status === 'claimed' ? 'claimed' : 'already'
+  invalidateCheckinCache()
   const enriched = await readDoubaoCheckin({ force: true })
     .then((fresh) => (fresh.checkedInToday === null ? undefined : fresh))
     .catch(() => undefined)
 
-  const result = view(outcome, day, {
+  const claimed = view(outcome, day, {
     continuousDays: enriched?.continuousDays ?? null,
     checkedInToday: true,
-    rewardAmount: granted ?? enriched?.rewardAmount ?? null,
+    rewardAmount: result.reward ?? enriched?.rewardAmount ?? null,
     rewardType: enriched?.rewardType ?? 'quota_grant',
     totalAmount: enriched?.totalAmount ?? null,
   })
-  cached = result
-  if (result.ok) claimedDay = day
-  return result
+  cached = claimed
+  claimedDay = day
+  return claimed
 }
 
 /* ------------------------------------------------------------------ *
@@ -552,27 +655,47 @@ export function startDoubaoAutoCheckin(deps: {
   onResult?: (view: DoubaoCheckinView) => void
   tickMs?: number
   firstTickMs?: number
+  /** @internal Test overrides for the retry budget. */
+  maxAttempts?: number
+  retryGapMs?: number
 }): DoubaoAutoCheckinHandle {
   const tickMs = deps.tickMs ?? CHECKIN_TICK_MS
   const firstTickMs = deps.firstTickMs ?? CHECKIN_FIRST_TICK_MS
+  const maxAttempts = deps.maxAttempts ?? CHECKIN_AUTO_MAX_ATTEMPTS
+  const retryGapMs = deps.retryGapMs ?? CHECKIN_AUTO_RETRY_GAP_MS
   let settledDay: string | undefined
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  let attemptsDay: string | undefined
+  let attempts = 0
+  let lastAttemptAt = 0
+  let lastFailed = false
 
   const sweep = async (): Promise<DoubaoCheckinView | null> => {
     if (stopped) return null
     if (!deps.enabled()) return null
     const day = beijingDayKey()
     if (settledDay === day) return null
+    if (attemptsDay !== day) {
+      attemptsDay = day
+      attempts = 0
+      lastFailed = false
+    }
+    if (attempts >= maxAttempts) return null
+    // Only a FAILED attempt is rate-limited; the first attempt of a fresh day
+    // runs immediately even if yesterday ended in failure.
+    if (lastFailed && Date.now() - lastAttemptAt < retryGapMs) return null
+    attempts += 1
+    lastAttemptAt = Date.now()
 
     const result = await claimDoubaoCheckin().catch(
       () => view('failed', day, { error: 'claim threw' }),
     )
     deps.onResult?.(result)
     // 'failed' stays unsettled on purpose: a transport blip must not cost the
-    // day's grant, so the next tick tries again. Everything else is a definite
-    // answer for the day -- including 'pending', which a claim cannot produce
-    // (the claim either granted or was idempotent) but a panel read can.
+    // day's grant, so a later tick may try again -- within the budget above.
+    // Everything else is a definite answer for the day.
+    lastFailed = result.outcome === 'failed'
     if (result.outcome !== 'failed') settledDay = day
     return result
   }

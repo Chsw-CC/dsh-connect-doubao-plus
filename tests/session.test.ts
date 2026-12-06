@@ -8,7 +8,10 @@
  * while a WRONG continuation would append the user's next turn into somebody
  * else's thread. The rules below are therefore deliberately conservative.
  */
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   ConversationStore,
   SESSION_MAX_ENTRIES,
@@ -16,8 +19,23 @@ import {
   continuationDelta,
   isContinuation,
   sessionKeyOf,
+  type InboundMessage,
   type SessionState,
 } from '../src/doubao-session.ts'
+
+const temporaryDirectories: string[] = []
+
+function bindingsFile(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-doubao-bindings-'))
+  temporaryDirectories.push(directory)
+  return join(directory, 'bindings.json')
+}
+
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
 import { DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure } from '../src/doubao-upstream.ts'
 import { buildPrompt, fitPromptToByteBudget, overflowIfOversized } from '../src/doubao-shim.ts'
 
@@ -224,5 +242,58 @@ describe('ConversationStore', () => {
     expect(store.size).toBe(2)
     expect(store.get('a')).toBeUndefined()
     expect(store.get('c')?.conversationId).toBe('conv-c')
+  })
+})
+
+describe('persisted bindings', () => {
+  const messages = (turns: number): InboundMessage[] => Array.from({ length: turns }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    content: `turn-${String(index)}`,
+  }))
+
+  it('continues the same thread after a restart', () => {
+    const file = bindingsFile()
+    const before = messages(2)
+    const first = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    first.remember('a'.repeat(32), 'conv-1', before.length + 1, Date.now(), before)
+    first.flush()
+
+    const after = messages(4)
+    const reopened = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    const state = reopened.get('a'.repeat(32), Date.now(), after)
+    expect(state?.conversationId).toBe('conv-1')
+    expect(state?.messageCount).toBe(3)
+    // The file holds no message text, only hashes.
+    expect(readFileSync(file, 'utf8')).not.toContain('turn-0')
+  })
+
+  it('drops a binding whose transcript prefix differs, even with the same opening', () => {
+    const file = bindingsFile()
+    const first = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    first.remember('b'.repeat(32), 'conv-2', 3, Date.now(), messages(2))
+    first.flush()
+
+    const changed = messages(4)
+    changed[1] = { role: 'assistant', content: 'a different answer' }
+    const reopened = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    expect(reopened.get('b'.repeat(32), Date.now(), changed)).toBeUndefined()
+    expect(reopened.size).toBe(0)
+  })
+
+  it('discards a corrupt file instead of refusing to start', () => {
+    const file = bindingsFile()
+    writeFileSync(file, '{not json', 'utf8')
+    const store = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    expect(store.size).toBe(0)
+    store.remember('c'.repeat(32), 'conv-3', 1)
+    store.flush()
+    expect(readFileSync(file, 'utf8')).toContain('conv-3')
+  })
+
+  it('does not write anything when no file is configured', () => {
+    const store = new ConversationStore()
+    store.remember('d'.repeat(32), 'conv-4', 1)
+    store.flush()
+    expect(store.size).toBe(1)
   })
 })

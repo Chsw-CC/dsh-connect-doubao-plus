@@ -4,6 +4,41 @@
 
 ---
 
+## 0.22.0 — 2026-12-06
+
+> **签到恢复了，走官方活动页。** 直接调领取接口必被拒（`710010702`），因为页面自己的流程是「先 report 记录点击，再 checkin 执行」；页面还拒绝脚本 `HTMLElement.click()` 产生的不可信事件。现在改为：一次性无头浏览器载入官方活动页 → 页面 SDK 自己生成请求 → CDP 原生鼠标事件点真实按钮 → 只放行一笔领取请求 → 提交后回查活动与账号，确认到账才返回成功。
+
+### 修复
+
+- **签到改为官方页面驱动**（`doubao-checkin-browser.ts`）：临时 profile 的 headless Chrome / Edge / Chromium，只连接自己拉起的进程；注入保存的 Cookie，读取真实 `navigator.userAgentData` 后同时覆盖 UA 与 Client Hints（只改 UA 会清空 `sec-ch-ua`）；点击前做「唯一可见按钮 + 命中测试」，点击只发 `mouseMoved → mousePressed → mouseReleased`；`Fetch` 域只放行与 `scene=pc_incentive_task_mvp_v3` 匹配的那一笔 `landing/checkin`，其余一律 `failRequest`。
+- **提交前后都核验账号**：先用只读账号接口取稳定用户 id，浏览器里再比对一次；不一致直接 `ACCOUNT_CHANGED`，不点按钮。没有存到 id 时也要求页面处于已登录状态且 id 稳定。
+- **不确定就不报成功**：领取响应必须 `checked_in=true`、`idempotent` 为布尔、`reward_status=3`，且提交后的活动回查显示今日已签到；任何一步缺失都返回「尚未确认」，提示先去官方页面核对，避免重复提交。
+- **解除封存**：`CHECKIN_SEALED=false`，恢复设置卡区块、`POST /plugins/dsh-connect-doubao-plus/checkin` 与每日自动签到调度器；HTTP 面板读取保留（状态展示与领取后的连续天数/累计额度补全），不再调用直接领取接口。
+- **风控冷却沿用**：浏览器领取遇到 `RISK_CONTROL` / `RATE_LIMITED` 时，签到接口暂停 15 分钟，避免调度器反复触发账号级风控。
+
+### 新增
+
+- **会话绑定落盘**（`~/.dsh/doubao-conversation-bindings.json`）：以前 `ConversationStore` 只在内存里，宿主一重启就丢掉云端 `conversation_id`，下一轮会把整段对话当成新会话重传。现在按「首条用户消息 + 前缀哈希」持久化，重启后仍能续接；文件里只有哈希，没有用户文本；原子写、0600、2 MB / 256 条上限，文件损坏时丢弃并降级为新建会话，不影响聊天。
+- **自动签到重试预算**：失败不再每 10 分钟重试（每次都要拉起浏览器）。每天最多 3 次、两次失败之间至少 1 小时；手动领取不受限。
+
+### 兼容与边界
+
+- 领取需要本机装有 Chromium 内核浏览器（Chrome / Edge / Chromium / Arc 等，`findBrowser()` 的候选与 PATH 兜底同扫码登录）；没有浏览器时返回明确错误，不影响聊天。
+- 只读面板仍走 HTTP，不启动浏览器；浏览器只在用户点「领取」或自动签到到期时启动，用完即删临时 profile。
+- 未读取、未复用日常浏览器的 profile；保存的 Cookie 只注入本次临时 profile。
+
+### 测试
+
+- 新增 `tests/checkin-browser.test.ts` 5 例：原生鼠标点击且只放行一笔、已签到不点击、账号不一致不点击、按钮不唯一即停止、只读不武装领取。
+- `tests/checkin.test.ts` 改为 mock 浏览器领取，覆盖 claimed / already / unavailable / needs_login / 未确认五条映射；全量 **451 通过 / 2 跳过**。
+- 实机只读验证（2026-12-06，Linux + Chromium 146）：一次性浏览器成功载入官方活动页，面板返回 `already`、奖励 200；未提交领取。
+
+### 致谢
+
+- 浏览器签到流程移植自 [`Jensen0925/dsh-doubao-dock`](https://github.com/Jensen0925/dsh-doubao-dock)（MIT），其维护者在 2026-12-02 用两个真实账号验证了「原生鼠标事件 + 官方页面 SDK」这条路径。见 `THIRD_PARTY_NOTICES.md`。
+
+---
+
 ## 0.21.5 — 2026-12-05
 
 > 两件事：**macOS 上只装了 Arc 的机器终于能扫码登录**（PR #46），以及**签到功能暂时封存**——它的领取接口必须两步调用，单独调用必被拒，封存是为了不再白白消耗账号的风控额度。

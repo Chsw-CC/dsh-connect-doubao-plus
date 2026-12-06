@@ -470,6 +470,36 @@ function terminate(child: ChildProcess): void {
 }
 
 /**
+ * Stop a spawned browser and wait for it to actually exit.
+ *
+ * The disposable check-in browser needs its profile directory deleted right
+ * after this returns, so a fire-and-forget signal is not enough: on POSIX a
+ * polite SIGTERM is followed by SIGKILL after a second when the process is
+ * still alive. `terminate` above stays synchronous for the sign-in loop, which
+ * only needs to nudge the window closed.
+ */
+export async function terminateBrowser(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+  if (process.platform === 'win32') {
+    await new Promise<void>((resolve) => {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5_000 })
+      resolve()
+    })
+    return
+  }
+  const exited = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) { resolve(); return }
+    child.once('exit', () => { resolve() })
+  })
+  try { child.kill('SIGTERM') } catch { /* gone already */ }
+  await Promise.race([exited, sleep(1_000)])
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGKILL') } catch { /* gone already */ }
+    await Promise.race([exited, sleep(1_000)])
+  }
+}
+
+/**
  * Run one interactive sign-in and return the harvested cookies.
  *
  * The caller decides where the credentials go; this function never writes them
