@@ -71,6 +71,14 @@ import {
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
 import {
+  accountCandidates,
+  activeAccountId,
+  autoSwitchEnabled,
+  revokeActiveAccountSession,
+  setActiveAccount,
+  type AccountCandidate,
+} from './doubao-accounts.ts'
+import {
   DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MODELS,
   findDoubaoModel,
@@ -1003,6 +1011,10 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
  * look like it did nothing.
  */
 function revokeSession(): void {
+  // One account's rejection must not wipe the whole roster. The registry
+  // clears that row's sealed copy and, when auto-switch is on, moves to the
+  // next healthy pool member; the legacy file is still cleared as a mirror.
+  revokeActiveAccountSession()
   invalidateCredentialCache()
   clearCredentialCache()
   // The rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`, …) that
@@ -1270,11 +1282,17 @@ export function createStreamSink(
  */
 const QUOTA_GATE_BUDGET_MS = 1_500
 
-async function quotaGate(budgetMs = QUOTA_GATE_BUDGET_MS): Promise<DoubaoQuota | undefined> {
+/** Total attempts for one turn, including the first: 1 + up to 2 account switches. */
+const MAX_ACCOUNT_ATTEMPTS = 3
+
+async function quotaGate(
+  options: { accountId?: string; credentials?: DoubaoCredentials } = {},
+  budgetMs = QUOTA_GATE_BUDGET_MS,
+): Promise<DoubaoQuota | undefined> {
   // `fetchQuota` de-duplicates in flight, never rejects, and returns the cached
   // reading synchronously when it has one — so this race costs nothing on the
   // hot path and only bounds the cold one.
-  const read = fetchQuota()
+  const read = fetchQuota(options)
   let timer: ReturnType<typeof setTimeout> | undefined
   const budget = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), budgetMs)
@@ -1285,6 +1303,89 @@ async function quotaGate(budgetMs = QUOTA_GATE_BUDGET_MS): Promise<DoubaoQuota |
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
+}
+
+/**
+ * The accounts this turn may use.
+ *
+ * Falls back to the injected resolver so tests and CLI probes that never touch
+ * the registry keep their single-account behaviour. The active account is
+ * first; only healthy pool members follow (see `accountCandidates`).
+ */
+function turnAccountRoster(resolveCredentials: () => DoubaoCredentials): AccountCandidate[] {
+  const roster = accountCandidates()
+  if (roster.length > 0) return roster
+  const credentials = resolveCredentials()
+  return credentials.ok ? [{ id: 'active', label: '当前账号', credentials }] : []
+}
+
+/**
+ * Pick the first account with headroom.
+ *
+ * The gate used to read one account's cached quota. With a pool it must ask in
+ * order: the active account's memo first (cheap), then the other pool members,
+ * and only give up when every one reports exhausted. A switch is persisted so
+ * the next turn starts where this one succeeded.
+ */
+async function pickTurnAccount(
+  roster: AccountCandidate[],
+  autoSwitch: boolean,
+): Promise<{ picked: AccountCandidate; quota: DoubaoQuota | undefined }> {
+  let picked = roster[0]
+  if (picked === undefined) throw new Error('empty account roster')
+  if (autoSwitch && roster.length > 1 && peekQuota(undefined, picked.id)?.exhausted === true) {
+    const candidate = roster.slice(1).find((entry) => peekQuota(undefined, entry.id)?.exhausted !== true)
+    if (candidate !== undefined) picked = candidate
+  }
+  let quota = peekQuota(undefined, picked.id)
+    ?? await quotaGate({ accountId: picked.id, credentials: picked.credentials })
+  if (quota?.exhausted === true && autoSwitch) {
+    for (const candidate of roster) {
+      if (candidate.id === picked.id) continue
+      const next = await quotaGate({ accountId: candidate.id, credentials: candidate.credentials })
+      if (next?.exhausted !== true) {
+        picked = candidate
+        quota = next
+        break
+      }
+    }
+  }
+  if (picked.id !== 'active' && picked.id !== activeAccountId()) {
+    setActiveAccount(picked.id, 'auto')
+  }
+  return { picked, quota }
+}
+
+/**
+ * Move to the next pool account after a quota-class failure.
+ *
+ * Deliberately narrow, matching the dock's rule: only an exhausted or
+ * rate-limited ACCOUNT, only before the upstream produced anything, and only
+ * if the turn was never accepted (a server-side thread must not be abandoned).
+ */
+function switchAccountForRetry(
+  accounting: {
+    credentials: DoubaoCredentials
+    accountId?: string
+    accountCandidates?: AccountCandidate[]
+  },
+  error: unknown,
+  sawOutput: boolean,
+  turnAccepted: boolean,
+): AccountCandidate | undefined {
+  if (sawOutput || turnAccepted) return undefined
+  if (!(error instanceof DoubaoUpstreamError)) return undefined
+  const kind = classifyDoubaoFailure(error)
+  if (kind !== 'quota_exhausted') return undefined
+  const candidates = accounting.accountCandidates ?? []
+  const index = candidates.findIndex((entry) => entry.id === (accounting.accountId ?? ''))
+  if (index < 0) return undefined
+  const next = candidates.slice(index + 1).find((entry) => entry.credentials.ok)
+  if (next === undefined) return undefined
+  accounting.credentials = next.credentials
+  accounting.accountId = next.id
+  setActiveAccount(next.id, 'auto')
+  return next
 }
 
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
@@ -1623,6 +1724,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * call too, not just by the inbound checks.
        */
       credentials: DoubaoCredentials
+      /** Registry id of `credentials`, used to pick the next pool member. */
+      accountId?: string
+      /** Ordered failover list; only populated when auto-switch is on. */
+      accountCandidates?: AccountCandidate[]
     },
   ): Promise<void> {
     res.writeHead(200, {
@@ -1659,6 +1764,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
      * which is the only moment the re-issue can still be used.
      */
     let visibleContentSent = false
+    /** Any byte from upstream (reasoning included) — a switch after this is unsafe. */
+    let sawUpstreamOutput = false
 
     const sendRaw = (payload: unknown): void => {
       sink.write(`data: ${JSON.stringify(payload)}\n\n`)
@@ -1790,7 +1897,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // which is the right degradation.
       onThinking: (delta: string) => {
         lifecycle.onActivity()
-        if (delta !== '') markFirstToken()
+        if (delta !== '') {
+          sawUpstreamOutput = true
+          markFirstToken()
+        }
         // Deliberately does NOT set `visibleContentSent`: reasoning may be re-sent
         // with the fallback turn without the client seeing it twice.
         sendRole()
@@ -1798,6 +1908,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       },
       onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
+        if (delta !== '') sawUpstreamOutput = true
         if (emulate) {
           acceptEmulatedText(delta, source)
           return
@@ -1818,6 +1929,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     }
     let result
     try {
+      for (let attempt = 0; ; attempt += 1) {
       try {
         result = await chat(prompt, {
           ...upstreamOptions,
@@ -1825,7 +1937,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           callbacks,
           credentials: accounting.credentials,
         })
+        break
       } catch (error) {
+        // Account failover is checked FIRST and only while the upstream has
+        // produced nothing: once reasoning or prose went out, re-issuing the
+        // same turn on another account would duplicate it in the client.
+        const switched = switchAccountForRetry(accounting, error, sawUpstreamOutput, turnAccepted)
+        if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) continue
         // Nothing visible has gone out, so a relabel is still safe: an oversized
         // body is the host's cue to compact, not an upstream parameter error.
         if (!accounting.isContinuationTurn || !isInvalidParamFailure(error) || visibleContentSent) {
@@ -1856,6 +1974,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         } catch (retryError) {
           throw isInvalidParamFailure(retryError) ? overflowIfOversized(retryError, prompt) : retryError
         }
+        break
+      }
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
@@ -2073,11 +2193,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         return
       }
 
-      const credentials = resolveCredentials()
-      if (!credentials.ok) {
-        writeOpenAIError(res, 401, 'session_dead', credentials.reason ?? 'Doubao is not signed in')
+      const resolved = resolveCredentials()
+      const roster = turnAccountRoster(() => resolved)
+      if (roster.length === 0) {
+        writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
         return
       }
+      const accountSwitching = autoSwitchEnabled() && roster.length > 1
+      const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
+      let credentials = picked.credentials
 
       const raw = await readBody(req)
       if (raw === undefined) {
@@ -2102,10 +2226,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // nothing has gone to the network yet does not have to, and the hot path
       // skips the promise and the watchdog a gate would allocate. Only a genuinely
       // cold cache pays `quotaGate`, which bounds the wait. See both.
-      const quota = peekQuota() ?? await quotaGate()
       if (quota?.exhausted === true) {
         writeOpenAIError(res, 429, 'quota_exhausted',
-          '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
+          accountSwitching
+            ? '账号池里的豆包账号额度都已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。'
+            : '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
         return
       }
 
@@ -2245,26 +2370,40 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       if (parsed.stream === false) {
         const chatStartedAt = Date.now()
+        const accountState = {
+          credentials,
+          accountId: picked.id,
+          accountCandidates: accountSwitching ? roster : [picked],
+        }
         let result
         try {
-          try {
-            result = await chat(prompt, { ...upstreamOptions, credentials })
-          } catch (error) {
-            if (!isContinuationTurn || !isInvalidParamFailure(error)) throw error
-            // Same fallback as the streaming path: a continuation rejected with
-            // 710020202 stored nothing server-side, so re-issue this turn as a
-            // fresh conversation instead of failing it.
-            sessions.forget(sessionKey)
-            isContinuationTurn = false
-            cachedPrefixMessages = 0
-            if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
-              process.stderr.write('[plan] continuation rejected (710020202); re-issuing as fresh conversation\\n')
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              result = await chat(prompt, { ...upstreamOptions, credentials: accountState.credentials })
+              break
+            } catch (error) {
+              const switched = switchAccountForRetry(accountState, error, false, false)
+              if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
+                credentials = switched.credentials
+                continue
+              }
+              if (!isContinuationTurn || !isInvalidParamFailure(error)) throw error
+              // Same fallback as the streaming path: a continuation rejected with
+              // 710020202 stored nothing server-side, so re-issue this turn as a
+              // fresh conversation instead of failing it.
+              sessions.forget(sessionKey)
+              isContinuationTurn = false
+              cachedPrefixMessages = 0
+              if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+                process.stderr.write('[plan] continuation rejected (710020202); re-issuing as fresh conversation\\n')
+              }
+              result = await chat(buildPrompt(parsed.messages ?? []) + emulatedContractText, {
+                ...requestOptions(parsed),
+                signal,
+                credentials: accountState.credentials,
+              })
+              break
             }
-            result = await chat(buildPrompt(parsed.messages ?? []) + emulatedContractText, {
-              ...requestOptions(parsed),
-              signal,
-              credentials,
-            })
           }
         } catch (error) {
           statsTracker.recordFailure({
@@ -2369,6 +2508,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           cachedPrefixMessages,
           emulatedContractText,
           credentials,
+          accountId: picked.id,
+          accountCandidates: accountSwitching ? roster : [picked],
         },
       )
     } catch (error) {

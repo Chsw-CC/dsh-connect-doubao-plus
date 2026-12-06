@@ -38,6 +38,10 @@
 - **Reasoning passthrough and effort ladders** — thinking content is streamed verbatim (Doubao sends it as cumulative snapshots, so only the growth per block is forwarded — the reasoning no longer repeats itself); a guard stops relaying and explains when the thinking degenerates into pathological repetition (the turn is not cancelled; `DSH_DOUBAO_THINKING_GUARD=0` disables it); the ladder comes from the per-model `reasoning_effort_config`, measured values 3 / 4 / 5, higher levels declared only in the menu. Deep thinking is on by default; `DSH_DOUBAO_DEEP_THINK=0` turns it off.
 - **Seedream image generation** — end to end; images stream to disk with a 24 MB per-image and 8-per-turn ceiling; over-limit images keep their remote URL instead of being written locally.
 - **Quota panel and daily check-in** — an available-credits total on top, then monthly and grant windows with separate countdowns; one-click 「天天领额度」 (+200/day), plus an optional automatic check-in (off by default, Beijing-time day boundary).
+- **Multiple accounts and a pool** — up to 20 QR sign-ins, each session sealed separately; rename, switch, remove, tick pool members and enable “switch when quota runs out”. Switching only happens on an exhausted quota before any output; dead sessions, risk-control challenges and network errors never switch.
+- **Account export / import** — a portable JSON backup (plaintext cookies, same idea as `dsh-doubao-dock`). Import verifies each session with the read-only identity endpoint and merges by stable user id; the card warns about the plaintext file first. The backup never touches the server's disk.
+- **Activity log** — the last 200 account / check-in / quota / operation outcomes locally (1 MiB cap), with an “errors only” filter and clear action. Metadata only: no cookies, prompts or reply text.
+- **Composer credits chip** — with a Doubao model selected, the composer shows the active account's credits; the popover lists every account's balance and switches directly, sharing state with the settings card.
 - **Tool emulation (on by default)** — OpenAI `tools` → `doubao-tool` fence → `tool_calls`, so Doubao can drive DSH's local tools. Parsing only accepts tools the request actually declared; workspace permissions and execution stay on the Harness side. Disable with `toolEmulation: false`.
 - **Web identity captured at sign-in** — the same browser window records `User-Agent` / `Referer` / `sec-ch-ua` plus the query string (`aid`, `device_id`, …) into `~/.dsh/doubao-browser-fingerprint.json`, so direct requests present the page's own identity instead of a web-cookie-plus-desktop-disguise mix that trips `710022004`. Existing installs can backfill once with `doctor --fingerprint`.
 - **Honest quota states** — `loading` / `signed_out` / `network` / `unreadable` are shown separately; a failed read keeps the last reading visible and names the real cause instead of blaming DPAPI decryption.
@@ -353,7 +357,7 @@ npm run check       # all of the above
 6. **Risk-control sliders cannot be automated.** When one fires, complete it in the
    sign-in window that just opened, then press 「重新登录」 again.
 7. **No image input.** The provider sends text blocks only.
-8. **Single account.** No account pool, no region switching, no check-in.
+8. **Multiple accounts, no region switching.** Up to 20 accounts; auto-switch only handles “quota exhausted”, never risk control or a dead login. Exported backups are plaintext cookies (each import is verified first) — keep them on your own device. Check-in needs Chrome / Edge / Chromium installed: the official page performs the claim in a one-off headless browser (real mouse events, one claim request allowed); your daily profile is never read or reused.
 
 ---
 

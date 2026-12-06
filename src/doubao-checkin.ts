@@ -35,6 +35,7 @@ import {
   claimCheckinWithBrowser,
 } from './doubao-checkin-browser.ts'
 import { homeDir } from './doubao-profile.ts'
+import { recordActivity } from './doubao-activity.ts'
 import { buildHeaders } from './doubao-upstream.ts'
 
 export const CHECKIN_ORIGIN = 'https://www.doubao.com'
@@ -691,6 +692,24 @@ export function startDoubaoAutoCheckin(deps: {
     const result = await claimDoubaoCheckin().catch(
       () => view('failed', day, { error: 'claim threw' }),
     )
+    if (result.outcome === 'claimed' || result.outcome === 'already') {
+      recordActivity({
+        category: 'checkin',
+        outcome: 'success',
+        title: result.outcome === 'claimed' ? '自动签到成功' : '自动签到已领取',
+        detail: result.rewardAmount === null ? result.day : `${result.day} · +${result.rewardAmount}`,
+        source: 'auto',
+      })
+    } else if (result.outcome === 'failed') {
+      recordActivity({
+        category: 'checkin',
+        outcome: 'error',
+        title: '自动签到失败',
+        detail: result.error ?? 'failed',
+        suggestion: '稍后会自动重试；连续失败可在豆包客户端确认登录态。',
+        source: 'auto',
+      })
+    }
     deps.onResult?.(result)
     // 'failed' stays unsettled on purpose: a transport blip must not cost the
     // day's grant, so a later tick may try again -- within the budget above.

@@ -3160,3 +3160,58 @@ export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok
     return { ok: false, detail: (error as Error).message }
   }
 }
+
+/** Cheap identity reading used to label and de-duplicate accounts. */
+export interface DoubaoAccountIdentity {
+  userId: string | null
+  nickname: string | null
+}
+
+/**
+ * Read the signed-in account's stable id and display name.
+ *
+ * Only ever called for a READ-ONLY identity check: it spends no inference
+ * quota and changes nothing upstream. The user id is what lets the registry
+ * merge a repeated sign-in of the same account instead of growing a duplicate
+ * entry every time the user scans again.
+ */
+export async function fetchAccountIdentity(
+  credentials: DoubaoCredentials,
+  options: { signal?: AbortSignal | undefined } = {},
+): Promise<DoubaoAccountIdentity> {
+  if (!credentials.ok) return { userId: null, nickname: null }
+  const url = buildQueryUrl(ACCOUNT_ENDPOINT)
+  const headers = buildHeaders(credentials)
+  delete headers['content-type']
+  delete headers['last-event-id']
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    if (!response.ok) return { userId: null, nickname: null }
+    const payload = (await response.json()) as {
+      data?: {
+        name?: unknown
+        nickname?: unknown
+        user_id?: unknown
+        user_id_str?: unknown
+        uid?: unknown
+      }
+    }
+    const data = payload.data
+    if (data === undefined || data === null) return { userId: null, nickname: null }
+    const rawId = data.user_id_str ?? data.user_id ?? data.uid
+    const userId = typeof rawId === 'string' && rawId !== ''
+      ? rawId
+      : typeof rawId === 'number' && Number.isFinite(rawId)
+        ? String(rawId)
+        : null
+    const rawName = data.name ?? data.nickname
+    const nickname = typeof rawName === 'string' && rawName.trim() !== '' ? rawName.trim() : null
+    return { userId, nickname }
+  } catch {
+    return { userId: null, nickname: null }
+  }
+}

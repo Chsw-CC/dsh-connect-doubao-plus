@@ -11,7 +11,8 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { DoubaoModelEntry, DoubaoRateTag } from './contract.ts'
+import type { DoubaoAccountsView, DoubaoModelEntry, DoubaoQuotaView, DoubaoRateTag } from './contract.ts'
+import { DOUBAO_ACCOUNTS_PATH, DOUBAO_QUOTA_PATH } from './contract.ts'
 import type { Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import {
@@ -335,6 +336,7 @@ export function DoubaoComposerRateControl({
 
   return (
     <div ref={rootRef} className="dbq-rate-control">
+      <DoubaoComposerAccountChip t={t} />
       <button
         type="button"
         className={`dbq-rate-trigger${activeRate?.kind === 'promo' ? ' dbq-rate-trigger-promo' : ''}${open ? ' dbq-rate-trigger-open' : ''}`}
@@ -351,6 +353,190 @@ export function DoubaoComposerRateControl({
       {popover !== null && (typeof document !== 'undefined' && document.body
         ? createPortal(popover, document.body)
         : popover)}
+    </div>
+  )
+}
+
+
+const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
+
+/**
+ * Credits pill in the composer, next to the model selector.
+ *
+ * Dock's equivalent is a balance chip that opens a small account panel. Ours
+ * reads the same quota route the settings card uses, so the number cannot
+ * disagree with the card, and a switch here performs the SAME registry write a
+ * switch in the card does.
+ */
+export function DoubaoComposerAccountChip({ t }: { t: Translate }) {
+  const [quota, setQuota] = useState<DoubaoQuotaView | undefined>(undefined)
+  const [accounts, setAccounts] = useState<DoubaoAccountsView | undefined>(undefined)
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [coords, setCoords] = useState<PopoverCoords>({ bottom: 64, right: 16 })
+  const chipRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => { ensureDoubaoStyles() }, [])
+
+  const loadQuota = async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_QUOTA_PATH)
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      setQuota(await response.json() as DoubaoQuotaView)
+      setError(null)
+    } catch (cause: unknown) {
+      setError((cause as Error).message)
+    }
+  }
+
+  const loadAccounts = async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_ACCOUNTS_PATH)
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      setAccounts(await response.json() as DoubaoAccountsView)
+    } catch (cause: unknown) {
+      setError((cause as Error).message)
+    }
+  }
+
+  useEffect(() => {
+    void loadQuota()
+    const timer = setInterval(() => { void loadQuota() }, 60_000)
+    return () => clearInterval(timer)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    setCoords(computePopoverCoords(chipRef.current))
+    const reposition = () => setCoords(computePopoverCoords(chipRef.current))
+    window.addEventListener('resize', reposition)
+    return () => window.removeEventListener('resize', reposition)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    void loadAccounts()
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null
+      if (target === null) return
+      if (chipRef.current?.contains(target) || panelRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const value = quota?.available
+  const text = value === undefined || value === null
+    ? t('composer.accountUnknown')
+    : t('composer.account', { value })
+
+  const onSwitch = async (id: string): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+        method: 'POST',
+        headers: { ...WRITE_HEADERS, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'activate', id }),
+      })
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: unknown }
+        throw new Error(typeof body.error === 'string' ? body.error : `HTTP ${String(response.status)}`)
+      }
+      setAccounts(await response.json() as DoubaoAccountsView)
+      await loadQuota()
+    } catch (cause: unknown) {
+      setError((cause as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const panel = open ? (
+    <div
+      ref={panelRef}
+      className="dbq-account-popover"
+      role="dialog"
+      aria-label={t('composer.title')}
+      style={{ bottom: `${coords.bottom}px`, right: `${coords.right}px` }}
+    >
+      <div className="dbq-account-popover-head">
+        <span>{t('composer.title')}</span>
+        <button
+          type="button"
+          className="dbq-btn dbq-btn-small"
+          disabled={busy}
+          onClick={() => { void loadQuota(); void loadAccounts() }}
+        >
+          {t('composer.refresh')}
+        </button>
+      </div>
+      <div className="dbq-account-popover-total">
+        {quota?.plan != null && <span className="dbq-badge">{quota.plan}</span>}
+        <span>{value === undefined || value === null
+          ? t('composer.availableUnknown')
+          : t('composer.available', { value })}</span>
+      </div>
+      {error !== null && <div className="dbq-note dbq-warn">{error}</div>}
+      {accounts === undefined ? (
+        <div className="dbq-note">{t('composer.loading')}</div>
+      ) : accounts.accounts.length === 0 ? (
+        <div className="dbq-note">{t('composer.empty')}</div>
+      ) : (
+        <div className="dbq-account-popover-list">
+          {accounts.accounts.map((account) => (
+            <div key={account.id} className="dbq-account-popover-row">
+              <span className="dbq-account-popover-name">
+                {account.label}
+                {account.active && <span className="dbq-badge">{t('composer.active')}</span>}
+              </span>
+              <span className="dbq-account-popover-value">
+                {account.quota === null || account.quota.available === null ? '—' : account.quota.available}
+              </span>
+              {!account.active && (
+                <button
+                  type="button"
+                  className="dbq-btn dbq-btn-small"
+                  disabled={busy || !account.signedIn}
+                  onClick={() => { void onSwitch(account.id) }}
+                >
+                  {t('composer.switch')}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="dbq-note">{t('composer.note')}</div>
+    </div>
+  ) : null
+
+  return (
+    <div ref={chipRef} className="dbq-account-chip-wrap">
+      <button
+        type="button"
+        className={`dbq-account-chip${open ? ' dbq-account-chip-open' : ''}`}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={t('composer.aria')}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => setOpen((was) => !was)}
+      >
+        {text}
+      </button>
+      {panel !== null && (typeof document !== 'undefined' && document.body
+        ? createPortal(panel, document.body)
+        : panel)}
     </div>
   )
 }

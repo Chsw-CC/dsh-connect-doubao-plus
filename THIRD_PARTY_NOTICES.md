@@ -9,7 +9,10 @@ copyright notices are reproduced below.
 - License: MIT
 - Used in: `src/doubao-checkin-browser.ts` (the browser-driven daily check-in
   flow: disposable headless browser, CDP native mouse click, a single forwarded
-  claim request, and post-claim verification).
+  claim request, and post-claim verification), and the design of
+  `src/doubao-accounts.ts` / `src/doubao-activity.ts` (account pool selection
+  rules, backup semantics, bounded metadata activity log). These were rewritten
+  for this plugin's sealed-credential model; no plaintext session is stored.
 
 ```
 MIT License
