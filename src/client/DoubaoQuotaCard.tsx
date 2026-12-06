@@ -2,10 +2,11 @@
  * The Doubao quota + model card, rendered into the host's Plugin
  * configuration surface.
  *
- * SCOPE (deliberately narrow): two quota bars with reset countdowns, the plan
- * name, the account status line, a refresh button with a 5-minute poll, four
- * distinct error states, and the model checklist. No account pool, no region
- * tabs, no credit multipliers, no check-in.
+ * SCOPE: two quota bars with reset countdowns, the plan name, the account
+ * status line, a refresh button with a 5-minute poll, four distinct error
+ * states, the model checklist, check-in, and the account pool / activity
+ * section (rendered by `DoubaoAccountsSection`). No region tabs and no credit
+ * multipliers in this card.
  *
  * THE ONE HONESTY REQUIREMENT: Doubao is content-driven. The request body
  * carries `bot_id`, never a model id — the server picks the model after reading
@@ -62,6 +63,7 @@ import type { DoubaoCardKey, Translate } from './locales.ts'
  */
 const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
+import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
 
 /**
@@ -378,6 +380,8 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   /** Only set once the settings write has been read back and confirmed. */
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  /** Bumped after a sign-in so the account section re-reads the registry. */
+  const [accountsRevision, setAccountsRevision] = useState(0)
 
   /**
    * The settings snapshot, used ONLY as a fallback.
@@ -853,6 +857,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       if (!view.signedIn) {
         setAuthError(t('auth.loginFailed', { reason: view.detail ?? 'unknown error' }))
       } else {
+        setAccountsRevision((value) => value + 1)
         void onRefresh()
       }
     } catch (error: unknown) {
@@ -1079,6 +1084,13 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </div>
         {authError !== null && <span className="dbq-error">{authError}</span>}
       </div>
+
+      <DoubaoAccountsSection
+        t={t}
+        canWrite={canWrite}
+        revision={accountsRevision}
+        onChanged={() => { void onRefresh() }}
+      />
 
       {/* ---- model checklist ---- */}
       <div className="dbq-section">

@@ -384,6 +384,23 @@ function unsealBlob(sealed: Buffer): Buffer {
   return Buffer.concat([decipher.update(sealed.subarray(off)), decipher.final()])
 }
 
+/**
+ * Seal a secret for the account registry.
+ *
+ * The registry stores many sessions in one file, so it cannot reuse the
+ * single-session file helpers above. The primitive is the same one: DPAPI on
+ * Windows, AES-256-GCM under `~/.dsh/doubao-credentials.key` elsewhere. Kept
+ * as a narrow export instead of a public "encrypt anything" surface.
+ */
+export function sealAccountSecret(plaintext: Buffer): Buffer {
+  return sealBlob(plaintext)
+}
+
+/** Reverse {@link sealAccountSecret}; throws on tampering or a foreign key. */
+export function unsealAccountSecret(sealed: Buffer): Buffer {
+  return unsealBlob(sealed)
+}
+
 /* ------------------------------------------------------------------ *
  * The sealed browser session
  * ------------------------------------------------------------------ */
@@ -629,6 +646,28 @@ const DPAPI_FAILURE_CACHE_TTL_MS = 15_000
 let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | undefined
 
 /**
+ * Optional multi-account resolver, installed by `doubao-accounts.ts`.
+ *
+ * The single-session helpers below stay the fallback so CLI entry points
+ * (`doctor`, `probe`) and a fresh install — where no registry exists yet —
+ * keep working unchanged. Once a registry exists its active account wins,
+ * which makes every existing caller (`chat`, quota, check-in, status) follow
+ * the account the user selected without teaching each one about accounts.
+ */
+let activeCredentialProvider: {
+  read: (force?: boolean) => DoubaoCredentials | undefined
+  invalidate: () => void
+} | undefined
+
+export function setActiveCredentialProvider(provider: {
+  read: (force?: boolean) => DoubaoCredentials | undefined
+  invalidate: () => void
+} | undefined): void {
+  activeCredentialProvider = provider
+  cached = undefined
+}
+
+/**
  * The session this plugin runs on: the sealed browser sign-in, or a failure that
  * tells the user what to do about it.
  *
@@ -640,6 +679,9 @@ let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | unde
  * CLI sign-in is picked up immediately without a restart.
  */
 export function loadDoubaoCredentials(options: { force?: boolean } = {}): DoubaoCredentials {
+  const provided = activeCredentialProvider?.read(options.force === true)
+  if (provided !== undefined) return provided
+
   const now = Date.now()
   if (!options.force && cached !== undefined && now - cached.at < cached.ttlMs) {
     return cached.credentials
@@ -668,6 +710,7 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
 /** Drop the in-memory cache. Used by tests and by explicit user refresh. */
 export function invalidateCredentialCache(): void {
   cached = undefined
+  activeCredentialProvider?.invalidate()
 }
 
 /**
@@ -681,5 +724,6 @@ export function invalidateCredentialCache(): void {
  */
 export function clearCredentialCache(): void {
   cached = undefined
+  activeCredentialProvider?.invalidate()
   clearBrowserCredentials()
 }

@@ -14,6 +14,7 @@
  * Credentials are read into memory only and are never printed.
  */
 import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { installAccountProvider } from './doubao-accounts.ts'
 import { streamChat, probeAccount, listProjects, ensureProject, DoubaoUpstreamError, type ProjectBinding } from './doubao-upstream.ts'
 import { readStoredSettings } from './doubao-store.ts'
 import { projectIdOf, projectNameOf } from './doubao-config.ts'
@@ -82,6 +83,7 @@ async function main(): Promise<number> {
   const options = parseArgs(process.argv.slice(2))
   const out = options.json ? (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + '\n') : (v: unknown) => process.stdout.write(fmt(v) + '\n')
 
+  installAccountProvider()
   const credentials = loadDoubaoCredentials()
   if (!credentials.ok) {
     out(options.json

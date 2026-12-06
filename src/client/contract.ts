@@ -398,3 +398,73 @@ export function formatCompactTokens(value: number): string {
   if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`
   return Math.round(value).toLocaleString('en-US')
 }
+/* ------------------------------------------------------------------ *
+ * Accounts
+ * ------------------------------------------------------------------ */
+
+/** Account registry route: GET lists, POST mutates. */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao-plus/accounts'
+
+export type DoubaoAccountSource = 'browser' | 'import' | 'legacy'
+
+export interface DoubaoAccountView {
+  id: string
+  label: string
+  nickname: string | null
+  userId: string | null
+  createdAt: number
+  source: DoubaoAccountSource
+  active: boolean
+  inPool: boolean
+  signedIn: boolean
+  /** Cached quota only. `null` means "not read yet", not zero. */
+  quota: {
+    available: number | null
+    exhausted: boolean
+    plan: string | null
+    error: string | null
+    fetchedAt: number
+  } | null
+}
+
+export interface DoubaoAccountsView {
+  ok: boolean
+  accounts: DoubaoAccountView[]
+  activeAccountId: string | null
+  autoSwitch: boolean
+  poolIds: string[]
+  error: string | null
+}
+
+export interface DoubaoImportResult {
+  ok: boolean
+  added: number
+  updated: number
+  failed: Array<{ label: string; reason: string }>
+  error?: string
+}
+
+/* ------------------------------------------------------------------ *
+ * Activity
+ * ------------------------------------------------------------------ */
+
+/** Activity route: GET lists, POST clears. */
+export const DOUBAO_ACTIVITY_PATH = '/plugins/dsh-connect-doubao-plus/activity'
+
+export type DoubaoActivityCategory = 'account' | 'checkin' | 'quota' | 'model' | 'connection'
+export type DoubaoActivityOutcome = 'success' | 'error' | 'partial' | 'info'
+
+export interface DoubaoActivityView {
+  id: string
+  time: number
+  category: DoubaoActivityCategory
+  outcome: DoubaoActivityOutcome
+  source: 'manual' | 'auto'
+  title: string
+  detail?: string
+  accountId?: string
+  accountLabel?: string
+  errorCode?: string
+  suggestion?: string
+  durationMs?: number
+}

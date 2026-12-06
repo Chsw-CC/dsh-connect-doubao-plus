@@ -25,6 +25,8 @@ import {
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
+  registerDoubaoAccountsRoute,
+  registerDoubaoActivityRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
@@ -43,6 +45,7 @@ import { writeStoredSetting, readStoredSettings, withStoredSettings } from './do
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
 import { fetchQuota, invalidateQuotaCache } from './doubao-quota.ts'
+import { installAccountProvider } from './doubao-accounts.ts'
 import type { DoubaoSettings } from './doubao-config.ts'
 
 export const PLUGIN_ID = 'dsh-connect-doubao-plus'
@@ -121,7 +124,11 @@ export {
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
+  registerDoubaoAccountsRoute,
+  registerDoubaoActivityRoute,
   DOUBAO_QUOTA_PATH,
+  DOUBAO_ACCOUNTS_PATH,
+  DOUBAO_ACTIVITY_PATH,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
@@ -251,6 +258,12 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   // shim/quota/adapter all reach for credentials through the module-level
   // resolver — so the override has to be installed here, not lazily.
   setProfileOverride(profileDirOf(current))
+
+  // Install the multi-account resolver before anything reads credentials. On a
+  // fresh install it adopts the legacy single session as account #1; with no
+  // session at all it stays out of the way and the legacy path reports "sign
+  // in", exactly as before.
+  installAccountProvider()
 
   // 把「宿主配置里写的项目」补进插件自己的设置文件。
   //
@@ -542,6 +555,18 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
         })
+        const disposeAccounts = registerDoubaoAccountsRoute(webCtx, {
+          onChanged: () => {
+            // The active account changed: every account-scoped reading (check-in
+            // panel, discovered project, quota header) is stale now.
+            invalidateCheckinCache()
+            invalidateQuotaCache()
+            void refreshDiscovery({ force: true }).then(() => {
+              notifyAdapters()
+            }).catch(() => {})
+          },
+        })
+        const disposeActivity = registerDoubaoActivityRoute(webCtx)
         const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
           onClaimed: () => {
             // A fresh +200 moves the quota bars; refresh them the way the card's
@@ -557,6 +582,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           disposeAuth()
           disposeStats()
           disposeCheckin()
+          disposeAccounts()
+          disposeActivity()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao-plus: web route registration failed', error)

@@ -13,7 +13,7 @@
  * @module dsh-connect-doubao-plus/status
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, remainingTotal, type QuotaWindow } from './doubao-quota.ts'
+import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, peekQuota, remainingTotal, type QuotaWindow } from './doubao-quota.ts'
 import {
   describeProfileLocation,
   invalidateCredentialCache,
@@ -27,6 +27,20 @@ import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
 import { CHECKIN_SEALED, claimDoubaoCheckin, readDoubaoCheckin } from './doubao-checkin.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
+import {
+  exportAccounts,
+  importAccounts,
+  invalidateAccountCredentialCache,
+  listAccounts,
+  loadAccountCredentials,
+  registerLoggedInAccount,
+  removeAccount,
+  renameAccount,
+  setAccountPool,
+  setActiveAccount,
+  type AccountView,
+} from './doubao-accounts.ts'
+import { clearActivities, listActivities, recordActivity } from './doubao-activity.ts'
 
 /** Route path, relative to the plugin mount point. */
 export const DOUBAO_QUOTA_PATH = '/plugins/dsh-connect-doubao-plus/quota'
@@ -39,6 +53,12 @@ export const DOUBAO_STATS_PATH = '/plugins/dsh-connect-doubao-plus/stats'
 
 /** Route for the daily check-in panel: GET reads it, POST claims today's grant. */
 export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao-plus/checkin'
+
+/** Account registry: GET lists, POST mutates (activate / pool / export / import…). */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao-plus/accounts'
+
+/** Activity log: GET lists, POST clears. */
+export const DOUBAO_ACTIVITY_PATH = '/plugins/dsh-connect-doubao-plus/activity'
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -208,8 +228,15 @@ function cachedProfileLocation(): string {
   return value
 }
 
-export async function doubaoQuotaView(options: { force?: boolean } = {}): Promise<DoubaoQuotaView> {
-  const quota = await fetchQuota(options.force === true ? { force: true } : {})
+export async function doubaoQuotaView(options: { force?: boolean; accountId?: string } = {}): Promise<DoubaoQuotaView> {
+  const credentials = options.accountId === undefined ? undefined : loadAccountCredentials(options.accountId)
+  const scoped = options.accountId === undefined || credentials === undefined
+    ? {}
+    : { accountId: options.accountId, credentials }
+  const quota = await fetchQuota({
+    ...(options.force === true ? { force: true } : {}),
+    ...scoped,
+  })
   const monthly = findWindow(quota, 'monthly')
   return {
     ok: quota.error === undefined,
@@ -271,15 +298,16 @@ export interface SettingsLike {
 const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
 
 /** Read and parse a JSON request body, bounded. */
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
-    // Same ceiling as the shim: settings payloads are a few hundred bytes, so
-    // anything large is a mistake or an attack, not a real save.
-    if (size > 64 * 1024) throw new Error('body too large')
+    // Settings payloads are a few hundred bytes. Account backups are the one
+    // large body this server accepts, and they get an explicit higher ceiling
+    // from their own route rather than widening every write.
+    if (size > maxBytes) throw new Error('body too large')
     chunks.push(buffer)
   }
   if (chunks.length === 0) return undefined
@@ -386,12 +414,13 @@ export function registerDoubaoQuotaRoute(
       if (!guard(req, res, { write: req.method === 'POST' })) return
       // A POST is an explicit user-driven refresh; a GET reads the 5-minute cache.
       const force = req.method === 'POST'
+      const accountId = new URL(req.url ?? '/', 'http://loopback').searchParams.get('account') ?? undefined
       if (force) {
-        invalidateQuotaCache()
+        invalidateQuotaCache(accountId)
         deps.onRefresh?.()
       }
       try {
-        json(res, 200, await doubaoQuotaView(force ? { force: true } : {}))
+        json(res, 200, await doubaoQuotaView({ ...(force ? { force: true } : {}), ...(accountId === undefined ? {} : { accountId }) }))
       } catch (error: unknown) {
         json(res, 500, { error: safeMessage(error) })
       }
@@ -489,6 +518,23 @@ export function registerDoubaoCheckinRoute(
         const claimed = await claimDoubaoCheckin()
         if (claimed.outcome === 'claimed' || claimed.outcome === 'already') {
           deps.onClaimed?.(claimed.outcome)
+          recordActivity({
+            category: 'checkin',
+            outcome: 'success',
+            title: claimed.outcome === 'claimed' ? '每日签到成功' : '每日签到已领取',
+            detail: claimed.rewardAmount === null ? claimed.day : `${claimed.day} · +${claimed.rewardAmount}`,
+            source: 'manual',
+          })
+        } else if (claimed.outcome !== 'pending' && claimed.outcome !== 'sealed') {
+          recordActivity({
+            category: 'checkin',
+            outcome: 'error',
+            title: '每日签到失败',
+            detail: claimed.error ?? claimed.outcome,
+            errorCode: claimed.outcome,
+            suggestion: claimed.outcome === 'needs_login' ? '重新登录后再试一次。' : undefined,
+            source: 'manual',
+          })
         }
         json(res, 200, claimed)
       } catch (error: unknown) {
@@ -655,9 +701,23 @@ export function registerDoubaoAuthRoute(
       }
       try {
         saveBrowserCredentials(result.pairs)
+        // Mirror the same scan into the multi-account registry. A failure here
+        // must not lose a session the legacy file already holds, so it is
+        // reported but the route still answers "signed in".
+        const registered = await registerLoggedInAccount(result.pairs)
+        if (registered.ok !== true) {
+          recordActivity({
+            category: 'account',
+            outcome: 'error',
+            title: '账号列表写入失败',
+            detail: registered.error,
+            suggestion: '本次登录仍保存在旧凭据文件中，可继续使用；重启后再试一次。',
+          })
+        }
         // The scan may have landed on a different account than the rejected
         // session it replaces, so every derived read is stale the moment it lands.
         invalidateCredentialCache()
+        invalidateAccountCredentialCache()
         // Cookies the server rotated onto the PREVIOUS session (`msToken`,
         // `bd_sso_hi3jfd`, …) are still in memory and would be overlaid onto
         // this fresh header by `buildHeaders`. Dropping them is the difference
@@ -728,6 +788,241 @@ export function registerDoubaoStatsRoute(
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }
+    },
+  })
+}
+
+/* ------------------------------------------------------------------ *
+ * Multi-account surface
+ * ------------------------------------------------------------------ */
+
+export interface DoubaoAccountRow extends AccountView {
+  /** Cached quota only; null means "not read yet", never a fabricated zero. */
+  quota: {
+    available: number | null
+    exhausted: boolean
+    plan: string | null
+    error: string | null
+    fetchedAt: number
+  } | null
+}
+
+export interface DoubaoAccountsView {
+  ok: boolean
+  accounts: DoubaoAccountRow[]
+  activeAccountId: string | null
+  autoSwitch: boolean
+  poolIds: string[]
+  error: string | null
+}
+
+function accountQuota(id: string): DoubaoAccountRow['quota'] {
+  const quota = peekQuota(undefined, id)
+  if (quota === undefined) return null
+  return {
+    available: remainingTotal(quota),
+    exhausted: quota.exhausted,
+    plan: quota.plan ?? null,
+    error: quota.error ?? null,
+    fetchedAt: quota.fetchedAt,
+  }
+}
+
+function accountsView(): DoubaoAccountsView {
+  const list = listAccounts()
+  return {
+    ok: list.ok,
+    accounts: list.accounts.map((account) => ({ ...account, quota: accountQuota(account.id) })),
+    activeAccountId: list.activeAccountId,
+    autoSwitch: list.autoSwitch,
+    poolIds: list.poolIds,
+    error: list.error ?? null,
+  }
+}
+
+/**
+ * Register the account list / switch / pool / backup route.
+ *
+ * Every mutation is a POST carrying the same non-simple write header as the
+ * settings route, so a hostile tab cannot reorder the user's accounts. The
+ * response is an allow-list view: ids, labels, booleans and cached quota
+ * numbers — never a cookie or a sealed blob.
+ */
+export function registerDoubaoAccountsRoute(
+  ctx: { webServer: WebServerLike },
+  deps: { onChanged?: () => void } = {},
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_ACCOUNTS_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        json(res, 200, accountsView())
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req, 2_200_000)
+      } catch (error: unknown) {
+        json(res, 400, { ok: false, error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as {
+        action?: unknown
+        id?: unknown
+        label?: unknown
+        ids?: unknown
+        autoSwitch?: unknown
+        backup?: unknown
+      }
+      const action = payload.action
+
+      try {
+        if (action === 'refresh') {
+          const list = listAccounts()
+          for (const account of list.accounts) {
+            if (!account.signedIn) continue
+            const credentials = loadAccountCredentials(account.id)
+            if (credentials === undefined) continue
+            await fetchQuota({ force: true, accountId: account.id, credentials })
+          }
+          json(res, 200, accountsView())
+          return
+        }
+
+        if (action === 'activate') {
+          if (typeof payload.id !== 'string') throw new Error('缺少账号 id')
+          const result = setActiveAccount(payload.id)
+          if (!result.ok) {
+            json(res, 400, { ok: false, error: result.error })
+            return
+          }
+          // Only the account we just moved to needs a fresh reading; the other
+          // accounts' cached windows are still valid and re-reading them would
+          // turn a switch into N network calls.
+          invalidateQuotaCache(payload.id)
+          deps.onChanged?.()
+          json(res, 200, accountsView())
+          return
+        }
+
+        if (action === 'rename') {
+          if (typeof payload.id !== 'string' || typeof payload.label !== 'string') throw new Error('缺少 id 或备注')
+          const result = renameAccount(payload.id, payload.label)
+          if (!result.ok) {
+            json(res, 400, { ok: false, error: result.error })
+            return
+          }
+          json(res, 200, accountsView())
+          return
+        }
+
+        if (action === 'remove') {
+          if (typeof payload.id !== 'string') throw new Error('缺少账号 id')
+          const result = removeAccount(payload.id)
+          if (!result.ok) {
+            json(res, 400, { ok: false, error: result.error })
+            return
+          }
+          invalidateQuotaCache()
+          invalidateAccountCredentialCache()
+          deps.onChanged?.()
+          json(res, 200, accountsView())
+          return
+        }
+
+        if (action === 'pool') {
+          if (!Array.isArray(payload.ids) || payload.ids.some((id) => typeof id !== 'string')) {
+            throw new Error('ids 必须是字符串数组')
+          }
+          const result = setAccountPool({
+            ids: payload.ids as string[],
+            autoSwitch: payload.autoSwitch === true,
+          })
+          if (!result.ok) {
+            json(res, 400, { ok: false, error: result.error })
+            return
+          }
+          json(res, 200, accountsView())
+          return
+        }
+
+        if (action === 'export') {
+          const { backup, skipped } = exportAccounts()
+          recordActivity({
+            category: 'account',
+            outcome: skipped === 0 ? 'success' : 'partial',
+            title: '导出账号备份',
+            detail: `已导出 ${backup.accounts.length} 个账号${skipped > 0 ? `，跳过 ${skipped} 个未登录账号` : ''}`,
+            suggestion: '备份含明文 Cookie，请只保存在自己的设备上，用完及时删除。',
+          })
+          json(res, 200, { ok: true, backup, skipped })
+          return
+        }
+
+        if (action === 'import') {
+          const result = await importAccounts(payload.backup)
+          invalidateQuotaCache()
+          invalidateAccountCredentialCache()
+          deps.onChanged?.()
+          json(res, result.ok ? 200 : 400, result)
+          return
+        }
+
+        json(res, 400, { ok: false, error: '未知 action' })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/** Register the activity log route: GET lists, POST clears. */
+export function registerDoubaoActivityRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_ACTIVITY_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (req.method === 'GET') {
+        const url = new URL(req.url ?? '/', 'http://loopback')
+        const limit = Number(url.searchParams.get('limit') ?? '50')
+        const onlyErrors = url.searchParams.get('errors') === '1'
+        json(res, 200, {
+          ok: true,
+          entries: listActivities({
+            limit: Number.isFinite(limit) ? limit : 50,
+            onlyErrors,
+          }),
+        })
+        return
+      }
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { ok: false, error: safeMessage(error) })
+        return
+      }
+      if ((body as { action?: unknown } | undefined)?.action !== 'clear') {
+        json(res, 400, { ok: false, error: 'action must be "clear"' })
+        return
+      }
+      clearActivities()
+      json(res, 200, { ok: true, entries: [] })
     },
   })
 }

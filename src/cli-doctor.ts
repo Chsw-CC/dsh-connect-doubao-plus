@@ -33,6 +33,7 @@ import {
   hasQuarantinedBrowserCredentials,
   restoreBrowserCredentials,
 } from './doubao-auth.ts'
+import { installAccountProvider } from './doubao-accounts.ts'
 import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, listProjects, DoubaoUpstreamError } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, formatDuration, millisUntilReset, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -99,6 +100,7 @@ export async function runDoctor(): Promise<DoctorReport> {
   // The profile list is still collected: model discovery reads it, so "which
   // copy did it find" stays the first question a bug report has to answer.
   const profiles = listDoubaoProfiles()
+  installAccountProvider()
   const credentials = loadDoubaoCredentials()
   if (!credentials.ok) {
     checks.push({ name: 'credentials', status: 'fail', detail: credentials.reason ?? 'unavailable' })

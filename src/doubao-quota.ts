@@ -21,6 +21,7 @@
  * timestamps rather than inferred from the UI, so the mapping is pinned.
  */
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
+import { activeAccountId } from './doubao-accounts.ts'
 import { buildHeaders, buildQueryUrl, QUOTA_ENDPOINT } from './doubao-upstream.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
@@ -194,12 +195,12 @@ const QUOTA_FAILURE_TTL_MS = 30_000
  * thrown) must go through it: a failure that skips the memo is exactly the bug
  * this exists to prevent.
  */
-function rememberFailure(quota: DoubaoQuota, generation: number): DoubaoQuota {
+function rememberFailure(quota: DoubaoQuota, generation: number, cache: QuotaCache): DoubaoQuota {
   // A read that started before a switch must not publish the old account's
   // answer; it still returns to its caller, it just does not become the cache.
-  if (generation === quotaGeneration) {
-    cachedFailure = quota
-    cachedFailureAt = Date.now()
+  if (generation === cache.generation) {
+    cache.cachedFailure = quota
+    cache.cachedFailureAt = Date.now()
   }
   return quota
 }
@@ -264,17 +265,21 @@ function combineSignals(a: AbortSignal | undefined, b: AbortSignal | undefined):
 }
 
 export async function fetchQuota(
-  options: { force?: boolean; credentials?: DoubaoCredentials; signal?: AbortSignal } = {},
+  options: { force?: boolean; credentials?: DoubaoCredentials; signal?: AbortSignal; accountId?: string } = {},
 ): Promise<DoubaoQuota> {
   const now = Date.now()
-  // An explicit credential set means "do not touch the shared cache": the caller
-  // is probing an identity the process is not currently running on.
-  const useCache = options.credentials === undefined
-  if (useCache && !options.force && cached && now - cached.fetchedAt < QUOTA_TTL_MS) {
-    return cached
+  // An explicit credential set with NO account id means "do not touch the
+  // shared cache": the caller is probing an identity the process is not
+  // currently running on. With an account id the caller is asking about a
+  // registry row whose cache is exactly what should be reused.
+  const cacheKey = options.accountId ?? activeAccountId() ?? 'active'
+  const cache = quotaCache(cacheKey)
+  const useCache = options.accountId !== undefined || options.credentials === undefined
+  if (useCache && !options.force && cache.cached && now - cache.cached.fetchedAt < QUOTA_TTL_MS) {
+    return cache.cached
   }
-  if (useCache && !options.force && cachedFailure !== undefined && now - cachedFailureAt < QUOTA_FAILURE_TTL_MS) {
-    return cachedFailure
+  if (useCache && !options.force && cache.cachedFailure !== undefined && now - cache.cachedFailureAt < QUOTA_FAILURE_TTL_MS) {
+    return cache.cachedFailure
   }
   // Single-flight. The cache is only written once a response LANDS, so the
   // first second of a burst (several sessions starting together, or the card
@@ -286,15 +291,15 @@ export async function fetchQuota(
   // or its own signal is asking a different question, and sharing an answer —
   // or someone else's abort — would be wrong.
   const shareable = useCache && options.signal === undefined
-  if (shareable && inFlight !== undefined) return inFlight
-  const generation = quotaGeneration
-  const run = requestQuota(now, generation, options)
+  if (shareable && cache.inFlight !== undefined) return cache.inFlight
+  const generation = cache.generation
+  const run = requestQuota(now, generation, options, cache)
   if (!shareable) return await run
-  inFlight = run
+  cache.inFlight = run
   try {
     return await run
   } finally {
-    if (inFlight === run) inFlight = undefined
+    if (cache.inFlight === run) cache.inFlight = undefined
   }
 }
 
@@ -308,9 +313,10 @@ export async function fetchQuota(
  * can skip the machinery entirely; `undefined` means "would have to go to the
  * network", which is the only case where the gate's budget is relevant.
  */
-export function peekQuota(now = Date.now()): DoubaoQuota | undefined {
-  if (cached !== undefined && now - cached.fetchedAt < QUOTA_TTL_MS) return cached
-  if (cachedFailure !== undefined && now - cachedFailureAt < QUOTA_FAILURE_TTL_MS) return cachedFailure
+export function peekQuota(now = Date.now(), accountId?: string): DoubaoQuota | undefined {
+  const cache = quotaCache(accountId ?? activeAccountId() ?? 'active')
+  if (cache.cached !== undefined && now - cache.cached.fetchedAt < QUOTA_TTL_MS) return cache.cached
+  if (cache.cachedFailure !== undefined && now - cache.cachedFailureAt < QUOTA_FAILURE_TTL_MS) return cache.cachedFailure
   return undefined
 }
 
@@ -319,6 +325,7 @@ async function requestQuota(
   now: number,
   generation: number,
   options: { credentials?: DoubaoCredentials; signal?: AbortSignal },
+  cache: QuotaCache,
 ): Promise<DoubaoQuota> {
   const credentials = options.credentials ?? loadDoubaoCredentials()
   if (!credentials.ok) {
@@ -327,7 +334,7 @@ async function requestQuota(
       windows: [],
       fetchedAt: now,
       error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
-    }, generation)
+    }, generation, cache)
   }
 
   try {
@@ -349,7 +356,7 @@ async function requestQuota(
       const error = response.status === 401 || response.status === 403
         ? `HTTP ${response.status} (session rejected)`
         : `HTTP ${response.status}`
-      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error }, generation)
+      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error }, generation, cache)
     }
     // The endpoint answers 200 with a business code for the cases that matter
     // (a rotated session, a risk-control challenge), so the body is checked
@@ -371,10 +378,10 @@ async function requestQuota(
         : payload.code === 710022004
           ? `Doubao risk challenge (710022004)${msg ? `: ${msg}` : ''}`
           : `Doubao quota error ${payload.code}${msg ? `: ${msg}` : ''}`
-      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error }, generation)
+      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error }, generation, cache)
     }
     if (payload.data === undefined || payload.data === null || typeof payload.data !== 'object') {
-      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error: 'Doubao quota response missing data' }, generation)
+      return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error: 'Doubao quota response missing data' }, generation, cache)
     }
 
     // Two sections, one list: the regular windows and the promotional grants
@@ -405,9 +412,9 @@ async function requestQuota(
       quota.planActive = payload.data.member_info.hasActiveSubscription
     }
 
-    if (generation === quotaGeneration) {
-      cached = quota
-      cachedFailure = undefined
+    if (generation === cache.generation) {
+      cache.cached = quota
+      cache.cachedFailure = undefined
     }
     return quota
   } catch (error) {
@@ -417,32 +424,53 @@ async function requestQuota(
     const message = name === 'TimeoutError' || name === 'AbortError'
       ? `豆包额度接口 ${Math.round(QUOTA_REQUEST_TIMEOUT_MS / 1000)} 秒未响应`
       : (error as Error).message
-    return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error: message }, generation)
+    return rememberFailure({ exhausted: false, windows: [], fetchedAt: now, error: message }, generation, cache)
   }
 }
 
-let cached: DoubaoQuota | undefined
-/** The last FAILED reading, reused for {@link QUOTA_FAILURE_TTL_MS}. */
-let cachedFailure: DoubaoQuota | undefined
-let cachedFailureAt = 0
-/** The read currently on the wire, shared by every caller that asks meanwhile. */
-let inFlight: Promise<DoubaoQuota> | undefined
 /**
- * Advances on every invalidation. A read may publish only while its generation
- * is current, and `inFlight` is dropped so a later forced read cannot join a
- * request that belongs to the previous account.
+ * One account's cache slot.
+ *
+ * The plugin used to have exactly one account, so these were module globals.
+ * The account registry made that wrong in the worst possible way: switching to
+ * an account that HAD quota could be answered from the previous account's
+ * "exhausted" memo for five minutes. Keying the slot by account fixes the
+ * reading and keeps the single-flight guarantees per account.
  */
-let quotaGeneration = 0
+interface QuotaCache {
+  cached?: DoubaoQuota | undefined
+  cachedFailure?: DoubaoQuota | undefined
+  cachedFailureAt: number
+  inFlight?: Promise<DoubaoQuota> | undefined
+  generation: number
+}
 
-/** Drop the cached reading so the next call hits the server. */
-export function invalidateQuotaCache(): void {
-  quotaGeneration += 1
-  inFlight = undefined
-  cached = undefined
-  // A forced refresh is the user saying "the panel is wrong": it must not be
-  // answered from the failure memo either.
-  cachedFailure = undefined
-  cachedFailureAt = 0
+const quotaCaches = new Map<string, QuotaCache>()
+
+function quotaCache(key: string): QuotaCache {
+  let cache = quotaCaches.get(key)
+  if (cache === undefined) {
+    cache = { cachedFailureAt: 0, generation: 0 }
+    quotaCaches.set(key, cache)
+  }
+  return cache
+}
+
+/** Drop one account's reading, or every account's when `accountId` is omitted. */
+export function invalidateQuotaCache(accountId?: string): void {
+  const keys = accountId === undefined ? [...quotaCaches.keys()] : [accountId]
+  for (const key of keys) {
+    const cache = quotaCaches.get(key)
+    if (cache === undefined) continue
+    // Bump BEFORE dropping so a read already on the wire cannot publish into
+    // the fresh slot the next caller creates.
+    cache.generation += 1
+    cache.inFlight = undefined
+    cache.cached = undefined
+    cache.cachedFailure = undefined
+    cache.cachedFailureAt = 0
+    quotaCaches.delete(key)
+  }
 }
 
 /** Convenience lookup for a specific window. */
