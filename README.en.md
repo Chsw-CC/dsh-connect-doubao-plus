@@ -215,11 +215,11 @@ dsh plugin --profile desktop add "path\dsh-connect-doubao-plus"
 > Option ② writes a `link:` dependency — after editing the sources, just run
 > `npm run build`; no reinstall is needed.
 
-> ⚠️ **This plugin is not published to the npm registry**, and adding it by git URL
-> does not work yet: the repo's `prepack` runs `npm run build`, while the runtime
-> shipped with Harness only provides `node`, not `npm`, so pnpm's git install fails
-> during the prepare step. Use the tarball or the local directory instead — both load
-> the already-built `lib/` output and need no build step.
+> ⚠️ **Adding it by git URL does not work yet**: the repo's `prepack` runs
+> `npm run build`, while the runtime shipped with Harness only provides `node`, not
+> `npm`, so pnpm's git install fails during the prepare step. Use the tarball or the
+> local directory instead — the same package is on npm too, though that version can lag
+> behind the release. All of these load the already-built `lib/` output and need no build step.
 
 ### Supported host range
 
