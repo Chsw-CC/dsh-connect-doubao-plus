@@ -56,11 +56,11 @@ import type { DoubaoCardKey, Translate } from './locales.ts'
  * Mirrors CHECKIN_SEALED in src/doubao-checkin.ts.
  *
  * Duplicated on purpose: the card bundle must not import a server module (it
- * would drag node-only APIs into the browser build). When the check-in flow is
- * re-enabled, flip BOTH constants -- the route answers 503 while sealed, so a
- * mismatch shows an empty section rather than a button that cannot work.
+ * would drag node-only APIs into the browser build). Both are now false: the
+ * claim runs through the official activity page in a disposable browser, so
+ * the section is visible again.
  */
-const CHECKIN_SEALED = true
+const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
 

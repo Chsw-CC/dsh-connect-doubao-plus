@@ -25,6 +25,9 @@
  * @module dsh-connect-doubao-plus/session
  */
 import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homeDir } from './doubao-profile.ts'
 
 /** Minimal inbound message shape. */
 export interface InboundMessage {
@@ -36,10 +39,22 @@ export interface InboundMessage {
 export interface SessionState {
   /** `conversation_id` the server assigned on the last turn. */
   conversationId: string
-  /** How many inbound messages that turn had. */
+  /** How many inbound messages that turn had (including the reply it produced). */
   messageCount: number
   /** Epoch ms of the last use, for TTL. */
   at: number
+  /**
+   * Hash of the transcript prefix this binding was learned from.
+   *
+   * The opening-message key alone cannot tell "the same chat, one more turn"
+   * from "a new chat that happens to start with the same words". On disk, where
+   * a binding can outlive the process that learned it, that difference matters:
+   * reusing a stranger's thread is worse than starting a new one. The hash is
+   * over roles and text only, so no user content is stored.
+   */
+  prefixHash?: string
+  /** How many leading messages `prefixHash` covers. */
+  hashedCount?: number
 }
 
 /**
@@ -55,6 +70,32 @@ export interface SessionState {
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** Hard cap, so a long-lived host cannot grow this map without bound. */
 export const SESSION_MAX_ENTRIES = 256
+
+/** File the bindings are persisted to, under the plugin's own data dir. */
+export const SESSION_BINDINGS_FILENAME = 'doubao-conversation-bindings.json'
+
+/** Absolute path of the persisted bindings file. */
+export function conversationBindingsPath(): string {
+  return join(homeDir(), '.dsh', SESSION_BINDINGS_FILENAME)
+}
+
+/** Refuse a bindings file larger than this; it is a lookup table, not a log. */
+const MAX_BINDINGS_FILE_BYTES = 2_000_000
+
+/** A transcript prefix hash: roles and text only, never stored content. */
+function prefixHashOf(messages: readonly InboundMessage[] | undefined, count: number): string | undefined {
+  if (!Array.isArray(messages) || count <= 0) return undefined
+  const hash = createHash('sha256')
+  const end = Math.min(count, messages.length)
+  for (let index = 0; index < end; index += 1) {
+    const message = messages[index]
+    const text = typeof message?.content === 'string'
+      ? message.content
+      : JSON.stringify(message?.content ?? '')
+    hash.update(`${message?.role ?? ''}\u0000${text}\u0000`)
+  }
+  return hash.digest('hex')
+}
 
 /**
  * Stable key for a transcript's opening HUMAN turn.
@@ -111,44 +152,173 @@ export function continuationDelta(
 /** Bounded, TTL'd store of conversation ids. */
 export class ConversationStore {
   private readonly entries = new Map<string, SessionState>()
+  private persistTimer: ReturnType<typeof setTimeout> | undefined
+  private persistFailed = false
 
   constructor(
     private readonly ttlMs: number = SESSION_TTL_MS,
     private readonly maxEntries: number = SESSION_MAX_ENTRIES,
-  ) {}
+    private readonly filePath: string | undefined = undefined,
+  ) {
+    this.load()
+  }
 
-  get(key: string | undefined, now = Date.now()): SessionState | undefined {
+  /**
+   * Get a binding, dropping it when the transcript prefix no longer matches.
+   *
+   * `messages` is optional so the in-memory unit tests keep their old shape;
+   * the shim always passes it, which is what makes a persisted binding safe to
+   * reuse after a restart.
+   */
+  get(key: string | undefined, now = Date.now(), messages?: readonly InboundMessage[]): SessionState | undefined {
     if (key === undefined) return undefined
     const state = this.entries.get(key)
     if (state === undefined) return undefined
     if (now - state.at > this.ttlMs) {
       this.entries.delete(key)
+      this.persistSoon()
       return undefined
+    }
+    if (
+      state.prefixHash !== undefined
+      && state.hashedCount !== undefined
+      && Array.isArray(messages)
+    ) {
+      if (messages.length < state.hashedCount || prefixHashOf(messages, state.hashedCount) !== state.prefixHash) {
+        // Same opening words, different transcript: NOT this thread.
+        this.entries.delete(key)
+        this.persistSoon()
+        return undefined
+      }
     }
     return state
   }
 
-  remember(key: string | undefined, conversationId: string, messageCount: number, now = Date.now()): void {
+  remember(
+    key: string | undefined,
+    conversationId: string,
+    messageCount: number,
+    now = Date.now(),
+    messages?: readonly InboundMessage[],
+  ): void {
     if (key === undefined || conversationId === '') return
+    const hashedCount = Array.isArray(messages) ? Math.min(Math.max(messageCount, 0), messages.length) : 0
+    const prefixHash = hashedCount > 0 ? prefixHashOf(messages, hashedCount) : undefined
     // Re-insert instead of set: Map keeps an existing key's ORIGINAL position,
     // which would make the eviction order insertion-based rather than least-
     // recently-used — evicting a live session while stale ones sit at the end.
     this.entries.delete(key)
-    this.entries.set(key, { conversationId, messageCount, at: now })
-    if (this.entries.size <= this.maxEntries) return
-    // Oldest-first eviction: Map preserves insertion order, and `remember`
-    // re-inserts on every turn, so the front is the least recently written.
-    for (const oldest of this.entries.keys()) {
-      this.entries.delete(oldest)
-      if (this.entries.size <= this.maxEntries) break
+    this.entries.set(key, {
+      conversationId,
+      messageCount,
+      at: now,
+      ...(prefixHash !== undefined && hashedCount > 0 ? { prefixHash, hashedCount } : {}),
+    })
+    if (this.entries.size > this.maxEntries) {
+      // Oldest-first eviction: Map preserves insertion order, and `remember`
+      // re-inserts on every turn, so the front is the least recently written.
+      for (const oldest of this.entries.keys()) {
+        this.entries.delete(oldest)
+        if (this.entries.size <= this.maxEntries) break
+      }
     }
+    this.persistSoon()
   }
 
   forget(key: string | undefined): void {
-    if (key !== undefined) this.entries.delete(key)
+    if (key === undefined) return
+    if (this.entries.delete(key)) this.persistSoon()
   }
 
   get size(): number {
     return this.entries.size
+  }
+
+  /** Write any pending change now. Safe to call when nothing is dirty. */
+  flush(): void {
+    if (this.persistTimer !== undefined) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+    }
+    this.persist()
+  }
+
+  /** Debounced write: a turn updates one entry, and chat must not wait on disk. */
+  private persistSoon(): void {
+    if (this.filePath === undefined || this.persistTimer !== undefined) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined
+      this.persist()
+    }, 250)
+    this.persistTimer.unref?.()
+  }
+
+  private persist(): void {
+    if (this.filePath === undefined) return
+    try {
+      const bindings = [...this.entries.entries()].map(([key, state]) => ({
+        key,
+        conversationId: state.conversationId,
+        messageCount: state.messageCount,
+        at: state.at,
+        ...(state.prefixHash !== undefined ? { prefixHash: state.prefixHash } : {}),
+        ...(state.hashedCount !== undefined ? { hashedCount: state.hashedCount } : {}),
+      }))
+      const path = this.filePath
+      mkdirSync(dirname(path), { recursive: true })
+      const tmp = `${path}.${process.pid}.tmp`
+      writeFileSync(tmp, `${JSON.stringify({ version: 1, bindings }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      renameSync(tmp, path)
+      this.persistFailed = false
+    } catch (error) {
+      try { rmSync(`${this.filePath}.${process.pid}.tmp`, { force: true }) } catch { /* best effort */ }
+      if (!this.persistFailed) {
+        this.persistFailed = true
+        process.stderr.write(`[sessions] bindings not persisted: ${(error as Error).message}\n`)
+      }
+    }
+  }
+
+  /**
+   * Load bindings saved by an earlier host process.
+   *
+   * A missing file is normal (first run). A corrupt or oversized one is
+   * DISCARDED rather than fatal: continuity is an optimisation, and refusing to
+   * start would trade a duplicate cloud conversation for a dead plugin.
+   */
+  private load(): void {
+    const path = this.filePath
+    if (path === undefined || !existsSync(path)) return
+    try {
+      if (statSync(path).size > MAX_BINDINGS_FILE_BYTES) throw new Error('bindings file exceeds the size cap')
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown; bindings?: unknown }
+      if (parsed.version !== 1 || !Array.isArray(parsed.bindings)) throw new Error('unexpected bindings shape')
+      const now = Date.now()
+      for (const raw of parsed.bindings.slice(0, this.maxEntries)) {
+        if (raw === null || typeof raw !== 'object') continue
+        const row = raw as Record<string, unknown>
+        const key = row.key
+        const conversationId = row.conversationId
+        const messageCount = row.messageCount
+        const at = row.at
+        if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) continue
+        if (typeof conversationId !== 'string' || conversationId === '' || conversationId.length > 256) continue
+        if (typeof messageCount !== 'number' || !Number.isSafeInteger(messageCount) || messageCount < 0) continue
+        if (typeof at !== 'number' || !Number.isFinite(at) || now - at > this.ttlMs) continue
+        const prefixHash = row.prefixHash
+        const hashedCount = row.hashedCount
+        const validHash = typeof prefixHash === 'string' && /^[a-f0-9]{64}$/.test(prefixHash)
+          && typeof hashedCount === 'number' && Number.isSafeInteger(hashedCount) && hashedCount >= 0 && hashedCount <= messageCount
+        this.entries.set(key, {
+          conversationId,
+          messageCount,
+          at,
+          ...(validHash ? { prefixHash: prefixHash as string, hashedCount: hashedCount as number } : {}),
+        })
+      }
+    } catch (error) {
+      this.entries.clear()
+      process.stderr.write(`[sessions] bindings discarded: ${(error as Error).message}\n`)
+    }
   }
 }

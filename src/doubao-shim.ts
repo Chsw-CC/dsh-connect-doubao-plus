@@ -40,7 +40,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   ConversationStore,
+  SESSION_MAX_ENTRIES,
+  SESSION_TTL_MS,
   continuationDelta,
+  conversationBindingsPath,
   isContinuation,
   sessionKeyOf,
 } from './doubao-session.ts'
@@ -1292,9 +1295,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    *
    * The Harness resends the whole transcript every turn, so continuity has to be
    * inferred; see `doubao-session.ts` for the rule and why it is conservative.
-   * Kept per shim (i.e. per host process) — a restart simply starts new threads.
+   * Persisted to `~/.dsh/doubao-conversation-bindings.json` with a transcript
+   * prefix hash, so a host restart continues the same server-side thread
+   * instead of opening a new one and re-uploading the whole transcript.
    */
-  const sessions = new ConversationStore()
+  const sessions = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, conversationBindingsPath())
   const statsTracker = options.stats ?? new DoubaoStatsTracker()
   /**
    * Circuit valve: consecutive upstream failures per conversation.
@@ -2111,7 +2116,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // server issued last time; anything uncertain starts a new conversation,
       // which is the previous behaviour and never worse.
       const sessionKey = sessionKeyOf(parsed.messages)
-      const known = sessions.get(sessionKey)
+      const known = sessions.get(sessionKey, Date.now(), parsed.messages)
       // ---- circuit valve ------------------------------------------------
       const cooldown = sessionKey !== undefined ? recentFailures.get(sessionKey) : undefined
       if (cooldown !== undefined && cooldown.count >= CIRCUIT_FAILURES && Date.now() < cooldown.until) {
@@ -2218,7 +2223,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const remember = (conversationId: string | undefined): void => {
         if (sessionKey !== undefined) recentFailures.delete(sessionKey)
         if (!imageModel && conversationId !== undefined) {
-          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1)
+          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1, Date.now(), parsed.messages)
         }
       }
       // Diagnosis without a debugger: which path this turn took, how much text
@@ -2385,6 +2390,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
     async close() {
+      sessions.flush()
       await ready.catch(() => {})
       // `server.close()` only stops accepting; it waits for every live
       // connection to end. An in-flight stream (or a keep-alive client between
