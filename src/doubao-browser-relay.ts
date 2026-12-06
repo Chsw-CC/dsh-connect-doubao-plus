@@ -12,8 +12,9 @@
  * parser still handles every frame afterwards.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { browserProfileDir, findBrowser, openSocket, type SocketLike } from './doubao-auth-browser.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -427,6 +428,95 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
     cancel() { cleanup() },
   })
   return { response: new Response(body, { status, statusText, headers }), finished }
+}
+
+
+/** Result of one page-driven upload. */
+export interface PageUpload {
+  /** Doubao's resource id, the value the attachment block carries. */
+  uri: string
+}
+
+const UPLOAD_PATH = '/upload/v1/'
+
+/**
+ * Upload one image through the official page, and return Doubao's resource uri.
+ *
+ * WHY THE PAGE AND NOT fetch(): `/alice/resource/prepare_upload` hands back an STS
+ * triple, but the web client does NOT sign the object-store request with it. It
+ * sends `Authorization: SpaceKey/<service>/1/:version:v2:<jwt>` where the JWT is
+ * HS256-signed over a payload whose `accessKey` is the literal string
+ * `fake_access_key` and whose `fileInfos[].oidKey` is the file's own object key.
+ * That token is minted server-side per file, so it cannot be reproduced offline:
+ * every STS-derived signature (TOS4, Volcengine HMAC, bearer) is rejected. Driving
+ * the page's own uploader is therefore the only correct implementation, not a
+ * workaround.
+ *
+ * A synthetic ClipboardEvent is ignored by the app (it checks `isTrusted`), while
+ * `Input.dispatchDragEvent` with a real path IS a trusted user drop and makes the
+ * page run its uploader exactly as if the user had dragged the file in.
+ */
+export async function uploadImageViaPage(
+  bytes: Uint8Array,
+  extension: string,
+  options: RelayOptions = {},
+): Promise<PageUpload> {
+  const cfg = config()
+  const port = options.port ?? cfg.port ?? DEFAULT_PORT
+  const timeoutMs = options.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const target = await ensureChatTarget(port)
+  if (!target.webSocketDebuggerUrl) throw new Error('官方页面没有 CDP 地址')
+  const cdp = await Cdp.open(target.webSocketDebuggerUrl)
+  const file = join(tmpdir(), `dsh-doubao-image-${Date.now()}.${extension}`)
+  try {
+    writeFileSync(file, bytes)
+    await cdp.call('Network.enable')
+    await cdp.call('Runtime.enable')
+
+    let uploaded: string | undefined
+    const off = cdp.on('Network.requestWillBeSent', (params) => {
+      const request = params.request as { url?: unknown } | undefined
+      const url = typeof request?.url === 'string' ? request.url : ''
+      const at = url.indexOf(UPLOAD_PATH)
+      if (at === -1) return
+      // Everything after the object path is the resource id the chat body wants.
+      const uri = url.slice(at + UPLOAD_PATH.length).split('?')[0] ?? ''
+      if (uri.includes('/')) uploaded = uri
+    })
+
+    // The composer must exist before a drop means anything; a cold profile shows
+    // the login shell for a few seconds.
+    const deadline = Date.now() + timeoutMs
+    let rect: { x: number; y: number } | undefined
+    while (Date.now() < deadline && rect === undefined) {
+      const probe = await cdp.call('Runtime.evaluate', {
+        expression: `(() => {
+          const el = document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]')
+          if (!el) return null
+          const r = el.getBoundingClientRect()
+          if (!r.width || !r.height) return null
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+        })()`,
+        returnByValue: true,
+      })
+      rect = (probe.result as { value?: { x: number; y: number } | null } | undefined)?.value ?? undefined
+      if (rect === undefined) await sleep(400)
+    }
+    if (rect === undefined) throw new Error('官方页面没有找到对话输入框')
+
+    const data = { items: [], files: [file], dragOperationsMask: 1 }
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await cdp.call('Input.dispatchDragEvent', { type, x: rect.x, y: rect.y, data })
+      await sleep(200)
+    }
+    while (Date.now() < deadline && uploaded === undefined) await sleep(200)
+    off()
+    if (uploaded === undefined) throw new Error('官方页面没有完成图片上传')
+    return { uri: uploaded as string }
+  } finally {
+    try { unlinkSync(file) } catch { /* the OS temp dir owns it now */ }
+    try { cdp.close() } catch { /* already gone */ }
+  }
 }
 
 /** Serialize turns: one official page must never submit two turns at once. */
