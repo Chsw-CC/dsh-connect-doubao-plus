@@ -363,10 +363,10 @@ dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus"
 
 > 方式 ② 会写成 `link:` 依赖，改完源码 `npm run build` 即可，**不需要重装**。
 
-> ⚠️ **本插件不走 npm registry**，也暂不支持直接 `dsh plugin add` 一个 git 地址：仓库的
-> `prepack` 会调用 `npm run build`，而 Harness 随附的运行时只有 `node`、没有 `npm`，
-> 因此 pnpm 的 git 安装会在 prepare 阶段失败。请使用上面的 tarball 或本地目录方式。
-> 这两种方式都由 `lib/` 里已构建好的产物直接加载，不需要构建步骤。
+> ⚠️ **暂不支持直接 `dsh plugin add` 一个 git 地址**：仓库的 `prepack` 会调用
+> `npm run build`，而 Harness 随附的运行时只有 `node`、没有 `npm`，因此 pnpm 的 git
+> 安装会在 prepare 阶段失败。请使用上面的 tarball 或本地目录方式；npm 上的同名包也在更新，
+> 但版本可能落后于 Release。这几种方式都由 `lib/` 里已构建好的产物直接加载，不需要构建步骤。
 
 ### 受支持的宿主范围
 
