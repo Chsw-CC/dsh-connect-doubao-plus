@@ -455,6 +455,24 @@ export function findDoubaoModel(
   return { id, name: id, reasoning: true }
 }
 
+/**
+ * Models measured to READ images.
+ *
+ * Vision travels as a `block_type: 10052` attachment, which every chat route
+ * accepts structurally — what decides whether the picture is USED is the model
+ * behind the key. Verified live 2026-12-06 by attaching a solid blue PNG and
+ * asking for its colour: 「豆包 快速」(0) and 自动 (9) both answered correctly.
+ * Entries absent from this set are not advertised as image-capable, because a
+ * picker that offers an attachment the model ignores is worse than one that
+ * says no.
+ */
+export const VISION_MODEL_IDS: ReadonlySet<string> = new Set(['0', '3', '9'])
+
+/** Whether this catalog key can read an attached image. */
+export function supportsImageInput(id: string | undefined): boolean {
+  return id !== undefined && VISION_MODEL_IDS.has(id)
+}
+
 /** True when the key is a catalog entry this release knows by name. */
 export function isKnownModelId(id: string | undefined): boolean {
   return id !== undefined && DOUBAO_MODELS.some((model) => model.id === id)
@@ -502,9 +520,7 @@ export function discoverDoubaoModels(
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
     contextWindow: DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
-    // Text-only: this route sends one Doubao text_block and never forwards
-    // image parts, so advertising otherwise would be a lie the picker honours.
-    inputModalities: ['text'],
+    inputModalities: supportsImageInput(model.id) ? ['text', 'image'] : ['text'],
     reasoning: model.reasoning,
   }))
 }

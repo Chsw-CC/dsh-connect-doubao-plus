@@ -368,6 +368,18 @@ export interface ChatRequestOptions {
    */
   agentMode?: number
   /**
+   * Images to attach to THIS turn, already uploaded through the official page.
+   *
+   * Doubao has no base64 or URL channel on `/chat/completion`: an image travels
+   * as its own `block_type: 10052` attachment block beside the text block, and
+   * the block only names a resource `uri` the object store already holds. The
+   * uri is therefore produced by an upload FIRST — see `uploadImageViaPage` —
+   * and this option only carries the finished reference.
+   *
+   * Empty or absent keeps the request byte-identical to a text-only turn.
+   */
+  images?: DoubaoImageAttachment[]
+  /**
    * Send the request as a 「工作任务 · 本地电脑」 instead of a plain chat.
    *
    * DEFAULT IS OFF, and it turns on two ways: selecting a 「工作任务」 model
@@ -575,8 +587,66 @@ export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}
   return `生成图片：${prompt}`
 }
 
+/** One already-uploaded image, ready to be referenced by a request block. */
+export interface DoubaoImageAttachment {
+  /** Resource id: `<bucket-or-service>/<object>.png`, exactly as the upload produced. */
+  uri: string
+  /** Display name the app would show; cosmetic, but the client always sends one. */
+  name?: string
+  /** Pixel size when known; 0 is accepted and is what an unknown file reports. */
+  width?: number
+  height?: number
+  /** `png` / `jpeg` / `webp` / `gif` — the image_ori format string. */
+  format?: string
+}
+
+/**
+ * Wrap uploaded images into the attachment block the client sends.
+ *
+ * Transcribed field-for-field from a request captured on 2026-12-06 with one
+ * image dropped into the composer: `type: 1` (image), `parse_state: 0`,
+ * `review_state: 1`, `upload_status: 1`, `progress: 100`. Sending fewer fields
+ * makes the server accept the block but ignore the attachment, which reads as
+ * "the model cannot see images" rather than as a malformed request.
+ */
+function buildAttachmentBlock(images: readonly DoubaoImageAttachment[]) {
+  return {
+    block_type: 10052,
+    block_id: randomUUID(),
+    parent_id: '',
+    meta_info: [],
+    append_fields: [],
+    content: {
+      attachment_block: {
+        attachments: images.map((image) => ({
+          type: 1,
+          identifier: randomUUID(),
+          image: {
+            name: image.name ?? 'image.png',
+            uri: image.uri,
+            image_ori: {
+              url: '',
+              width: image.width ?? 0,
+              height: image.height ?? 0,
+              format: image.format ?? 'png',
+              url_formats: {},
+            },
+          },
+          parse_state: 0,
+          review_state: 1,
+          upload_status: 1,
+          progress: 100,
+          src: '',
+        })),
+      },
+      pc_event_block: '',
+    },
+  }
+}
+
 export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) {
   prompt = withImagePrefix(prompt, options)
+  const images = options.images
   const model = findDoubaoModel(options.modelKey)
   const level = findReasoningLevel(options.reasoningLevel)
   /**
@@ -665,6 +735,11 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
               pc_event_block: '',
             },
           },
+          // Attachments ride BESIDE the text block, never inside it. A captured
+          // image turn carries 10052 with no 10000 at all when no words were
+          // typed, and both when they were — so an absent list stays absent
+          // rather than becoming an empty block.
+          ...(images !== undefined && images.length > 0 ? [buildAttachmentBlock(images)] : []),
         ],
       },
     ],

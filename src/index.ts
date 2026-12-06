@@ -39,6 +39,7 @@ import {
   DOUBAO_PROVIDER_DISPLAY_NAME,
   discoverDoubaoModels,
   enabledModelsOf,
+  supportsImageInput,
 } from './doubao-catalog.ts'
 import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
@@ -383,7 +384,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           name: model.name,
           contextWindow: DOUBAO_CONTEXT_WINDOW,
           maxTokens: DOUBAO_MAX_TOKENS,
-          inputModalities: ['text' as const],
+          inputModalities: supportsImageInput(model.id) ? ['text' as const, 'image' as const] : ['text' as const],
         }))
       })
     } catch (error: unknown) {

@@ -68,6 +68,7 @@ import {
   type DoubaoErrorKind,
   type ProjectBinding,
   type DoubaoImage,
+  type DoubaoImageAttachment,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
 import {
@@ -89,7 +90,8 @@ import {
 } from './doubao-catalog.ts'
 import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
-import { browserRelayEnabled } from './doubao-browser-relay.ts'
+import { browserRelayAvailable, browserRelayEnabled } from './doubao-browser-relay.ts'
+import { IMAGE_UPLOAD_UNAVAILABLE, lastUserImages, uploadInboundImages } from './doubao-image-input.ts'
 import { homeDir } from './doubao-profile.ts'
 import {
   buildToolContract,
@@ -2306,6 +2308,26 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const prompt = emulate
         ? `${promptBody}${emulatedContractText}`
         : promptBody
+      /**
+       * Vision: images cannot travel in the prompt, so they become attachment
+       * blocks on the same turn. Only the newest user message is considered, and
+       * an image turn never runs under the 生图 skill — that one answers WITH
+       * pictures and would have nothing to read from.
+       */
+      const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
+      if (turnImages.length > 0 && !browserRelayAvailable()) {
+        writeOpenAIError(res, 400, 'invalid_request', IMAGE_UPLOAD_UNAVAILABLE)
+        return
+      }
+      let attachments: DoubaoImageAttachment[] = []
+      if (turnImages.length > 0) {
+        try {
+          attachments = await uploadInboundImages(turnImages)
+        } catch (error) {
+          writeOpenAIError(res, 502, 'upstream_error', `${IMAGE_UPLOAD_UNAVAILABLE} (${(error as Error).message})`)
+          return
+        }
+      }
       // Diagnosis for "why did it answer something unrelated": the prompt is the
       // only thing we control, so being able to see exactly what went upstream is
       // the difference between debugging and guessing.
@@ -2334,6 +2356,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         ...selectedOptions,
         ...projectOption(),
         ...(options.resolveCredentials !== undefined ? { credentials } : {}),
+        ...attachments.length === 0 ? {} : { images: attachments },
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
         signal,

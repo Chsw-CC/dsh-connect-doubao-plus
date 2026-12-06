@@ -34,6 +34,7 @@ import {
   DOUBAO_REASONING_LEVELS,
   enabledModelsOf,
   levelIdOf,
+  supportsImageInput,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 
@@ -66,7 +67,15 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** Image-request budgets: this route is text-only, so the caps are inert. */
+/**
+ * Image-request budgets.
+ *
+ * Still zero, and that is now a decision rather than a limitation: DSH uses
+ * these caps for the images a request CARRIES, and this route carries none —
+ * the picture is uploaded out of band and referenced by uri, so the request
+ * body stays text. Raising them would let DSH inline megabytes into a prompt
+ * that has no channel for them.
+ */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 0,
   requestImagePixelBudget: 0,
@@ -149,7 +158,7 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     api: 'openai-completions',
     provider: providerId,
     baseUrl,
-    input: ['text'],
+    input: supportsImageInput(info.id) ? ['text', 'image'] : ['text'],
     cost: NO_COST,
     contextWindow: DOUBAO_CONTEXT_WINDOW,
     maxTokens: DOUBAO_MAX_TOKENS,
