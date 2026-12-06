@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.21.5-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.24.1-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -71,10 +71,10 @@
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.21.5.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-0.24.1.tgz"
 ```
 
-> This plugin is not on the npm registry and does not support `dsh plugin add <git url>`: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
+> The release tarball is this fork's canonical distribution and matches the tag one-to-one; the same package is also on npm, though the npm version can lag behind the release. `dsh plugin add <git url>` is still unsupported: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
 
 ## Compatibility & prerequisites
 
@@ -357,8 +357,8 @@ npm run check       # all of the above
    is missing the workspace falls back to a temp directory and the session is unaffected.
 6. **Risk-control sliders cannot be automated.** When one fires, complete it in the
    sign-in window that just opened, then press 「重新登录」 again.
-7. **No image input.** The provider sends text blocks only.
-8. **Multiple accounts, no region switching.** Up to 20 accounts; auto-switch only handles “quota exhausted”, never risk control or a dead login. Exported backups are plaintext cookies (each import is verified first) — keep them on your own device. Check-in needs Chrome / Edge / Chromium installed: the official page performs the claim in a one-off headless browser (real mouse events, one claim request allowed); your daily profile is never read or reused.
+7. **Multiple accounts, no region switching.** Up to 20 accounts; auto-switch only handles “quota exhausted”, never risk control or a dead login. Exported backups are plaintext cookies (each import is verified first) — keep them on your own device. Check-in needs Chrome / Edge / Chromium installed: the official page performs the claim in a one-off headless browser (real mouse events, one claim request allowed); your daily profile is never read or reused.
+8. **Image input needs a working official-page channel.** A picture is first uploaded into a resource id by the official page, and only then does the plugin send the `block_type: 10052` attachment block. Without a usable browser channel the turn fails loudly and tells you to open the official page first, rather than silently dropping the image. Capability is per model: only models verified to read images offer the image entry in the composer.
 
 ---
 

@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-0.21.5-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.24.1-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -75,10 +75,10 @@
 
 ```bash
 # 从 tarball 安装（推荐）
-dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.21.5.tgz"
+dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-0.24.1.tgz"
 ```
 
-> 本插件不走 npm registry，也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。
+> Release 里的 tarball 是本 fork 的正式分发物，与 tag 一一对应；同名包也发在 npm 上，但 npm 版本可能落后于 Release。也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。
 
 ## 兼容性与前置条件
 
@@ -515,9 +515,8 @@ npm run check       # 以上全部
    macOS 上另有 `~/Library/Application Support/Doubao`）；
    全落空时工作区退回临时目录，**不再影响登录**。
 5. **风控滑块无法自动处理。** 触发后需在弹出的登录窗口里手动完成验证，再点一次「重新登录」。
-6. **图片输入未提供。** 本 provider 只发送文本块，不转发图片。
-7. **多账号，但没有区域切换。** 账号上限 20 个；自动切换只处理「额度耗尽」，不会为了绕过风控或登录失效而换号。导出的备份是明文 Cookie（导入前会逐个验证），请只保存在自己的设备上。签到需要本机装有 Chrome / Edge / Chromium：领取由官方活动页在一次性无头浏览器里完成（真实鼠标事件 + 只放行一笔领取请求），不读取、也不复用你日常浏览器的登录态。
-8. **「工作任务」能跑，但扣不扣费取决于这一轮做了什么。** `agent_mode` 的取值是
+6. **多账号，但没有区域切换。** 账号上限 20 个；自动切换只处理「额度耗尽」，不会为了绕过风控或登录失效而换号。导出的备份是明文 Cookie（导入前会逐个验证），请只保存在自己的设备上。签到需要本机装有 Chrome / Edge / Chromium：领取由官方活动页在一次性无头浏览器里完成（真实鼠标事件 + 只放行一笔领取请求），不读取、也不复用你日常浏览器的登录态。
+7. **「工作任务」能跑，但扣不扣费取决于这一轮做了什么。** `agent_mode` 的取值是
    `2 = 普通对话`、`1 = 工作任务`（CDP 抓包实测，2026-10-22）。任务模式下服务端把每一轮交给
    `Agent-GeneralTask`，并由插件并发跑一个 `tool_local` 应答器（`msg/ack` →
    `upload_command_result` → `msg/complete`）把本地指令走完，所以不再必然回 `710010702`。
@@ -525,7 +524,7 @@ npm run check       # 以上全部
    `general_agent_task_mode: "simple"` 与 `mode_downgrade_reason: "success"`，此时活动赠送
    额度的 `usedAmount` 不变**（实测调用前后恒为 782，即「走降级、不计费」）。想让任务模型
    真正消耗付费额度，得让它执行多步工具/文档任务。这一条是实测结论，不是产品承诺。
-9. **`model_item_key` 服务端不校验，所以「选中哪个模型」只能靠模式与账号决定。** 三条证据
+8. **`model_item_key` 服务端不校验，所以「选中哪个模型」只能靠模式与账号决定。** 三条证据
    （2026-10-23）：
    1. CDP 抓到 App 选 2.1 Pro 时的真实请求：`model_item_key: "5"` + `mode_id: "3"` +
       `agent_mode: 1` + `general_task_param.runtime_type: 2`（本地电脑）。
@@ -535,7 +534,7 @@ npm run check       # 以上全部
       200 与完整正常流，没有任何错误帧 —— 它不校验这个字段。
    所以 0.4.1 能提供的是**「工作任务模式 + 该 key」这一整组请求形态**（实测能出答案），
    而不是「服务端一定会用 Pro 而不是 Lite 来算」。要更强的模型，仍建议在豆包客户端里确认。
-10. **本插件的设置不走宿主 settings，存在自己的 JSON 文件里。**
+9. **本插件的设置不走宿主 settings，存在自己的 JSON 文件里。**
     `~/.dsh/dsh-connect-doubao.settings.json`，由插件自己写入（先写临时文件再原子重命名），
     读取也不依赖任何宿主服务在线。原因是宿主这条路对本插件**完全关闭**：它的 fiber 永远停在
     `state 1`（LOADING，和 `hmr`、`credentials` 一样），因此 `entry.fiber.runtime.Config`
@@ -547,7 +546,7 @@ npm run check       # 以上全部
     走宿主路径也不会再踩坑；只是在当前版本上它不再决定成败。`tests/store.test.ts` 和
     `tests/save-route.test.ts` 钉住文件语义与路由安全边界。
 
-11. **读图需要本机有可用的官方页面通道。** 图片必须先由官方页面上传成资源 id，插件再把这个 id
+10. **读图需要本机有可用的官方页面通道。** 图片必须先由官方页面上传成资源 id，插件再把这个 id
     放进 `block_type: 10052` 附件块。没有可用的浏览器通道时，带图的请求会明确报错并提示先打开
     官方页面，而不是静默丢掉图片然后假装没看见。能力也逐模型：只有实测能读图的模型会在输入框
     提供图片入口。
