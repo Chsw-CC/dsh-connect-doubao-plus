@@ -26,7 +26,8 @@
  *
  * @module dsh-connect-doubao-plus/checkin
  */
-import { join } from 'node:path'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
 import { readBrowserFingerprint } from './doubao-auth-browser.ts'
@@ -65,6 +66,9 @@ export const CHECKIN_CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3'
  * reads the panel (cheap, no browser) and is used for status and enrichment.
  */
 export const CHECKIN_SEALED = false
+
+/** Where the last refusal cooldown is remembered across host restarts. */
+const CHECKIN_STATE_FILENAME = 'dsh-connect-doubao.checkin.json'
 
 /** Where disposable check-in browsers keep their profiles. */
 export function checkinBrowserDir(): string {
@@ -272,9 +276,81 @@ const CAMPAIGN_COOLDOWN_MS = 15 * 60 * 1000
 let lastCampaignAt = 0
 let campaignBlockedUntil = 0
 
-/** True when a refusal happened recently enough that we must not call again. */
+/* ------------------------------------------------------------------ *
+ * Persisted refusal cooldown
+ * ------------------------------------------------------------------ */
+
+/**
+ * Where the refusal cooldown is remembered across host restarts.
+ *
+ * Overridable so a test run never reads or writes the real file: a leaked
+ * cooldown would silence the next run, and a test would silence the card.
+ */
+export function checkinStateFilePath(): string {
+  const override = process.env.DSH_DOUBAO_CHECKIN_STATE
+  if (typeof override === 'string' && override !== '') return override
+  return join(homeDir(), '.dsh', CHECKIN_STATE_FILENAME)
+}
+
+/** Epoch ms until which the campaign surface must not be touched, 0 for none. */
+export function readCheckinCooldown(): number {
+  try {
+    const parsed = JSON.parse(readFileSync(checkinStateFilePath(), 'utf-8')) as {
+      blockedUntil?: unknown
+    }
+    const until = parsed.blockedUntil
+    return typeof until === 'number' && Number.isFinite(until) && until > 0 ? until : 0
+  } catch {
+    return 0
+  }
+}
+
+/** Remember a refusal cooldown so a restart does not walk back into it. */
+export function writeCheckinCooldown(until: number, reason: string | null): void {
+  const path = checkinStateFilePath()
+  const temp = `${path}.${String(process.pid)}.tmp`
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(temp, `${JSON.stringify({ blockedUntil: until, reason, at: Date.now() }, null, 2)}\n`, 'utf-8')
+    renameSync(temp, path)
+  } catch {
+    try { unlinkSync(temp) } catch { /* already gone */ }
+    // Best effort: the in-memory cooldown still holds for this process.
+  }
+}
+
+/** Drop the persisted cooldown. Called once a claim actually succeeds. */
+function clearCheckinCooldown(): void {
+  try { unlinkSync(checkinStateFilePath()) } catch { /* absent */ }
+}
+
+/**
+ * Arm the cooldown in memory AND on disk.
+ *
+ * The in-memory timer alone died with the process, so a restart -- or the card's
+ * own button, which does not go through the scheduler -- re-asked the same closed
+ * door immediately, which is the stampede the cooldown exists to prevent.
+ */
+function armCampaignCooldown(reason: string | null): void {
+  campaignBlockedUntil = Date.now() + CAMPAIGN_COOLDOWN_MS
+  writeCheckinCooldown(campaignBlockedUntil, reason)
+}
+
+/**
+ * True when a refusal happened recently enough that we must not call again.
+ *
+ * The file is consulted whenever memory says "not blocked", so the record
+ * survives a restart. One small read per campaign call is free: those calls are
+ * already spaced by {@link CAMPAIGN_MIN_GAP_MS}.
+ */
 function campaignCoolingDown(): boolean {
-  return Date.now() < campaignBlockedUntil
+  if (Date.now() < campaignBlockedUntil) return true
+  const remembered = readCheckinCooldown()
+  if (remembered > Date.now()) {
+    campaignBlockedUntil = remembered
+    return true
+  }
+  return false
 }
 
 async function postCampaign(
@@ -347,7 +423,7 @@ async function postCampaign(
     // A generic system error from THIS surface is the shape an account-level
     // risk refusal takes, so stop touching it for a while instead of letting a
     // scheduler tick hammer the endpoint every ten minutes.
-    campaignBlockedUntil = Date.now() + CAMPAIGN_COOLDOWN_MS
+    armCampaignCooldown(`系统错误 ${String(code)}`)
     return {
       kind: 'failed',
       error: `豆包签到接口返回「系统错误」（${String(code)}）：上游拒绝了这次领取，多为账号级风控，已暂停 ${String(Math.round(CAMPAIGN_COOLDOWN_MS / 60_000))} 分钟。不是账号没有该活动。`,
@@ -427,6 +503,9 @@ export function invalidateCheckinCache(): void {
   // refusal strand every later call, which in a test run means the fixtures
   // after the first one silently see a cooldown instead of their own stub.
   lastCampaignAt = 0
+  // Memory only. The persisted cooldown is NOT cleared here: this runs on cache
+  // invalidation (account switch) and in tests, neither of which is evidence
+  // that the upstream stopped refusing. Only a real claim clears it.
   campaignBlockedUntil = 0
 }
 
@@ -588,7 +667,7 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
       // touching the campaign endpoints for a while instead of letting the
       // scheduler walk back into it every ten minutes.
       if (error.code === 'RISK_CONTROL' || error.code === 'RATE_LIMITED') {
-        campaignBlockedUntil = Date.now() + CAMPAIGN_COOLDOWN_MS
+        armCampaignCooldown(`${error.code}：${error.message}`)
       }
       if (error.code === 'SESSION_EXPIRED' || error.code === 'IDENTITY_INCOMPLETE') {
         return view('needs_login', day, { error: error.message })
@@ -605,6 +684,9 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
   }
 
   const outcome: DoubaoCheckinOutcome = result.status === 'claimed' ? 'claimed' : 'already'
+  // The surface answered with a real claim, so the refusal cooldown -- the one
+  // written to disk by an earlier refusal in a previous process -- is spent.
+  clearCheckinCooldown()
   invalidateCheckinCache()
   const enriched = await readDoubaoCheckin({ force: true })
     .then((fresh) => (fresh.checkedInToday === null ? undefined : fresh))

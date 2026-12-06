@@ -6,6 +6,10 @@
  * "this account has no activity", and a scheduler must not retry a dead session
  * into a loop. None of that is visible in a happy-path test.
  */
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -13,6 +17,7 @@ import {
   beijingDayKey,
   claimDoubaoCheckin,
   invalidateCheckinCache,
+  readCheckinCooldown,
   readDoubaoCheckin,
   startDoubaoAutoCheckin,
 } from '../src/doubao-checkin.ts'
@@ -87,16 +92,23 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 let calls: string[]
+/** Per-test cooldown file, so no test inherits another's refusal. */
+let statePath: string
 
 beforeEach(() => {
   calls = []
   browserClaim.impl.mockReset()
+  statePath = join(tmpdir(), `checkin-state-${String(process.pid)}-${String(Math.random()).slice(2)}.json`)
+  process.env.DSH_DOUBAO_CHECKIN_STATE = statePath
+  rmSync(statePath, { force: true })
   invalidateCheckinCache()
 })
 
 afterEach(() => {
   vi.unstubAllGlobals()
   invalidateCheckinCache()
+  delete process.env.DSH_DOUBAO_CHECKIN_STATE
+  rmSync(statePath, { force: true })
 })
 
 describe('beijingDayKey', () => {
@@ -157,6 +169,25 @@ describe.skipIf(CHECKIN_SEALED)('readDoubaoCheckin', () => {
     const view = await readDoubaoCheckin({ force: true })
     expect(view.outcome).toBe('failed')
     expect(view.ok).toBe(false)
+  })
+
+  it('remembers a refusal across a restart instead of re-asking the same door', async () => {
+    // Measured 2026-12-04: six probes inside a minute got the claim endpoint
+    // answering 710010702 for everything, the user's own click included. The
+    // in-memory cooldown died with the process, so a host restart (or the card
+    // button, which never goes through the scheduler) walked straight back in.
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 710010702, msg: '系统错误' }))
+    vi.stubGlobal('fetch', fetchMock)
+    await readDoubaoCheckin({ force: true })
+    expect(readCheckinCooldown()).toBeGreaterThan(Date.now())
+
+    // "Restart": memory is gone, the file is not.
+    invalidateCheckinCache()
+    fetchMock.mockClear()
+    const second = await readDoubaoCheckin({ force: true })
+    expect(second.outcome).toBe('failed')
+    expect(second.error).toContain('冷却')
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('survives padding that is not the panel', async () => {
