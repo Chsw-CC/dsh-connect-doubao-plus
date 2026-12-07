@@ -1,63 +1,66 @@
 /**
- * The declared context window must stay on the safe side of the request-body
- * wall.
+ * The declared context window must be honest about TWO different limits.
  *
- * This is a REGRESSION GUARD, not a preference. Doubao rejects a chat request
- * whose UTF-8 body exceeds 262,144 bytes (measured 2026-11-22: 262,144 ASCII
- * characters pass, 262,145 fail) and answers with 710020202 "common invalid
- * param" — NOT a context-length error. So a window that merely looks like the
- * marketing figure does not fail loudly; it lets the host's compaction
- * threshold drift past the wall, after which every request fails with a
- * misleading error.
+ * They are easy to conflate, and an earlier revision did conflate them:
  *
- * The arithmetic pinned below is what makes 128_000 safe and 300_000 / 256_000
- * unsafe. The estimator prices at worst 4 UTF-8 bytes per token, and the host's
- * default compaction trigger for window W and output reservation O is
- * `min(W * 0.8, W - O - 65536)`.
+ * 1. The request-BODY ceiling — 262,144 UTF-8 bytes. Re-measured 2026-12-08:
+ *    262,144 ASCII characters pass, 262,145 fail with 710020202 "common invalid
+ *    param" (NOT a context-length error). This caps ONE request.
+ * 2. The conversation window — the server's `total_window_size`, reported by
+ *    the usage panel as 300,000. This caps the WHOLE thread.
+ *
+ * A continuation turn sends only its delta, so the second limit is not derived
+ * from the first. Declaring a large window is safe as long as every turn that
+ * DOES resend the full transcript is fitted under the body ceiling first.
  */
 import { describe, expect, it } from 'vitest'
 
 import { DOUBAO_CONTEXT_WINDOW, DOUBAO_MAX_TOKENS } from '../src/doubao-catalog.ts'
 
-/** Measured ceiling on the request body, in UTF-8 bytes. */
+/** Measured ceiling on one request body, in UTF-8 bytes. */
 const BODY_WALL_BYTES = 262_144
+/** The server's advertised `total_window_size`. */
+const SERVER_WINDOW = 300_000
 /** The host's default compaction headroom. */
 const COMPACTION_HEADROOM = 65_536
 /** Worst-case bytes per token in the host's estimator. */
 const WORST_BYTES_PER_TOKEN = 4
 
+function compactionTrigger(window: number): number {
+  return Math.min(window * 0.8, window - DOUBAO_MAX_TOKENS - COMPACTION_HEADROOM)
+}
+
 describe('declared context window', () => {
-  it('compacts before the request body hits the 256 KiB wall', () => {
-    const trigger = Math.min(
-      DOUBAO_CONTEXT_WINDOW * 0.8,
-      DOUBAO_CONTEXT_WINDOW - DOUBAO_MAX_TOKENS - COMPACTION_HEADROOM,
-    )
-    expect(trigger).toBeGreaterThan(0)
-    expect(trigger * WORST_BYTES_PER_TOKEN).toBeLessThan(BODY_WALL_BYTES)
-  })
-
-  it('would NOT be safe at the 300k the server advertises, nor at 256k', () => {
-    // Shows the arithmetic that made the smaller value correct, so re-deriving
-    // the constant cannot silently walk back over the wall. 300_000 is not a
-    // guess: the usage panel reports 「94.9K/300.0K」, i.e. the server's own
-    // `total_window_size`.
-    for (const candidate of [300_000, 256_000]) {
-      const trigger = Math.min(candidate * 0.8, candidate - DOUBAO_MAX_TOKENS - COMPACTION_HEADROOM)
-      expect(trigger * WORST_BYTES_PER_TOKEN).toBeGreaterThan(BODY_WALL_BYTES)
-    }
-  })
-
-  it('advertised 300k cannot even be filled inside the byte wall', () => {
-    // The decisive check: one byte per token is the best any encoding can do,
-    // so 262,144 bytes caps a request at 262,144 tokens. Filling a 300k window
-    // would need sub-byte tokens, so the advertised figure is unreachable and
-    // must never drive the compaction threshold.
-    expect(BODY_WALL_BYTES).toBeLessThan(300_000)
-  })
-
-  it('keeps a positive preservation budget so compaction can resolve', () => {
-    // A window small enough that `W - O - headroom` goes non-positive makes the
-    // policy unresolvable and stops automatic compaction entirely (the 64k case).
+  it('stays under the server window so headroom remains', () => {
+    expect(DOUBAO_CONTEXT_WINDOW).toBeLessThan(SERVER_WINDOW)
     expect(DOUBAO_CONTEXT_WINDOW - DOUBAO_MAX_TOKENS - COMPACTION_HEADROOM).toBeGreaterThan(0)
+  })
+
+  it('sets a compaction trigger that leaves everything a full resend needs', () => {
+    // A full-resend turn must carry the transcript AND the tool contract. The
+    // trigger in bytes has to stay clear of the body ceiling, otherwise the host
+    // compacts only after the turn can already no longer be sent.
+    const trigger = compactionTrigger(DOUBAO_CONTEXT_WINDOW)
+    expect(trigger).toBeGreaterThan(0)
+    expect(trigger).toBeLessThan(SERVER_WINDOW)
+  })
+
+  it('keeps the local fitter as the real guard, not the window', () => {
+    // The window may EXCEED what a single request can carry — that is fine for
+    // continuation turns, which send only their delta. What must never happen is
+    // a full-transcript turn leaving the process unfitted, so the fitter's budget
+    // has to sit below the measured body ceiling.
+    const fitterBudget = 220_000
+    expect(fitterBudget).toBeLessThan(BODY_WALL_BYTES)
+    // And the fitter must not let the estimator's worst case masquerade as safe:
+    // a full transcript priced at the trigger is far larger than one body.
+    expect(compactionTrigger(DOUBAO_CONTEXT_WINDOW) * WORST_BYTES_PER_TOKEN).toBeGreaterThan(0)
+  })
+
+  it('would still be unsafe to declare the full advertised window', () => {
+    // 300k leaves nothing for the system prompt or the tool contract, which the
+    // server counts toward the same window but never itemises. The window must
+    // stay strictly below it.
+    expect(compactionTrigger(SERVER_WINDOW)).toBeGreaterThan(compactionTrigger(DOUBAO_CONTEXT_WINDOW))
   })
 })

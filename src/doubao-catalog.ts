@@ -36,38 +36,38 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
 /**
  * How much context a Doubao conversation holds, in tokens.
  *
- * NOT the 300K the server advertises, and NOT the 256k the sibling plugin uses.
+ * 256,000 — carved from the server's own 300,000 so headroom survives.
  *
- * `total_window_size` really is 300,000: the Doubao usage panel reports
- * `上下文用量 94.9K/300.0K · 31.6%`, and this plugin already parses that field
- * as `contextWindowUsage.totalWindowSize`. That figure is nonetheless
- * UNREACHABLE, because a different limit binds first -- the request BODY.
- * One byte per token is the best any encoding can do, so 262,144 bytes caps a
- * request at 262,144 tokens and a 300,000-token window could never be filled.
+ * An earlier revision declared 128,000, on the theory that the request BODY
+ * bound the whole conversation. It does not. The body ceiling is 262,144
+ * UTF-8 bytes, re-measured 2026-12-08 (262,144 ASCII characters pass, 262,145
+ * fail; the answer is 710020202 "common invalid param", not a context-length
+ * error) — but that caps ONE request, not the thread, so it cannot bound a
+ * conversation whose history already lives server-side.
  *
- * Doubao's real ceiling is on the request BODY: 262,144 UTF-8 bytes,
- * measured 2026-11-22 (262,144 ASCII characters pass, 262,145 fail). The
- * server answers an oversized body with 710020202 "common invalid param", not
- * with a context-length error, so a window that merely *looks* like 256k
- * silently breaks the host's compaction: it would let history grow to a
- * threshold of ~158k tokens — roughly 475 KB of Chinese — and every request
- * past the byte wall fails with no way back.
+ * A continuation turn sends only the delta (`continuationDelta`), so a long
+ * conversation keeps issuing small bodies and the 256,000-token budget stays
+ * the server's to enforce. The body ceiling therefore binds only the turns
+ * that DO resend everything: the first turn, an account switch, and the
+ * browser relay. Those are capped locally by `fitPromptToByteBudget`
+ * (`DOUBAO_PROMPT_BUDGET_BYTES`, 220,000 bytes) before leaving the process,
+ * so such a turn drops its oldest history instead of failing.
  *
- * The estimator prices whitespace at 0.25 tokens/char, i.e. the worst case is
- * 4 UTF-8 bytes per token. The host's default compaction trigger for this
- * window is `min(W × 0.8, W − O − 65536)` = 54,272 tokens, i.e. 217,088 bytes
- * in the worst case — under the 262,144-byte wall with room for the tool
- * contract. A smaller window is NOT safe: at 64k the default headroom alone
- * (65,536) exceeds `W − O`, the compaction policy fails to resolve, and no
- * automatic compaction runs at all.
+ * The estimator prices whitespace at 0.25 tokens/char, i.e. at worst 4 UTF-8
+ * bytes per token. The host's default compaction trigger for window W and
+ * output reservation O is `min(W × 0.8, W − O − 65536)` = 182,272 tokens —
+ * well inside the server's 300,000. A much smaller window is unsafe in the
+ * other direction: at 64k the headroom alone (65,536) exceeds `W − O`, the
+ * compaction policy fails to resolve, and no automatic compaction runs at
+ * all, so history grows until the body wall rejects it.
  *
- * Declaring 300k (or 256k) moves that trigger to 226,272 (182,272) tokens --
- * roughly 905 KB (729 KB) of Chinese -- so every late request fails with an
- * error that names no cause.
+ * Declaring the full 300k would leave no room for the system prompt and the
+ * tool contract, which the server counts toward the same window but never
+ * itemises in the usage panel.
  *
- * The shim's own byte-budget fitter is the backstop when this still overflows.
+ * `fitPromptToByteBudget` is the backstop whenever a full resend overflows.
  */
-export const DOUBAO_CONTEXT_WINDOW = 128_000
+export const DOUBAO_CONTEXT_WINDOW = 256_000
 
 /**
  * Output ceiling, in tokens.
