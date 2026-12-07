@@ -257,6 +257,62 @@ function pushBranchAndTag(version) {
  * (registry.npmmirror.com), and against that host publish answers ENEEDAUTH,
  * which reads like a credentials problem and is really a wrong destination.
  */
+
+/** The shape of npm's web-auth URL. Masked in pretty output, verbatim in --json. */
+const NPM_AUTH_URL = /https:\/\/www\.npmjs\.com\/auth\/cli\/[0-9a-f-]{36}/
+
+/**
+ * Run `npm publish` and classify the outcome instead of throwing.
+ *
+ * `--browser=false` stops npm from launching its own browser, and `--json` keeps
+ * the auth URL unmasked: the default output renders it as
+ * https://www.npmjs.com/auth/cli/*** which cannot be opened by anyone.
+ */
+function tryPublishJson() {
+  try {
+    execFileSync(
+      'npm',
+      ['publish', '--registry', 'https://registry.npmjs.org/', '--access', 'public', '--browser=false', '--json'],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: NEEDS_SHELL,
+        timeout: 900000,
+      },
+    )
+    return { ok: true, authUrl: null, output: '' }
+  } catch (error) {
+    const output = `${error?.stdout ?? ''}\n${error?.stderr ?? ''}`
+    return { ok: false, authUrl: (output.match(NPM_AUTH_URL) ?? [])[0] ?? null, output }
+  }
+}
+
+/**
+ * Hand a security-key challenge to a human.
+ *
+ * npm offers only WebAuthn for 2FA -- there is no TOTP code to compute -- and
+ * the verification dialog belongs to the OS, not the page. So a scheduled run
+ * cannot clear it, and this deliberately delegates rather than pretending:
+ * scripts/npm-2fa-publish.mjs opens the URL and waits for the key touch.
+ *
+ * A run that reaches here is a manual release. Unattended releases use
+ * .github/workflows/release.yml, where OIDC replaces the prompt entirely.
+ */
+function delegateToSecurityKeyHelper(authUrl) {
+  log(`  the registry wants a security key: ${authUrl}`)
+  log('  handing off to scripts/npm-2fa-publish.mjs (it opens the page and waits)')
+  try {
+    execFileSync(process.execPath, [join(ROOT, 'scripts', 'npm-2fa-publish.mjs')], {
+      cwd: ROOT,
+      stdio: 'inherit',
+      timeout: 1200000,
+    })
+  } catch {
+    fail('npm-2fa-publish.mjs did not complete; the security key was not approved')
+  }
+}
+
 function publishNpm(version) {
   if (SKIP_NPM) {
     log('\nnpm publish: skipped (--skip-npm)')
@@ -266,10 +322,19 @@ function publishNpm(version) {
   if (tryRun('npm', ['view', `${PKG}@${version}`, 'version']) !== null) {
     fail(`${PKG}@${version} is already on the registry`)
   }
-  run('npm', ['publish', '--registry', 'https://registry.npmjs.org/', '--access', 'public'], {
-    mutating: true,
-    timeout: 600000,
-  })
+  if (DRY) {
+    log('  (dry) npm publish --registry https://registry.npmjs.org/ --access public')
+  } else {
+    const attempt = tryPublishJson()
+    if (!attempt.ok) {
+      // No URL means a real failure (permissions, network, name taken). A URL
+      // means the only thing missing is a key touch.
+      if (attempt.authUrl === null) {
+        fail(`npm publish failed:\n${attempt.output.trim()}`)
+      }
+      delegateToSecurityKeyHelper(attempt.authUrl)
+    }
+  }
   const confirmed = tryRun('npm', ['view', `${PKG}@${version}`, 'version'])
   if (!DRY && confirmed !== version) {
     fail(`publish reported success but the registry does not serve ${version} yet`)
