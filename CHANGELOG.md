@@ -4,6 +4,17 @@
 
 ---
 
+## 0.24.3 — 2026-12-07
+
+> **把 0.24.2 没走完的最后一步补齐。** 0.24.2 的 npm 发布是成功的，同一个 workflow 却在收尾时红了一次：任务只拿到 `contents: read`，`gh release create` 被 403 挡下。
+
+### 修复
+
+- **`release.yml` 权限**：`contents: read` 改为 `write`。发布本身并不动仓库内容，但把 tarball 挂到 GitHub Release 需要写权限；少了它整条任务会标红，而包其实已经在 registry 上——看起来就像发布失败。
+- 这个版本顺带把整条链路跑通一次：tag 触发 → 闸门 → OIDC 发布（带 provenance）→ workflow 自行创建 Release 并附 tarball，全程不需要任何人按键。
+
+---
+
 ## 0.24.2 — 2026-12-07
 
 > **发版不再依赖任何人的手指。** npm 侧的发布改由 GitHub Actions 用 OIDC 可信发布完成：
