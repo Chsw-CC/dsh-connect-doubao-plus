@@ -27,7 +27,9 @@ on:
         default: false
 
 permissions:
-  contents: read
+  # Write is needed for the one step that attaches the tarball to the GitHub
+  # Release; publishing itself does not touch repo contents.
+  contents: write
   # The OIDC token is the credential; without this the exchange cannot happen.
   id-token: write
 
