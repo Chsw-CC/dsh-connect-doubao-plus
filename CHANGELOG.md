@@ -4,6 +4,26 @@
 
 ---
 
+## 0.24.2 — 2026-12-07
+
+> **发版不再依赖任何人的手指。** npm 侧的发布改由 GitHub Actions 用 OIDC 可信发布完成：
+> 打 tag 即发布，不需要令牌，也没有安全密钥弹窗等着人去按。
+
+### 新增
+
+- **OIDC 可信发布**（`.github/workflows/release.yml`）：`push` 一个 `v*` tag 就触发发布，`permissions.id-token: write` 换短期凭据，
+  带 `--provenance` 记录构建来源。闸门与本地一致（typecheck / build / test / locale），并校验 tag 与 `package.json` 版本一致。
+- **半自动兜底**（`scripts/npm-2fa-publish.mjs`）：本机手动发版时，它抓出 npm 默认掩码掉的 `auth/cli/...` 链接并打开浏览器，
+  等一次安全密钥确认后重试发布；`--dry-run` 只打印链接。
+
+### 说明
+
+- **为什么必须换路**：npm 的 2FA 只有 WebAuthn 安全密钥，没有 TOTP 可填，弹窗属于操作系统，网页层点不到——
+  无人值守发布无从谈起。npm 也已公告 2027 年 1 月起 bypass-2FA 令牌不能再直接发布。
+- **已发布的版本不再让 workflow 变红**：本机脚本先发、tag 后到的顺序下，CI 会检测到版本已在 registry 上并跳过发布，只补 Release 资产。
+
+---
+
 ## 0.24.1 — 2026-12-06
 
 > **风控冷却不再随重启消失。** 签到接口拒绝过一次之后，记忆现在落在磁盘上：换进程、重启宿主、或者直接点卡片上的按钮，都不会立刻再去撞同一扇关着的门。
