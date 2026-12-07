@@ -63,15 +63,21 @@ describe('terminate() — POSIX cleanup (source-level)', () => {
 describe.skipIf(process.platform === 'win32')('credential sealing — AES-256-GCM round trip', () => {
   let home: string
   const prevHome = process.env.HOME
+  // `homeDir()` reads USERPROFILE first, so redirecting only HOME leaves a
+  // Windows run writing into the real home directory.
+  const prevUserProfile = process.env.USERPROFILE
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'dsh-home-'))
     // os.homedir() follows HOME on POSIX, so both the cache and the key file
     // land inside this disposable directory.
     process.env.HOME = home
+    process.env.USERPROFILE = home
   })
   afterEach(() => {
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevUserProfile
     rmSync(home, { recursive: true, force: true })
   })
 

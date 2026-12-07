@@ -88,20 +88,20 @@ describe('rotated cookies', () => {
     expect(buildHeaders(session(NEW_SESSION)).cookie).toBe(NEW_SESSION)
   })
 
-  it('is what makes a re-login effective: a stale rotation never touches the new session', async () => {
+  it('never replays one session\'s rotation onto another session', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(
       JSON.stringify({ status_code: 0 }),
       { status: 200, headers: { 'set-cookie': 'sessionid=dead-session; Path=/' } },
     )))
     await stopGeneration(session(OLD_SESSION), { conversationId: 'c', questionId: 'q' })
 
-    // Without the drop, the fresh scan would be overlaid with `sessionid=dead-session`.
-    expect(buildHeaders(session(NEW_SESSION)).cookie).toContain('sessionid=dead-session')
+    // The rotation belongs to OLD_SESSION's jar. Before the per-session buckets
+    // it was stored in one flat map and replayed onto the NEXT jar to be used —
+    // which, with an account pool, is a different signed-in account. The server
+    // reads a jar mixing two sessions as a tampered or expired login.
+    expect(buildHeaders(session(NEW_SESSION)).cookie).toBe(NEW_SESSION)
 
-    invalidateRenewals()
-
-    const fresh = buildHeaders(session(NEW_SESSION)).cookie
-    expect(fresh).toBe(NEW_SESSION)
-    expect(fresh).not.toContain('dead-session')
+    // ...and the session that earned it still gets it, or rotation is useless.
+    expect(buildHeaders(session(OLD_SESSION)).cookie).toContain('sessionid=dead-session')
   })
 })

@@ -36,7 +36,16 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
 /**
  * How much context a Doubao conversation holds, in tokens.
  *
- * NOT 256k. Doubao's real ceiling is on the request BODY: 262,144 UTF-8 bytes,
+ * NOT the 300K the server advertises, and NOT the 256k the sibling plugin uses.
+ *
+ * `total_window_size` really is 300,000: the Doubao usage panel reports
+ * `上下文用量 94.9K/300.0K · 31.6%`, and this plugin already parses that field
+ * as `contextWindowUsage.totalWindowSize`. That figure is nonetheless
+ * UNREACHABLE, because a different limit binds first -- the request BODY.
+ * One byte per token is the best any encoding can do, so 262,144 bytes caps a
+ * request at 262,144 tokens and a 300,000-token window could never be filled.
+ *
+ * Doubao's real ceiling is on the request BODY: 262,144 UTF-8 bytes,
  * measured 2026-11-22 (262,144 ASCII characters pass, 262,145 fail). The
  * server answers an oversized body with 710020202 "common invalid param", not
  * with a context-length error, so a window that merely *looks* like 256k
@@ -51,6 +60,10 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
  * contract. A smaller window is NOT safe: at 64k the default headroom alone
  * (65,536) exceeds `W − O`, the compaction policy fails to resolve, and no
  * automatic compaction runs at all.
+ *
+ * Declaring 300k (or 256k) moves that trigger to 226,272 (182,272) tokens --
+ * roughly 905 KB (729 KB) of Chinese -- so every late request fails with an
+ * error that names no cause.
  *
  * The shim's own byte-budget fitter is the backstop when this still overflows.
  */

@@ -127,4 +127,20 @@ describe('revoked session is quarantined, not destroyed', () => {
     expect(after.ok).toBe(true)
     expect(after.header).toBe(before.header)
   })
+
+  it('does not consume the parked session when only cookies rotated', () => {
+    // A rotated `x-ms-token` is a background refresh, not a sign-in. Writing
+    // it with the default options used to clear the quarantine, which threw
+    // away the only copy 「恢复上次登录」 could offer.
+    saveBrowserCredentials(fullJar())
+    clearCredentialCache()
+    expect(hasQuarantinedBrowserCredentials()).toBe(true)
+
+    const rotated = fullJar()
+    rotated.set(CORE_AUTH_COOKIE_NAMES[0]!, 'rotated')
+    saveBrowserCredentials(rotated, { keepQuarantine: true })
+
+    expect(hasQuarantinedBrowserCredentials()).toBe(true)
+    expect(hasBrowserCredentials()).toBe(true)
+  })
 })

@@ -270,6 +270,38 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
   let releaseFinished: () => void = () => {}
   const finished = new Promise<void>(resolve => { releaseFinished = resolve })
 
+  /**
+   * Backpressure gate for the CDP body pump.
+   *
+   * WHY. `IO.read` is a PULL api, but the pump below used to loop without
+   * ever asking whether anyone downstream had consumed what it already
+   * enqueued: a slow consumer (a paused Harness write, a client on a thin
+   * link) left every 64 KiB chunk parked inside the ReadableStream, and the
+   * page kept producing. The chat sink bounds the same situation at 4 MiB
+   * via `maxQueuedBytes`, so the relay was the one path where a stalled
+   * reader grew memory without limit.
+   *
+   * Now the pump parks on `desiredSize <= 0` until `pull` asks for more,
+   * which is exactly the discipline the sink applies to its own queue.
+   */
+  let wantMore: (() => void) | undefined
+  let wantMoreArmed = false
+  const waitForPull = (): Promise<void> => {
+    if (closed) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      wantMore = resolve
+      wantMoreArmed = true
+    })
+  }
+  /** Release a parked pump; also called from `cleanup` so it never hangs. */
+  const signalPull = (): void => {
+    if (!wantMoreArmed) return
+    wantMoreArmed = false
+    const resolve = wantMore
+    wantMore = undefined
+    resolve?.()
+  }
+
   /** Close everything exactly once: the socket, the page stream, and the timer. */
   const cleanup = (): void => {
     if (closed) return
@@ -282,6 +314,8 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
     // stream handle are ours to release.
     if (streamHandle !== undefined) void cdp.call('IO.close', { handle: streamHandle }).catch(() => {})
     try { cdp.close() } catch { /* already gone */ }
+    // A pump parked on backpressure must not outlive the turn.
+    signalPull()
     releaseFinished()
   }
 
@@ -350,6 +384,10 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
         if (bytes.length > 0) {
           controller?.enqueue(new Uint8Array(bytes))
           terminalTail = (terminalTail + bytes.toString('utf8')).slice(-500)
+          // Consumers that stopped reading must stop production too: park
+          // here until `pull` (or `cleanup`) releases us.
+          if ((controller?.desiredSize ?? 1) <= 0) await waitForPull()
+          if (closed) return
         }
         const terminal = chunk.eof === true || /event:\s*(?:SSE_REPLY_END|STREAM_ERROR)/.test(terminalTail)
         debug(`chunk bytes=${bytes.length} eof=${String(chunk.eof === true)} terminal=${terminal}`)
@@ -425,6 +463,8 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
       controller = streamController
       void pump()
     },
+    // The reader wants more: wake the pump parked in `waitForPull`.
+    pull() { signalPull() },
     cancel() { cleanup() },
   })
   return { response: new Response(body, { status, statusText, headers }), finished }

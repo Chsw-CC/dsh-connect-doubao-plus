@@ -142,6 +142,20 @@ describe('failure classification', () => {
     expect(isRetryableFailure(error)).toBe(false)
   })
 
+  it('treats a 403 as risk control, NOT as a dead session', () => {
+    // 401 is about the cookie jar; 403 is about the REQUEST, and on this
+    // endpoint that means a WAF or slider verdict. The difference is not
+    // cosmetic: `session_dead` makes the shim call `revokeSession`, which
+    // blanks the account's sealed copy and parks the credential file — a
+    // risk-control block would sign the user out and force a QR re-scan to
+    // recover from something that never touched their login.
+    const error = new DoubaoUpstreamError('blocked', undefined, false, { httpStatus: 403 })
+    expect(classifyDoubaoFailure(error)).toBe('rate_limited')
+    expect(classifyDoubaoFailure(error)).not.toBe('session_dead')
+    // Still not retryable: retrying a challenge makes it stricter.
+    expect(isRetryableFailure(error)).toBe(false)
+  })
+
   it('treats a 429 as exhausted quota', () => {
     const error = new DoubaoUpstreamError('slow down', undefined, false, { httpStatus: 429 })
     expect(classifyDoubaoFailure(error)).toBe('quota_exhausted')
