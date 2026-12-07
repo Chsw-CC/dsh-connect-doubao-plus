@@ -1,0 +1,239 @@
+/**
+ * Failover across the account pool, end to end through the real shim.
+ *
+ * Measured 2026-11-26: a pool member answered normally while the active
+ * account's session had expired. Before this rule a dead session failed the
+ * turn outright and left the healthy member idle, because the retry only
+ * rotated on spent quota.
+ */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  invalidateAccountCredentialCache,
+  registerLoggedInAccount,
+  resetAccountsCache,
+  setAccountPool,
+} from '../src/doubao-accounts.ts'
+import { markAccountUnhealthy, resetRotationState } from '../src/doubao-rotation.ts'
+import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
+
+/**
+ * The test stubs `fetch` to stand in for the upstream, but the shim itself is a
+ * real HTTP server — talking to it must bypass the stub or the request never
+ * leaves the test.
+ */
+const realFetch = globalThis.fetch
+
+const SESSION_A = new Map<string, string>([
+  ['sessionid', 'a-session'],
+  ['sessionid_ss', 'a-session-ss'],
+  ['sid_tt', 'a-sid'],
+  ['uid_tt', 'a-uid'],
+  ['sid_guard', 'a|1700000000|2592000|"x"'],
+  ['ttwid', 'a-ttwid'],
+])
+
+const SESSION_B = new Map<string, string>([
+  ['sessionid', 'b-session'],
+  ['sessionid_ss', 'b-session-ss'],
+  ['sid_tt', 'b-sid'],
+  ['uid_tt', 'b-uid'],
+  ['sid_guard', 'b|1700000000|2592000|"x"'],
+  ['ttwid', 'b-ttwid'],
+])
+
+let home = ''
+let shim: DoubaoShim | undefined
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'doubao-failover-'))
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  process.env.DSH_DOUBAO_RISK_STATE_PATH = join(home, 'circuit.json')
+  process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '0'
+  process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
+  delete process.env.DSH_DOUBAO_TASK
+  delete process.env.DSH_DOUBAO_BROWSER_RELAY
+  resetAccountsCache()
+  invalidateAccountCredentialCache()
+  resetRotationState()
+})
+
+afterEach(async () => {
+  await shim?.close()
+  shim = undefined
+  vi.unstubAllGlobals()
+  resetRotationState()
+  resetAccountsCache()
+  invalidateAccountCredentialCache()
+  rmSync(home, { recursive: true, force: true })
+  for (const key of [
+    'HOME', 'USERPROFILE', 'DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_RISK_COOLDOWN_MS',
+    'DSH_DOUBAO_MIN_INTERVAL_MS', 'DSH_DOUBAO_TASK', 'DSH_DOUBAO_BROWSER_RELAY',
+  ]) delete process.env[key]
+})
+
+function answer(text: string): Response {
+  const frame = (event: string, data: unknown): string =>
+    `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  return new Response(
+    frame('SSE_ACK', { ack_client_meta: { conversation_id: 'c1' } })
+    + frame('STREAM_CHUNK', { content: { content_block: [{ block_type: 10000, content: { text_block: { text } } }] } })
+    + frame('SSE_REPLY_END', {}),
+    { status: 200 },
+  )
+}
+
+/** The account a request belongs to, read from its session cookie. */
+function accountOf(init?: RequestInit): 'a' | 'b' {
+  const cookie = String((init?.headers as Record<string, string> | undefined)?.cookie ?? '')
+  return cookie.includes('b-session') ? 'b' : 'a'
+}
+
+async function registerPool(): Promise<void> {
+  // Identity lookup is the only network edge here; keep it offline.
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ data: { name: 'n', user_id_str: 'u' } }),
+  } as Response)))
+  const first = await registerLoggedInAccount(SESSION_A)
+  const second = await registerLoggedInAccount(SESSION_B)
+  vi.unstubAllGlobals()
+  // Candidates collapse to the active account unless the pool is switched on,
+  // so failover is unreachable without this.
+  const enabled = setAccountPool({ ids: [first.id ?? '', second.id ?? ''], autoSwitch: true })
+  expect(enabled.ok).toBe(true)
+}
+
+/** One account, automatic switching on: the pool has nowhere to route around. */
+async function registerSolo(): Promise<string> {
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ data: { name: 'n', user_id_str: 'u' } }),
+  } as Response)))
+  const only = await registerLoggedInAccount(SESSION_A)
+  vi.unstubAllGlobals()
+  const id = only.id ?? ''
+  expect(setAccountPool({ ids: [id], autoSwitch: true }).ok).toBe(true)
+  return id
+}
+
+async function turn(base: string, token: string): Promise<Response> {
+  return realFetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ model: '3', stream: true, messages: [{ role: 'user', content: 'hello' }] }),
+  })
+}
+
+describe('pool failover', () => {
+  it('serves the turn on another account when the first session is dead', async () => {
+    await registerPool()
+    const seen: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const who = accountOf(init)
+      seen.push(who)
+      // A 401 is about the ACCOUNT's cookie jar, not the request.
+      return who === 'a' ? new Response('denied', { status: 401 }) : answer('from-b')
+    }))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    const body = await res.text()
+
+    // The healthy member answered instead of the turn failing on a dead session.
+    expect(seen).toContain('b')
+    expect(body).toContain('from-b')
+  })
+
+  it('does not rotate for a failure every account would hit', async () => {
+    await registerPool()
+    const seen: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push(accountOf(init))
+      // An oversized body is the host's cue to compact, not an account fault.
+      return new Response(
+        'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710020202, error_msg: 'common invalid param' }) + '\n\n',
+        { status: 200 },
+      )
+    }))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    await turn(base, shim.token())
+
+    // The newest account is the active one, so the assertion is not "which id"
+    // but "did the turn stay on ONE account". Retrying elsewhere would spend a
+    // second account's quota on a wall every account hits identically.
+    expect(new Set(seen).size).toBe(1)
+  })
+})
+
+describe('thread portability', () => {
+  it('does not carry one account\'s conversation id onto another', async () => {
+    await registerPool()
+    const bodies: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const who = accountOf(init)
+      bodies.push(String(init?.body ?? ''))
+      if (who === 'a') {
+        // Hand back a thread id BEFORE failing, so the retry has one to inherit
+        // if nothing drops it.
+        return new Response('id: 1\nevent: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"c-a"}}\n\n',
+          { status: 200 })
+      }
+      return answer('from-b')
+    }))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    const body = await res.text()
+
+    expect(body).toContain('from-b')
+    // A conversation id is issued to ONE account. Replaying it upstream lands in
+    // a thread that account never opened, or is rejected outright — either way
+    // the turn is lost after a switch that should have saved it.
+    // Asserted on the RAW body, because the id sits at a different depth
+    // depending on which chat path built it; what matters is that it is gone.
+    expect(bodies[1] ?? '').not.toContain('c-a')
+  })
+})
+
+describe('a pool of one', () => {
+  it('still serves the turn while its only account is cooling', async () => {
+    const id = await registerSolo()
+    // A risk challenge a minute ago must not turn into a refusal now: cooling is
+    // a routing preference, and this pool has nothing to route to.
+    markAccountUnhealthy(id, 'rate_limited')
+
+    vi.stubGlobal('fetch', vi.fn(async () => answer('from-solo')))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    const body = await res.text()
+
+    expect(body).toContain('from-solo')
+    expect(body).not.toContain('quota')
+  })
+
+  it('clears the cooldown once the account answers', async () => {
+    const id = await registerSolo()
+    markAccountUnhealthy(id, 'rate_limited')
+    const { isAccountCooling } = await import('../src/doubao-rotation.ts')
+
+    vi.stubGlobal('fetch', vi.fn(async () => answer('ok')))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    await turn(base, shim.token())
+
+    // A completed turn is proof the account works.
+    expect(isAccountCooling(id)).toBe(false)
+  })
+})

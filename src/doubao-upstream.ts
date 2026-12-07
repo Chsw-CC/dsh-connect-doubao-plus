@@ -24,6 +24,21 @@ import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
 import { homeDir } from './doubao-profile.ts'
 import {
+  pageEligible,
+  planAttempts,
+  primaryEgress,
+  type PlannedAttempt,
+  type RouteFacts,
+  type RouteFailure,
+} from './doubao-route.ts'
+import {
+  parseFrames,
+  readFrames,
+  settleStream,
+  StreamSilenceError,
+  type StreamFrame,
+} from './doubao-stream.ts'
+import {
   createThinkingLoopGuard,
   thinkingGuardEnabled,
   type ThinkingLoopGuard,
@@ -36,7 +51,9 @@ import {
 import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
+  loadBrowserCredentials,
   loadDoubaoCredentials,
+  saveBrowserCredentials,
   CORE_AUTH_COOKIE_NAMES,
   REQUIRED_COOKIE_NAMES,
   type DoubaoCredentials,
@@ -875,77 +892,15 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
  * Stream parsing
  * ------------------------------------------------------------------ */
 
-interface StreamFrame {
-  id?: string
-  event?: string
-  data: string
-}
 
 /**
- * Parse ByteDance's three-line streaming frames out of a decoded text buffer.
+ * Frame parsing lives in `doubao-stream.ts`.
  *
- * A frame is `id:` then `event:` then `data:` then a blank line. Standard SSE
- * also permits comment lines (`:`), so those are skipped. Returns the frames
- * plus whatever tail did not yet form a complete frame.
+ * It moved there when the transport was split out: framing is protocol-agnostic
+ * and is now tested on its own, while this file keeps only Doubao's event
+ * vocabulary. The name is re-exported because existing callers import it here.
  */
-/**
- * Split a chunk of the Doubao SSE body into complete frames.
- *
- * PERFORMANCE. This walks the buffer exactly ONCE, line by line, and closes a
- * frame on the blank line that terminates it. Two earlier shapes were quadratic
- * in the burst size: `search()` + `slice(remainder)` per frame re-scanned and
- * re-allocated the rest of the buffer, and a per-frame `indexOf` for each of
- * the two possible terminators (`\n\n` and `\r\n\r\n`) re-scanned to the end
- * whenever the other style was absent. Frames are delimited by line structure,
- * not by a substring search, so both CRLF and LF bodies are handled without
- * probing for either.
- *
- * Only the lines of one frame are ever held as substrings; the tail is sliced
- * once at the end. A frame that is still incomplete stays in `rest`.
- */
-export function parseFrames(buffer: string): { frames: StreamFrame[]; rest: string } {
-  const frames: StreamFrame[] = []
-  let frame: StreamFrame | undefined
-  const dataLines: string[] = []
-  let lineStart = 0
-  /** End offset of the last COMPLETE frame; the tail starts there. */
-  let consumed = 0
-
-  while (true) {
-    const newline = buffer.indexOf('\n', lineStart)
-    if (newline < 0) break
-    let line = buffer.slice(lineStart, newline)
-    lineStart = newline + 1
-    // A CRLF body leaves the carriage return on every line but the last.
-    if (line.endsWith('\r')) line = line.slice(0, -1)
-
-    if (line === '') {
-      if (frame !== undefined && (dataLines.length > 0 || frame.event)) {
-        frame.data = dataLines.length === 1 ? (dataLines[0] as string) : dataLines.join('\n')
-        frames.push(frame)
-      }
-      frame = undefined
-      dataLines.length = 0
-      consumed = lineStart
-      continue
-    }
-    if (line.startsWith(':')) continue
-
-    const colon = line.indexOf(':')
-    const field = colon < 0 ? line : line.slice(0, colon)
-    let value = colon < 0 ? '' : line.slice(colon + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
-
-    if (field === 'id' || field === 'event' || field === 'data') {
-      frame ??= { data: '' }
-      if (field === 'event') frame.event = value
-      else if (field === 'id') frame.id = value
-      else dataLines.push(value)
-    }
-  }
-
-  return { frames, rest: consumed === 0 ? buffer : buffer.slice(consumed) }
-}
+export { parseFrames }
 
 /**
  * Collect answer text and thinking text, separated by block ownership.
@@ -1555,7 +1510,7 @@ async function runToolLocalResponder(
       body: JSON.stringify(payload),
       ...(signal ? { signal } : {}),
     })
-    absorbSetCookies(res.headers, epoch)
+    absorbSetCookies(credentials, res.headers, epoch)
     const text = await res.text()
     if (!res.ok) throw new Error(`Doubao task endpoint failed with HTTP ${res.status}`)
     return JSON.parse(text) as Record<string, any>
@@ -1753,7 +1708,17 @@ async function streamOnce(
   const body = JSON.stringify(bodyObj)
   // Image turns and task turns keep their specialized channels. Ordinary chat
   // can use the official page itself, including its model selection and signing.
-  const useBrowserRelay = relayEligible(options, isTask, options.forceRelay === true)
+  // One decision, shared with `streamChat`: the page may serve this turn only if
+  // the SAME rules that plan attempts say so. Asking an independent question here
+  // is what let a rescue land on a channel the turn was never eligible for.
+  const useBrowserRelay = pageEligible({
+    taskMode: isTask,
+    skill: options.skill,
+    modelKey: options.modelKey,
+    forcedPage: options.forceRelay === true,
+    pageEnabled: browserRelayEnabled(),
+    pageAvailable: browserRelayAvailable(),
+  })
 
   let response: Response
   const epoch = renewalEpoch
@@ -1792,8 +1757,10 @@ async function streamOnce(
   }
 
   // Fold the server's credential refreshes back into our in-memory jar so the
-  // next call stays authenticated.
-  absorbSetCookies(response.headers, epoch)
+  // next call stays authenticated, AND store them: this is the only rotation
+  // that describes a live turn, and losing it is what made a session look dead
+  // after every restart.
+  absorbSetCookies(credentials, response.headers, epoch, true)
 
   let streamDone = false
   let taskToolCalls: EmulatedToolCall[] = []
@@ -2048,27 +2015,6 @@ async function runNodeCall<T>(call: () => Promise<T>, signal?: AbortSignal): Pro
  * is retried ONCE as plain chat — and only when the failed attempt emitted no
  * text, so a fallback can never duplicate a partially streamed answer.
  */
-/**
- * Whether a turn may be served by the official page.
- *
- * Three places ask the same question (which path a turn takes, whether the
- * rescue may try the other one, and whether the caller forced it), and they
- * must answer identically or the rescue would attempt a channel the turn is
- * disqualified from. Task turns, skill turns (生图) and image requests keep
- * their specialized channels; everything else can go through a real browser,
- * which signs with the TLS/JS fingerprint Node cannot imitate.
- */
-function relayEligible(
-  options: ChatRequestOptions,
-  taskMode: boolean,
-  forced: boolean,
-): boolean {
-  if (taskMode) return false
-  if (options.skill !== undefined) return false
-  if (options.modelKey === DOUBAO_IMAGE_MODEL_ID) return false
-  return forced || browserRelayEnabled()
-}
-
 export async function streamChat(
   prompt: string,
   options: ChatRequestOptions & {
@@ -2092,72 +2038,129 @@ export async function streamChat(
     // the shim can never address a stop at the active turn.
     onTurnIds: (ids) => options.callbacks?.onTurnIds?.(ids),
   }
-  const wanted = taskModeEnabled(options)
-  // `forceRelay` is a parameter rather than a process.env toggle so a rescue
-  // cannot leak into a concurrent turn (or into the user's next one).
-  const call = (taskMode: boolean, forceRelay = false): Promise<DoubaoChatResult> => {
-    const useRelay = relayEligible(options, taskMode, forceRelay)
-    const execute = (): Promise<DoubaoChatResult> => useRelay
-      ? streamOnce(prompt, { ...options, callbacks: wrapped, taskMode, forceRelay })
-      : streamOnce(prompt, { ...options, callbacks: wrapped, taskMode })
-    return useRelay ? execute() : runNodeCall(execute, options.signal)
-  }
   /**
-   * A risk challenge is recoverable WITHOUT a human when the official page can
-   * answer instead: the page signs its own requests with the browser's real TLS
-   * and JS fingerprint, which is the one thing the direct path cannot imitate.
-   * Measured 2026-11-26: the direct path was refused while the very same account
-   * answered normally through the page.
+   * ROUTING IS ONE DECISION, MADE ONCE.
    *
-   * Never replays a turn that already streamed text, so an answer cannot be
-   * duplicated, and never when the user explicitly forced the direct path.
+   * The three questions this turn asks — may it use the page, what does it try
+   * first, and what may it try after a failure — used to be answered inline by
+   * three independent blocks that had to agree. They did not: the rescue
+   * re-derived eligibility from scratch, so a turn the rules disqualified could
+   * still be rescued onto a channel it was never allowed to use. `doubao-route.ts`
+   * now owns that decision and this function only executes its plan.
    */
-  const rescueThroughOfficialPage = async (error: unknown): Promise<DoubaoChatResult> => {
-    const recoverable = error instanceof DoubaoUpstreamError
-      && !error.local
-      && error.rateLimited
-      && !emittedText
-      && !taskModeEnabled(options)
-      // Only when the user has NOT opted into the relay: if they did, the turn
-      // already went through the page and a second attempt would be a replay.
-      && relayEligible({ ...options, forceRelay: true }, false, true)
+  const facts: RouteFacts = {
+    taskMode: taskModeEnabled(options),
+    skill: options.skill,
+    modelKey: options.modelKey,
+    // `forceRelay` is a parameter rather than a process.env toggle so a rescue
+    // cannot leak into a concurrent turn (or into the user's next one).
+    forcedPage: options.forceRelay === true,
+    pageEnabled: browserRelayEnabled(),
+    pageAvailable: browserRelayAvailable(),
+  }
+
+  /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */
+  const attempt = (plan: PlannedAttempt): Promise<DoubaoChatResult> => {
+    const taskMode = plan.dropsTaskMode ? false : facts.taskMode
+    const forceRelay = plan.egress === 'page'
+    const execute = (): Promise<DoubaoChatResult> =>
+      streamOnce(prompt, {
+        ...options,
+        callbacks: wrapped,
+        taskMode,
+        ...(forceRelay ? { forceRelay: true } : {}),
+      })
+    // The page path drives a real browser, so it must run outside the Node
+    // request scope; the direct path stays inside it.
+    return forceRelay ? execute() : runNodeCall(execute, options.signal)
+  }
+
+  /** A failure another egress could plausibly fix, as the planner sees it. */
+  const failureOf = (error: unknown): RouteFailure => ({
+    // A risk challenge on the direct path counts here; on the page path it does
+    // not, because the page IS the rescue and a second one would just repeat.
+    riskChallenge: isRiskChallengeFailure(error)
+      // The page only rescues a turn the user did not force onto it, and only
+      // when they had not already opted into the relay (that turn was the page).
+      && facts.forcedPage === false
       && process.env.DSH_DOUBAO_BROWSER_RELAY === undefined
-      && !browserRelayEnabled()
-      && browserRelayAvailable()
-    if (!recoverable) throw error
-    process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
+      && !browserRelayEnabled(),
+    taskRuntimeMissing: error instanceof DoubaoUpstreamError
+      && (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message)),
+    emittedText,
+  })
+
+  let lastError: unknown
+  let plan: PlannedAttempt = { egress: primaryEgress(facts), dropsTaskMode: false, reason: 'primary' }
+  for (let step = 0; step < 3; step += 1) {
     try {
-      const result = await call(false, true)
-      clearRiskCircuit()
-      process.stderr.write('[risk] the official page answered; direct requests resume on the next turn\n')
+      const result = await attempt(plan)
+      if (plan.egress === 'page') {
+        // The page answered, so the risk circuit that forced this detour is
+        // stale: direct requests resume on the next turn.
+        clearRiskCircuit()
+        process.stderr.write('[risk] the official page answered; direct requests resume on the next turn\n')
+      }
       return result
-    } catch (relayError) {
-      throw isRiskChallengeFailure(relayError)
-        ? new DoubaoUpstreamError(
-          '豆包风控在两条路径上都要求验证（插件直连与官方页面都被要求过滑块），这是账号级风控，只能由人完成验证。'
-          + '运行 dsh-connect-doubao-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
-          CODE_RATE_LIMITED,
-          true,
-          { kind: 'rate_limited' },
-        )
-        : error
+    } catch (error) {
+      lastError = error
+      const next = planAttempts(facts, failureOf(error))[0]
+      if (next === undefined) break
+      if (next.reason === 'risk-rescue') {
+        process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
+      }
+      plan = next
     }
   }
-  try {
-    return await call(wanted)
-  } catch (error) {
-    const taskRuntimeMissing = error instanceof DoubaoUpstreamError &&
-      (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message))
-    if (!wanted || !taskRuntimeMissing || emittedText) return await rescueThroughOfficialPage(error)
-    try {
-      return await call(false)
-    } catch (plainError) {
-      return await rescueThroughOfficialPage(plainError)
-    }
+  // Both egresses asked for a challenge: no local action can clear that, so the
+  // message must send the user to the one place that can.
+  if (isRiskChallengeFailure(lastError) && facts.forcedPage) {
+    throw new DoubaoUpstreamError(
+      '豆包风控在两条路径上都要求验证（插件直连与官方页面都被要求过滑块），这是账号级风控，只能由人完成验证。'
+      + '运行 dsh-connect-doubao-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
+      CODE_RATE_LIMITED,
+      true,
+      { kind: 'rate_limited' },
+    )
   }
+  throw lastError
 }
 
-const renewals = new Map<string, string>()
+/**
+ * Rotated cookies, BUCKETED PER SESSION.
+ *
+ * A single flat `name -> value` map was correct only while the plugin served
+ * one account. With an account pool it is a credential-corruption bug: the
+ * server rotates `x-ms-token` per session, so account A's rotated token would
+ * be overlaid onto account B's cookie header on the next request. The jar then
+ * mixes two signed-in sessions, which the upstream reads as a tampered or
+ * expired login — the exact shape of 「登录频繁丢失」, and indistinguishable
+ * from a real expiry because the card still shows a signed-in account.
+ *
+ * Keyed by the session the rotation belongs to (its `sessionid`), so a
+ * rotation can only ever be replayed to the account that earned it.
+ */
+const renewals = new Map<string, Map<string, string>>()
+
+/** Read one cookie value out of a header without materialising the whole jar. */
+function cookieValue(header: string, name: string): string | undefined {
+  for (const part of header.split(/;\s*/)) {
+    const eq = part.indexOf('=')
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1)
+  }
+  return undefined
+}
+
+/**
+ * Which session these credentials belong to.
+ *
+ * `sessionid` is the auth cookie itself, so it identifies the jar rather than
+ * the request; falling back to the whole header keeps single-account installs
+ * (and tests that build a jar by hand) working unchanged.
+ */
+function sessionKeyOf(credentials: DoubaoCredentials): string {
+  return credentials.pairs.get('sessionid') ?? credentials.header
+}
 
 /**
  * Bumped by every {@link invalidateRenewals}. A response carries the epoch its
@@ -2177,20 +2180,101 @@ let renewalEpoch = 0
  * would immediately be overwritten by values from the previous session, and
  * the user would be told to sign in again for no real reason.
  */
-export function invalidateRenewals(): void {
-  renewals.clear()
+export function invalidateRenewals(credentials?: DoubaoCredentials): void {
+  // Called with no argument on revoke/re-login: every session's rotations are
+  // suspect, and a fresh QR scan invalidates the jars behind all of them.
+  if (credentials === undefined) renewals.clear()
+  else renewals.delete(sessionKeyOf(credentials))
+  // A pending write belongs to the session being dropped; letting it land would
+  // re-seal the OLD rotations over the fresh credential the caller just read.
+  renewalPersistScheduled = false
   renewalEpoch += 1
 }
 
-/** Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request. */
-function absorbSetCookies(headers: Headers, epoch: number): void {
+/**
+ * Write the rotated cookies back to the sealed session on disk.
+ *
+ * `renewals` alone is not enough, and this is the main cause of 「登录频繁丢失」.
+ * Doubao rotates `x-ms-token` / `bd_sso_hi3jfd` as a session ages, and the
+ * rotated values were kept in memory ONLY. Every restart, every
+ * `invalidateRenewals()` (re-login, account switch, revoke), and every CLI
+ * process therefore went back to the cookies the QR scan produced days ago —
+ * which the server may already have superseded. The local jar then looks
+ * signed in (the card shows an account, the file decrypts) while the upstream
+ * rejects turn after turn, and the user is asked to scan a QR code to fix a
+ * login that was never actually broken.
+ *
+ * Best effort by design: a failed write must never fail the turn, and the
+ * next rotation retries anyway. Changes are buffered and written once per
+ * batch so a long stream does not re-seal the file on every chunk.
+ */
+function persistRenewals(credentials: DoubaoCredentials): void {
+  const own = renewals.get(sessionKeyOf(credentials))
+  if (own === undefined || own.size === 0) return
+  // Coalesce: one write per tick, not one per response header.
+  if (renewalPersistScheduled) return
+  renewalPersistScheduled = true
+  queueMicrotask(() => {
+    renewalPersistScheduled = false
+    try {
+      // Only the session that EARNED the rotation is written, and only onto the
+      // copy sealed for that session: a pool member's rotation must never
+      // overwrite the file another account's login lives in.
+      //
+      // Starting from the stored pairs (rather than from the request header)
+      // also makes a rotation REPLACE its old value instead of being appended
+      // beside it — a cookie list with the same name twice is a coin flip for
+      // the server.
+      const sealed = loadBrowserCredentials()
+      if (sealed === undefined) return
+      if (sessionKeyOf(sealed) !== sessionKeyOf(credentials)) return
+      const merged = new Map(sealed.pairs)
+      for (const [name, value] of own) merged.set(name, value)
+      // A rotation is not a sign-in: keep any parked session recoverable.
+      saveBrowserCredentials(merged, { keepQuarantine: true })
+    } catch {
+      /* a rotation we cannot store is still used from memory this process */
+    }
+  })
+}
+
+/** Guards {@link persistRenewals} against re-entrant scheduling. */
+let renewalPersistScheduled = false
+
+/**
+ * Record rotated cookies (`x-ms-token`, `bd_sso_hi3jfd`) for the next request.
+ *
+ * `persist` is OPT-IN and only the real chat stream sets it. A rotation seen
+ * by a stop/break call or by an auxiliary probe is not evidence about the
+ * signed-in session, and writing it to disk from those paths would let a
+ * test or a one-off call rewrite the user's stored login.
+ */
+function absorbSetCookies(
+  credentials: DoubaoCredentials,
+  headers: Headers,
+  epoch: number,
+  persist = false,
+): void {
   // A request that started before the last invalidation is answering about the
   // OLD session; overlaying its cookies would resurrect what we just dropped.
   if (epoch !== renewalEpoch) return
+  // Bucket by the session that ASKED, so the rotation can only ever be replayed
+  // to the account that earned it.
+  const key = sessionKeyOf(credentials)
+  let bucket = renewals.get(key)
+  if (bucket === undefined) {
+    bucket = new Map()
+    renewals.set(key, bucket)
+  }
   const msToken = headers.get('x-ms-token')
-  if (msToken) renewals.set('msToken', msToken)
+  if (msToken) bucket.set('msToken', msToken)
   const setCookie = headers.get('set-cookie')
-  if (!setCookie) return
+  // `x-ms-token` rotates on its own too, so a missing Set-Cookie still has
+  // something worth storing.
+  if (!setCookie) {
+    if (msToken && persist) persistRenewals(credentials)
+    return
+  }
   for (const part of setCookie.split(/,\s*(?=[A-Za-z0-9_-]+=)/)) {
     const [pair] = part.split(';')
     if (!pair) continue
@@ -2198,19 +2282,26 @@ function absorbSetCookies(headers: Headers, epoch: number): void {
     if (eq <= 0) continue
     const name = pair.slice(0, eq).trim()
     const value = pair.slice(eq + 1).trim()
-    if (name && value) renewals.set(name, value)
+    if (name && value) bucket.set(name, value)
   }
+  // Store what the server just handed us, so the next process starts from the
+  // CURRENT session instead of the one the QR scan produced.
+  if (persist) persistRenewals(credentials)
 }
 
 /** Cookie header with any rotated values overlaid. Values never leave memory. */
 export function applyRenewals(header: string): string {
   if (renewals.size === 0) return header
+  // The bucket is chosen by the header being overlaid, so a rotation from one
+  // account can never leak into another account's request.
+  const bucket = renewals.get(cookieValue(header, 'sessionid') ?? header)
+  if (bucket === undefined || bucket.size === 0) return header
   const pairs = new Map<string, string>()
   for (const part of header.split(/;\s*/)) {
     const eq = part.indexOf('=')
     if (eq > 0) pairs.set(part.slice(0, eq).trim(), part.slice(eq + 1))
   }
-  for (const [name, value] of renewals) pairs.set(name, value)
+  for (const [name, value] of bucket) pairs.set(name, value)
   return [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
 }
 
@@ -2256,7 +2347,7 @@ export async function stopGeneration(
     }),
     signal: AbortSignal.timeout(STOP_GENERATION_TIMEOUT_MS),
   })
-  absorbSetCookies(res.headers, epoch)
+  absorbSetCookies(credentials, res.headers, epoch)
   const text = await res.text()
   if (!res.ok) throw new Error(`Doubao break_stream_msg failed with HTTP ${res.status}.`)
   let parsed: { status_code?: number }
@@ -2334,7 +2425,7 @@ async function postImCommand(
     }),
     signal,
   })
-  absorbSetCookies(res.headers, epoch)
+  absorbSetCookies(credentials, res.headers, epoch)
   const text = await res.text()
   if (!res.ok) throw new Error(`Doubao ${endpoint} failed with HTTP ${res.status}.`)
   let parsed: { status_code?: number; status_desc?: string; downlink_body?: Record<string, unknown> }
@@ -2478,28 +2569,6 @@ export async function consumeStream(
    */
   const firstEventMs = envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000)
   const idleMs = envDuration('DSH_DOUBAO_IDLE_MS', 240_000)
-  let sawFrame = false
-  type Chunk = Awaited<ReturnType<typeof reader.read>>
-  const readChunk = async (): Promise<Chunk> => {
-    const budget = sawFrame ? idleMs : firstEventMs
-    if (budget <= 0) return await reader.read()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new DoubaoUpstreamError(
-        `豆包 ${String(Math.round(budget / 1000))} 秒没有回传任何数据，已中止这一轮（网络中断或上游卡住）。`,
-        undefined,
-        true,
-        { kind: 'network' },
-      )), budget)
-    })
-    try {
-      return await Promise.race([reader.read(), deadline])
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }
-  const decoder = new TextDecoder()
-  let buffer = ''
   const texts: string[] = []
   /** Text carried by STREAM_MSG_NOTIFY instead of by chunk deltas. */
   const notifyTexts: string[] = []
@@ -2822,31 +2891,30 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     }
   }
 
+  // TRANSPORT DELEGATION.
+  //
+  // Framing, decoding, the two silence budgets and the reader teardown all live
+  // in `doubao-stream.ts` now. This loop is only the CONSUMER: it decides when a
+  // frame means the turn is over (`SSE_REPLY_END`) and stops pulling.
+  //
+  // The generator cancels and releases the reader in its own `finally`, so a
+  // `break` here — including the one just below, which fires the moment the end
+  // marker lands — still closes the socket and stops the upstream turn.
   try {
-    while (true) {
-      const { done, value } = await readChunk()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const { frames, rest } = parseFrames(buffer)
-      buffer = rest
-      for (const frame of frames) handle(frame)
-      if (frames.length > 0) sawFrame = true
+    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+      handle(frame)
       if (ended) break
     }
-    // Flush the decoder and parse whatever trailing bytes are still buffered:
-    // when the socket closes without a final blank line, the last frame was
-    // left in `buffer` and dropped.
-    const tail = decoder.decode()
-    if (tail) {
-      const { frames, rest } = parseFrames(buffer + tail)
-      buffer = rest
-      for (const frame of frames) handle(frame)
+  } catch (error) {
+    // The transport is protocol-agnostic and raises `StreamSilenceError`; the
+    // rest of this plugin classifies failures through `DoubaoUpstreamError` and
+    // its `kind`. Translate at the boundary instead of teaching the transport
+    // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
+    // shim as an unclassified failure and the retry policy never sees it.
+    if (error instanceof StreamSilenceError) {
+      throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
     }
-  } finally {
-    // Cancel before releasing: releasing the lock with the body still unread
-    // leaves the connection (and the upstream turn) running to completion.
-    await reader.cancel().catch(() => {})
-    reader.releaseLock()
+    throw error
   }
 
   const chunkText = texts.join('')
@@ -2870,7 +2938,16 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
   // closes early (proxy reset, idle timeout, client gone) used to be treated as
   // success: the partial text was returned and the shim wrote
   // finish_reason:"stop" + [DONE], so a truncated answer looked complete.
-  if (!ended) {
+  //
+  // The rule itself lives in `settleStream` so that "ended without an end
+  // marker" can never drift into "finished" here while the reference
+  // implementation keeps it straight.
+  const settlement = settleStream({
+    terminated: ended,
+    sawContent: texts.length > 0 || notifyTexts.length > 0 || images.length > 0,
+    sawToolCall: false,
+  })
+  if (settlement.truncated) {
     const received = texts.join('').length + notifyTexts.join('').length
     throw new DoubaoUpstreamError(
       `Doubao closed the stream before the reply finished` +
@@ -3110,7 +3187,20 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
   if (error.code === CODE_TASK_RUNTIME_UNAVAILABLE) return 'task_runtime_unavailable'
   if (error.code === CODE_SESSION_DEAD) return 'session_dead'
   if (error.code === CODE_PROJECT_CONSTRAINT) return 'project_rejected'
-  if (error.httpStatus === 401 || error.httpStatus === 403) return 'session_dead'
+  // A 401 says the cookie jar was not accepted; a 403 says the REQUEST was
+  // refused, and on this endpoint that is almost always risk control (a WAF
+  // or slider verdict), not an expired login. Treating the two alike is what
+  // made a risk-control block DESTROY a live session: the shim answers
+  // `session_dead` by calling `revokeSession`, which blanks the account's
+  // sealed copy and parks the credential file, so the user is signed out and
+  // has to scan a QR code to recover from something that never touched their
+  // login. `doubao-auth.ts` already documents the same doubt about 403; this
+  // is where it becomes behaviour.
+  if (error.httpStatus === 401) return 'session_dead'
+  // Not `upstream`: RISK_CHALLENGE is non-retryable and tells the user the
+  // one thing that helps (clear the challenge in the Doubao client), where a
+  // bare `upstream` reads as "豆包崩了" and invites a retry that cannot work.
+  if (error.httpStatus === 403) return 'rate_limited'
   if (error.httpStatus === 429) return 'quota_exhausted'
   if (error.transport) return 'network'
   return 'upstream'

@@ -51,16 +51,25 @@ const ALL_COOKIES = new Map([
 
 let home: string
 const realHome = process.env.HOME
+// `homeDir()` prefers USERPROFILE over HOME, so a Windows run of this
+// POSIX-oriented test used to keep pointing at the REAL home: the
+// `clearBrowserCredentials()` below would then park the developer's actual
+// sealed session as `.dpapi.dead`, i.e. running the test suite signed the
+// user out. Redirect both variables, always.
+const realUserProfile = process.env.USERPROFILE
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'doubao-macos-'))
   process.env.HOME = home
+  process.env.USERPROFILE = home
 })
 
 afterEach(() => {
   clearBrowserCredentials()
   if (realHome === undefined) delete process.env.HOME
   else process.env.HOME = realHome
+  if (realUserProfile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = realUserProfile
   rmSync(home, { recursive: true, force: true })
 })
 

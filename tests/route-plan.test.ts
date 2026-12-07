@@ -1,0 +1,104 @@
+/**
+ * Turn routing contract.
+ *
+ * These pin the single decision that used to be re-derived in three places. The
+ * rule that matters most is the one a merge would quietly break: forcing the
+ * page may override the user's toggle, but it must NEVER override availability.
+ */
+import { describe, expect, it } from 'vitest'
+
+import {
+  pageEligible,
+  planAttempts,
+  primaryEgress,
+  type RouteFacts,
+} from '../src/doubao-route.ts'
+
+const base: RouteFacts = {
+  taskMode: false,
+  forcedPage: false,
+  pageEnabled: false,
+  pageAvailable: true,
+}
+
+describe('pageEligible', () => {
+  it('uses the page when the user enabled the relay', () => {
+    expect(pageEligible({ ...base, pageEnabled: true })).toBe(true)
+  })
+
+  it('keeps the direct path when the relay is off', () => {
+    expect(pageEligible(base)).toBe(false)
+  })
+
+  it('lets a forced page override the toggle', () => {
+    expect(pageEligible({ ...base, forcedPage: true })).toBe(true)
+  })
+
+  it('NEVER plans the page when it is unavailable, even when forced', () => {
+    // The regression this guards: an unavailable relay must not be "rescued"
+    // onto, or one clear failure becomes two.
+    expect(pageEligible({ ...base, forcedPage: true, pageAvailable: false })).toBe(false)
+  })
+
+  it('holds task turns on their own channel', () => {
+    expect(pageEligible({ ...base, taskMode: true, pageEnabled: true })).toBe(false)
+  })
+
+  it('holds skill turns on their own channel', () => {
+    expect(pageEligible({ ...base, skill: 'image', pageEnabled: true })).toBe(false)
+  })
+
+  it('holds the image model on the direct path', () => {
+    // Imported from the catalog, so this also fails if the two disagree.
+    expect(pageEligible({ ...base, modelKey: 'image-gen', pageEnabled: true })).toBe(false)
+  })
+})
+
+describe('primaryEgress', () => {
+  it('reports the page when eligible', () => {
+    expect(primaryEgress({ ...base, pageEnabled: true })).toBe('page')
+  })
+
+  it('reports the direct path otherwise', () => {
+    expect(primaryEgress(base)).toBe('direct')
+  })
+})
+
+describe('planAttempts', () => {
+  const clean = { riskChallenge: false, taskRuntimeMissing: false, emittedText: false }
+
+  it('plans nothing for an ordinary failure', () => {
+    expect(planAttempts(base, clean)).toEqual([])
+  })
+
+  it('rescues a risk challenge through the page', () => {
+    const plan = planAttempts(base, { ...clean, riskChallenge: true })
+    expect(plan).toHaveLength(1)
+    expect(plan[0]).toMatchObject({ egress: 'page', reason: 'risk-rescue' })
+  })
+
+  it('never rescues after text was already shown', () => {
+    // Replaying a turn the user has partly seen is worse than a clean failure.
+    expect(planAttempts(base, { ...clean, riskChallenge: true, emittedText: true })).toEqual([])
+  })
+
+  it('never rescues onto an unavailable page', () => {
+    const facts = { ...base, pageAvailable: false }
+    expect(planAttempts(facts, { ...clean, riskChallenge: true })).toEqual([])
+  })
+
+  it('drops task mode when the task runtime was missing', () => {
+    const facts = { ...base, taskMode: true }
+    const plan = planAttempts(facts, { ...clean, taskRuntimeMissing: true })
+    expect(plan[0]).toMatchObject({ egress: 'direct', dropsTaskMode: true, reason: 'task-fallback' })
+  })
+
+  it('drops task mode before considering the page', () => {
+    // A task turn is never page-eligible, so the plain-mode fallback on the same
+    // channel is the only thing that can unstick it.
+    const facts = { ...base, taskMode: true }
+    const plan = planAttempts(facts, { ...clean, taskRuntimeMissing: true, riskChallenge: true })
+    expect(plan[0]?.reason).toBe('task-fallback')
+    expect(plan.some((attempt) => attempt.egress === 'page')).toBe(false)
+  })
+})

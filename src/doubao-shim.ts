@@ -80,6 +80,13 @@ import {
   type AccountCandidate,
 } from './doubao-accounts.ts'
 import {
+  clearAccountCooldown,
+  markAccountUnhealthy,
+  nextAccountCandidate,
+  preferAccount,
+  rotationFor,
+} from './doubao-rotation.ts'
+import {
   DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MODELS,
   findDoubaoModel,
@@ -1333,8 +1340,14 @@ async function pickTurnAccount(
   roster: AccountCandidate[],
   autoSwitch: boolean,
 ): Promise<{ picked: AccountCandidate; quota: DoubaoQuota | undefined }> {
-  let picked = roster[0]
-  if (picked === undefined) throw new Error('empty account roster')
+  const choice = preferAccount(roster)
+  if (choice === undefined) throw new Error('empty account roster')
+  let picked = choice.account
+  // A pool of one cannot route around a cooling account, so it is used anyway.
+  // Worth saying out loud: otherwise the next failure looks unexplained.
+  if (choice.allCooling && process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+    process.stderr.write(`[rotate] every account is cooling; reusing ${picked.id}\n`)
+  }
   if (autoSwitch && roster.length > 1 && peekQuota(undefined, picked.id)?.exhausted === true) {
     const candidate = roster.slice(1).find((entry) => peekQuota(undefined, entry.id)?.exhausted !== true)
     if (candidate !== undefined) picked = candidate
@@ -1359,11 +1372,22 @@ async function pickTurnAccount(
 }
 
 /**
- * Move to the next pool account after a quota-class failure.
+ * Move to the next pool account after a failure that another account may not hit.
  *
- * Deliberately narrow, matching the dock's rule: only an exhausted or
- * rate-limited ACCOUNT, only before the upstream produced anything, and only
- * if the turn was never accepted (a server-side thread must not be abandoned).
+ * Three gates, in this order:
+ *
+ *   1. NOTHING VISIBLE went out. Once reasoning or prose has streamed, replaying
+ *      the turn elsewhere would duplicate it in the client, so a late failure is
+ *      always terminal for the turn.
+ *   2. NOT ACCEPTED server-side. A turn the server already owns must not be
+ *      abandoned — the thread exists and would keep generating.
+ *   3. The failure says something about the ACCOUNT rather than the request.
+ *      See `rotationFor`: a dead socket, a missing task runtime, an oversized
+ *      body or moderated wording fails identically on every account.
+ *
+ * The previous revision only rotated on `quota_exhausted`, which left a spent
+ * session (401) and a risk-control block (403) failing the turn while healthy
+ * pool members sat idle.
  */
 function switchAccountForRetry(
   accounting: {
@@ -1378,15 +1402,19 @@ function switchAccountForRetry(
   if (sawOutput || turnAccepted) return undefined
   if (!(error instanceof DoubaoUpstreamError)) return undefined
   const kind = classifyDoubaoFailure(error)
-  if (kind !== 'quota_exhausted') return undefined
-  const candidates = accounting.accountCandidates ?? []
-  const index = candidates.findIndex((entry) => entry.id === (accounting.accountId ?? ''))
-  if (index < 0) return undefined
-  const next = candidates.slice(index + 1).find((entry) => entry.credentials.ok)
+  const verdict = rotationFor(kind)
+  // Record the failure even when no switch is taken, so the next turn prefers a
+  // different account instead of walking into the same wall.
+  if (accounting.accountId !== undefined) markAccountUnhealthy(accounting.accountId, kind)
+  if (!verdict.rotate) return undefined
+  const next = nextAccountCandidate(accounting.accountCandidates ?? [], accounting.accountId)
   if (next === undefined) return undefined
   accounting.credentials = next.credentials
   accounting.accountId = next.id
-  setActiveAccount(next.id, 'auto')
+  // A rate-limit verdict is about this moment, not about the user's choice of
+  // default account: switching the persisted account there would silently move
+  // them somewhere they never picked.
+  if (verdict.persist) setActiveAccount(next.id, 'auto')
   return next
 }
 
@@ -1692,6 +1720,42 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * `doubao-live-text.ts`; an emulated turn measured ~11.5 s, and an empty
    * bubble for that long is the plugin's worst interaction cost.
    */
+/**
+ * Rebuild a turn so a DIFFERENT account can serve it.
+ *
+ * A conversation id is issued by one account and is not portable. Handing it to
+ * another account either fails as 710020202 or lands in a thread that account
+ * never opened — and the delta prompt is equally account-bound, because a delta
+ * only means anything against a thread the receiving account already holds. So a
+ * failover retry resends the FULL transcript as a fresh conversation.
+ *
+ * Rollback is untouched: the `710020202` path on the same account keeps its
+ * cheap one-turn re-upload, since there the thread is still the right one.
+ */
+function freshTurnFor(parsed: InboundChatRequest, contractText: string): string {
+  const messages = parsed.messages ?? []
+  if (isImageModel(parsed.model)) return buildImagePrompt(messages, messages)
+  // The byte fitter is the same one the first attempt used; rebuilding the
+  // prompt raw would resend an oversized body that was already rejected.
+  const fit = fitPromptToByteBudget(messages, contractText)
+  const body = fit.prompt ?? buildPrompt(fit.messages)
+  return contractText === '' ? body : `${body}${contractText}`
+}
+
+/**
+ * Drop the thread a failing account opened; see {@link freshTurnFor}.
+ *
+ * Typed against the CALL SITE's literal rather than `ChatRequestOptions`, whose
+ * fields are all optional: narrowing to the loose type lost the required
+ * `signal` and the retry would have gone out without cancellation.
+ */
+function withoutThread<T extends ChatRequestOptions>(options: T): T {
+  const rest = { ...options }
+  delete (rest as ChatRequestOptions).conversationId
+  delete (rest as ChatRequestOptions).continueConversation
+  return rest
+}
+
   async function streamCompletion(
     res: ServerResponse,
     prompt: string,
@@ -1929,12 +1993,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         }
       },
     }
+    // Rebound when the turn moves to another account: see `freshTurnFor`.
+    let attemptPrompt = prompt
+    let attemptOptions = upstreamOptions
     let result
     try {
       for (let attempt = 0; ; attempt += 1) {
       try {
-        result = await chat(prompt, {
-          ...upstreamOptions,
+        result = await chat(attemptPrompt, {
+          ...attemptOptions,
           signal: lifecycle.signal,
           callbacks,
           credentials: accounting.credentials,
@@ -1945,7 +2012,16 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // produced nothing: once reasoning or prose went out, re-issuing the
         // same turn on another account would duplicate it in the client.
         const switched = switchAccountForRetry(accounting, error, sawUpstreamOutput, turnAccepted)
-        if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) continue
+        if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
+          // The thread belongs to the account that just failed. Resending its id
+          // would either be rejected or continue a stranger's conversation, so
+          // this attempt starts fresh from the full transcript.
+          attemptOptions = withoutThread(attemptOptions)
+          attemptPrompt = freshTurnFor(parsed, accounting.emulatedContractText)
+          accounting.isContinuationTurn = false
+          accounting.cachedPrefixMessages = 0
+          continue
+        }
         // Nothing visible has gone out, so a relabel is still safe: an oversized
         // body is the host's cue to compact, not an upstream parameter error.
         if (!accounting.isContinuationTurn || !isInvalidParamFailure(error) || visibleContentSent) {
@@ -1967,7 +2043,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           process.stderr.write('[plan] continuation rejected (710020202); re-issuing as fresh conversation\\n')
         }
         try {
-          result = await chat(buildPrompt(parsed.messages ?? []) + accounting.emulatedContractText, {
+          // Re-issue through the SAME byte fitter as the first attempt.
+          // Rebuilding the prompt raw was a real trap: the rejected turn is
+          // usually rejected BECAUSE it is over the 256 KiB wall, so the
+          // retry resent the identical oversized body and failed the exact
+          // same way — two wasted round trips instead of one recovery.
+          const reissue = fitPromptToByteBudget(parsed.messages ?? [], accounting.emulatedContractText)
+          result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + accounting.emulatedContractText, {
             ...requestOptions(parsed),
             signal: lifecycle.signal,
             callbacks,
@@ -2055,6 +2137,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const ttftMs = firstTokenAt === null ? null : Math.max(0, firstTokenAt - chatStartedAt)
       const decodeMs = firstTokenAt === null ? 0 : Math.max(0, completedAt - firstTokenAt)
       const durationMs = Math.max(0, completedAt - chatStartedAt)
+      // A completed turn proves this account works; stop avoiding it.
+      clearAccountCooldown(accounting.accountId)
       statsTracker.recordSuccess({
         model: accounting.modelId,
         ...(accounting.sessionKey !== undefined ? { sessionKey: accounting.sessionKey } : {}),
@@ -2398,16 +2482,25 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           accountId: picked.id,
           accountCandidates: accountSwitching ? roster : [picked],
         }
+        // Rebound when the turn moves to another account: see `freshTurnFor`.
+        let attemptPrompt = prompt
+        let attemptOptions = upstreamOptions
         let result
         try {
           for (let attempt = 0; ; attempt += 1) {
             try {
-              result = await chat(prompt, { ...upstreamOptions, credentials: accountState.credentials })
+              result = await chat(attemptPrompt, { ...attemptOptions, credentials: accountState.credentials })
               break
             } catch (error) {
               const switched = switchAccountForRetry(accountState, error, false, false)
               if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
                 credentials = switched.credentials
+                // Same rule as the streaming path: a thread id and a delta
+                // prompt are both issued to one account and cannot travel.
+                attemptOptions = withoutThread(attemptOptions)
+                attemptPrompt = freshTurnFor(parsed, emulatedContractText)
+                isContinuationTurn = false
+                cachedPrefixMessages = 0
                 continue
               }
               if (!isContinuationTurn || !isInvalidParamFailure(error)) throw error
@@ -2420,7 +2513,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
               if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
                 process.stderr.write('[plan] continuation rejected (710020202); re-issuing as fresh conversation\\n')
               }
-              result = await chat(buildPrompt(parsed.messages ?? []) + emulatedContractText, {
+              // Same rule as the other re-issue path: fit before sending,
+              // otherwise an oversized turn is rejected twice for one cause.
+              const reissue = fitPromptToByteBudget(parsed.messages ?? [], emulatedContractText)
+              result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + emulatedContractText, {
                 ...requestOptions(parsed),
                 signal,
                 credentials: accountState.credentials,
@@ -2466,6 +2562,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           ...(result.reasoningText !== undefined ? { reasoningText: result.reasoningText } : {}),
           ...(emulated.calls.length > 0 ? { toolCalls: emulated.calls } : {}),
         })
+        clearAccountCooldown(accountState.accountId)
         statsTracker.recordSuccess({
           model: sent.id,
           ...(sessionKey !== undefined ? { sessionKey } : {}),

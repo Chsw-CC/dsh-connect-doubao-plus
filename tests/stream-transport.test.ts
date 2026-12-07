@@ -1,0 +1,163 @@
+/**
+ * Stream transport contract.
+ *
+ * These pin the layer that was split out of `doubao-upstream.ts`. They are
+ * deliberately protocol-free: nothing here knows what `STREAM_CHUNK` means, only
+ * that a three-line frame is a frame, that a tail without a trailing blank line
+ * is still delivered, and that a silent socket becomes an error rather than a
+ * hang.
+ */
+import { describe, expect, it } from 'vitest'
+
+import {
+  parseFrames,
+  readFrames,
+  settleStream,
+  StreamSilenceError,
+} from '../src/doubao-stream.ts'
+
+function frame(event: string, data: string): string {
+  return `id: 1\nevent: ${event}\ndata: ${data}\n\n`
+}
+
+describe('parseFrames', () => {
+  it('parses the three-line frame shape Doubao sends', () => {
+    const { frames, rest } = parseFrames(frame('STREAM_CHUNK', '{"a":1}'))
+    expect(rest).toBe('')
+    expect(frames).toHaveLength(1)
+    expect(frames[0]?.event).toBe('STREAM_CHUNK')
+    expect(frames[0]?.data).toBe('{"a":1}')
+  })
+
+  it('handles CRLF bodies identically to LF', () => {
+    const crlf = 'id: 7\r\nevent: SSE_ACK\r\ndata: {}\r\n\r\n'
+    const { frames } = parseFrames(crlf)
+    expect(frames).toHaveLength(1)
+    expect(frames[0]?.id).toBe('7')
+    // The carriage return must not survive into the payload, or JSON.parse
+    // fails on every frame of a CRLF stream.
+    expect(frames[0]?.data).toBe('{}')
+  })
+
+  it('keeps an incomplete frame in rest instead of dropping it', () => {
+    const { frames, rest } = parseFrames(frame('SSE_ACK', '{}') + 'event: STREAM_C')
+    expect(frames).toHaveLength(1)
+    expect(rest).toBe('event: STREAM_C')
+  })
+
+  it('resumes a frame split across chunks', () => {
+    const first = parseFrames('event: STREAM_CHUNK\ndata: {"x":')
+    expect(first.frames).toHaveLength(0)
+    const second = parseFrames(first.rest + '2}\n\n')
+    expect(second.frames[0]?.data).toBe('{"x":2}')
+  })
+
+  it('skips keep-alive comments and blank padding', () => {
+    const { frames } = parseFrames(': keep-alive\n\n\n' + frame('SSE_ACK', '{}'))
+    expect(frames).toHaveLength(1)
+    expect(frames[0]?.event).toBe('SSE_ACK')
+  })
+
+  it('joins multi-line data with newlines', () => {
+    const { frames } = parseFrames('event: X\ndata: one\ndata: two\n\n')
+    expect(frames[0]?.data).toBe('one\ntwo')
+  })
+})
+
+function controlled(): {
+  reader: ReadableStreamDefaultReader<Uint8Array>
+  push: (text: string) => void
+  close: () => void
+} {
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined
+  const encoder = new TextEncoder()
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c
+    },
+  })
+  return {
+    reader: body.getReader(),
+    push: (text) => controller?.enqueue(encoder.encode(text)),
+    close: () => {
+      try {
+        controller?.close()
+      } catch {
+        /* already cancelled */
+      }
+    },
+  }
+}
+
+describe('readFrames', () => {
+  it('yields every frame and flushes a tail with no trailing blank line', async () => {
+    const stream = controlled()
+    const collected: string[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+        collected.push(f.event ?? '')
+      }
+    })()
+    stream.push(frame('SSE_ACK', '{}'))
+    // Last frame arrives WITHOUT its terminating blank line, then the socket
+    // closes. It is still a real frame and must not be dropped.
+    stream.push('event: SSE_REPLY_END\ndata: {}')
+    stream.close()
+    await run
+    expect(collected).toEqual(['SSE_ACK', 'SSE_REPLY_END'])
+  })
+
+  it('raises StreamSilenceError when the socket goes quiet', async () => {
+    const stream = controlled()
+    const started = Date.now()
+    const failure = await (async () => {
+      try {
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 40, idleMs: 40 })) {
+          // no frames are pushed
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamSilenceError)
+    expect((failure as StreamSilenceError).retryable).toBe(true)
+    expect((failure as StreamSilenceError).message).toMatch(/没有回传任何数据/)
+    expect(Date.now() - started).toBeLessThan(4_000)
+  })
+
+  it('switches from the first-event budget to the idle budget after a frame', async () => {
+    const stream = controlled()
+    const collected: string[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 5, idleMs: 400 })) {
+        collected.push(f.event ?? '')
+      }
+    })()
+    stream.push(frame('SSE_ACK', '{}'))
+    // Far beyond the first-event budget: if the watchdog did not switch to the
+    // idle budget this would abort a stream that is merely thinking.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    stream.push(frame('STREAM_CHUNK', '{}'))
+    stream.close()
+    await run
+    expect(collected).toEqual(['SSE_ACK', 'STREAM_CHUNK'])
+  })
+})
+
+describe('settleStream', () => {
+  it('calls a stream with no end marker truncated, even when text arrived', () => {
+    expect(settleStream({ terminated: false, sawContent: true, sawToolCall: false }))
+      .toEqual({ truncated: true, empty: false })
+  })
+
+  it('calls an ended stream complete', () => {
+    expect(settleStream({ terminated: true, sawContent: true, sawToolCall: false }))
+      .toEqual({ truncated: false, empty: false })
+  })
+
+  it('flags a stream that delivered nothing at all', () => {
+    expect(settleStream({ terminated: true, sawContent: false, sawToolCall: false }))
+      .toEqual({ truncated: false, empty: true })
+  })
+})

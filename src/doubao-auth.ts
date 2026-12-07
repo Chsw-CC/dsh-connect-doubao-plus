@@ -422,7 +422,15 @@ function browserCachePath(): string {
 }
 
 /** Seal browser-harvested cookies to disk. Throws if sealing fails. */
-export function saveBrowserCredentials(pairs: Map<string, string>): void {
+/**
+ * Persist a browser session, optionally without touching the quarantine.
+ *
+ * `keepQuarantine` exists for COOKIE ROTATION. A rotated `x-ms-token` is not a
+ * new sign-in, so it must not delete the parked session that 「恢复上次登录」
+ * depends on — clearing it there would quietly turn a background refresh into
+ * the loss of the user's only recoverable copy.
+ */
+export function saveBrowserCredentials(pairs: Map<string, string>, options: { keepQuarantine?: boolean } = {}): void {
   const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
   const payload = JSON.stringify({
     savedAt: Date.now(),
@@ -436,7 +444,7 @@ export function saveBrowserCredentials(pairs: Map<string, string>): void {
   // A fresh sign-in supersedes whatever was parked: keeping it would leave a
   // restorable SECOND account on disk, and 「恢复上次登录」 would silently switch
   // the user away from the account they just scanned in.
-  clearQuarantinedBrowserCredentials()
+  if (options.keepQuarantine !== true) clearQuarantinedBrowserCredentials()
 }
 
 /** Read the sealed browser session along with a failure diagnosis when unusable. */

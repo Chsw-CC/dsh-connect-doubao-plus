@@ -145,7 +145,15 @@ export function classifyQuotaView(
   // A missing profile or a failed decrypt is a LOCAL read failure, not a
   // sign-out: re-logging into the app changes nothing.
   if (/dpapi|decrypt|unprotect|password data|encrypted_key|local state|无法解密|无法读取|格式损坏/i.test(text)) return 'unreadable'
-  if (/710012001|session_dead|session rejected|http 401|http 403/i.test(text)) return 'session_dead'
+  // 401 only. A 403 is the WAF refusing THIS request (usually a slider
+  // verdict), not the login expiring, so it must reach the risk branch below
+  // instead of telling the user to sign in again — the same conflation the
+  // upstream classifier had, and the reason a risk block used to look like a
+  // dead session in the card while the credential was still perfectly good.
+  // Kept ahead of the English `sign in` pattern below, which "session rejected"
+  // would otherwise trip on its own wording.
+  if (/710012001|session_dead|session rejected|http 401/i.test(text)) return 'session_dead'
+  if (/http 403|risk.?control|waf/i.test(text)) return 'risk_challenge'
   // The host's own "no browser session yet" text is Chinese, and so are the
   // upstream hints, so both languages are matched: a session problem misread as
   // a network problem sends the user to check their Wi-Fi instead of scanning.
