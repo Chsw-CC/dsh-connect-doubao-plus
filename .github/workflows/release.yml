@@ -69,12 +69,36 @@ jobs:
           fi
           echo "tag and package.json agree on $version"
 
+      # A tag can arrive two ways: pushed by CI-minded automation, or pushed by
+      # scripts/release-and-market.mjs *after* it published locally. In the second
+      # case the version is already on the registry and publishing again is a hard
+      # error ("cannot publish over the previously published versions"), which
+      # would turn a successful release into a red workflow. Detect and skip.
+      - name: Check whether this version is already published
+        id: published
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "dsh-connect-doubao-plus@$version" version >/dev/null 2>&1; then
+            echo "already on the registry: $version"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "not published yet: $version"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # npm detects the OIDC environment on its own and prefers it over any
       # token, so the only thing to exercise here is --provenance, which records
       # how the artifact was built.
       - name: Publish to npm
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ inputs.dry_run != true && steps.published.outputs.skip != 'true' }}
         run: npm publish --access public --provenance
+
+      - name: Publish skipped
+        if: ${{ inputs.dry_run != true && steps.published.outputs.skip == 'true' }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          echo "::notice::dsh-connect-doubao-plus@${version} was already published; tag accepted without republishing"
 
       - name: Dry run pack
         if: ${{ inputs.dry_run == true }}
