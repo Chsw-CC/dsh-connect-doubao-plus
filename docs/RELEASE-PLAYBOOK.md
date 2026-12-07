@@ -1,11 +1,60 @@
 # 发版流程与「市场不更新」排查手册
 
 > 这份文档记录 0.6.0 发版时踩过的坑。下次发版直接照着走，别再花两天排查。
->
-> **本 fork 的差异（0.9.0 起）**：插件已更名为 `dsh-connect-doubao-plus`，**不再发布 npm**，
-> 只发 GitHub Release（附打包好的 `.tgz`）；市场条目文件是
-> `awesome-dsh-plugin-submission/Chsw-CC__dsh-connect-doubao-plus.yml`，
-> 对应仓库 `Chsw-CC/dsh-connect-doubao-plus`。下文第 1 步的 npm 流程仅保留作上游历史参考。
+
+## 〇、现在的发版方式（2026-12 起，先读这一节）
+
+**上面那段「不再发布 npm」已经过时，不要照做。** 插件现在三条渠道一起发：
+npm、GitHub Release、市场条目——`scripts/release-and-market.mjs` 一条命令全包。
+
+npm 发布有两种走法，按场景选：
+
+| 场景 | 走法 | 需要人吗 |
+| --- | --- | --- |
+| 定时任务 / CI | GitHub Actions + **OIDC 可信发布**（`.github/workflows/release.yml`） | 不需要 |
+| 本机手动 | `node scripts/npm-2fa-publish.mjs` | 需要碰一次安全密钥 |
+
+### 为什么必须走 OIDC
+
+npm 的 2FA **只有 WebAuthn 安全密钥一种形式——没有 TOTP 验证码输入框**，账户设置页
+（`settings/<user>/tfa/list`）也只有「Add Security Key」。安全密钥的验证弹窗属于操作系统
+（Windows Hello / 物理密钥），不在 DOM 里，**网页层面点不到，也不该去点**。
+
+同时 npm 已于 2026-07-08 公告：**2027 年 1 月起 bypass-2FA 令牌不再能直接发布**。
+所以「生成一个 bypass 2FA 的令牌，定时任务用它」这条路会失效，
+唯一还能无人值守的正路就是 OIDC 可信发布。
+
+### OIDC 一次性配置（在 npmjs.com 上做一次）
+
+1. 打开 `https://www.npmjs.com/package/dsh-connect-doubao-plus/access`
+2. 找到 **Trusted Publisher** → 选 **GitHub Actions**
+3. 填：
+
+   | 字段 | 值 |
+   | --- | --- |
+   | Organization or user | `Chsw-CC` |
+   | Repository | `dsh-connect-doubao-plus` |
+   | Workflow filename | `release.yml` |
+   | Environment | 留空 |
+
+4. 保存后，**push 一个 `v*` tag** 即可自动发布（同时生成 provenance 和 Release 资产）
+
+workflow 自带同样的一套 gate（typecheck / build / test / locale），
+并会校验 tag 与 `package.json` 版本一致，绿了才发。
+
+### 手动发版（本机，需要你碰一下密钥）
+
+```bash
+node scripts/npm-2fa-publish.mjs --dry-run   # 只看它会打开哪个链接
+node scripts/npm-2fa-publish.mjs             # 真发：弹浏览器 → 你碰密钥 → 自动继续
+```
+
+脚本会把 `npm publish` 里的认证链接提取出来并打开。注意 npm 默认输出会把链接显示成
+`https://www.npmjs.com/auth/cli/***`，所以脚本必须用 `--json` 才能拿到明文。
+
+---
+
+> 以下为历史记录（0.6.0 时期），排查思路仍然有效，但 npm 相关结论请以上面为准。
 
 ---
 

@@ -1,0 +1,95 @@
+# Publish to npm through OIDC trusted publishing.
+#
+# No npm token is involved: the workflow exchanges a GitHub-issued OIDC identity
+# for a short-lived publish credential, so there is nothing to leak, rotate, or
+# wait on at 2am. npm deprecated bypass-2FA tokens for direct publishing in
+# January 2027, which makes this the only unattended path that keeps working.
+#
+# Prerequisite, done once by hand on npmjs.com:
+#   package settings -> Trusted Publisher -> GitHub Actions
+#   organization or user : Chsw-CC
+#   repository           : dsh-connect-doubao-plus
+#   workflow filename    : release.yml
+#
+# Trigger is a tag push, so the tag is the release intent and the version in the
+# packed tarball is always the version that tag names.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Pack and verify without publishing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # The OIDC token is the credential; without this the exchange cannot happen.
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Trusted publishing requires npm CLI >= 11.5.1 and Node >= 22.14.0.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Report toolchain
+        run: |
+          node -v
+          npm -v
+
+      - name: Install
+        run: npm ci
+
+      # Same gate the local release script runs, so a red build cannot publish.
+      - name: Gate
+        run: npm run check
+
+      - name: Check tag matches package version
+        run: |
+          tag="${{ github.ref_name }}"
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "tag $tag does not match package.json $version" >&2
+            exit 1
+          fi
+          echo "tag and package.json agree on $version"
+
+      # npm detects the OIDC environment on its own and prefers it over any
+      # token, so the only thing to exercise here is --provenance, which records
+      # how the artifact was built.
+      - name: Publish to npm
+        if: ${{ inputs.dry_run != true }}
+        run: npm publish --access public --provenance
+
+      - name: Dry run pack
+        if: ${{ inputs.dry_run == true }}
+        run: npm pack --dry-run
+
+      - name: Attach the tarball to the GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          npm pack
+          gh release create "v$version" "dsh-connect-doubao-plus-$version.tgz" \
+            --repo "${{ github.repository }}" \
+            --title "v$version" \
+            --notes "Published to npm as dsh-connect-doubao-plus@$version through trusted publishing." \
+            || gh release upload "v$version" "dsh-connect-doubao-plus-$version.tgz" \
+                 --repo "${{ github.repository }}" --clobber
