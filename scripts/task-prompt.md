@@ -119,6 +119,26 @@ npm、GitHub Release、插件市场三件事必须同一次做完；任一步失
 - 部署（本地安装）：把构建出的 lib/ 整目录覆盖到 `C:\Users\c9166\.dsh\profiles\desktop\node_modules\dsh-connect-doubao-plus\lib\`（先删旧 lib 再拷），同时更新该目录的 `cordis.patch.yml` 与 `package.json`（version 跟随发版），并在已安装目录里 grep 确认新代码标记与 `dsh-connect-doubao-plus` 的 id 存在。该 profile 依赖用 file: 指向 work/.rename-push 下的 .tgz，那个文件必须保留，否则 pnpm install 会失败。
 - Release 附件：`npm pack` 生成的 .tgz（与发布到 npm 的是同一份），上传为 Release 资产；市场条目指向的正是它。
 
+### 8.1 npm 发布的两种走法（2026-12 起）
+
+npm 的 2FA **只有 WebAuthn 安全密钥**：没有 TOTP 验证码可填，账户设置页也只有「Add Security Key」。
+安全密钥的验证弹窗属于操作系统（Windows Hello / 物理密钥），网页层面点不到。所以「算个验证码自动过」这条路不存在，按场景二选一：
+
+- **无人值守（定时任务走这条）**：GitHub Actions + OIDC 可信发布，`.github/workflows/release.yml`。
+  - 一次性配置：`https://www.npmjs.com/package/dsh-connect-doubao-plus/access` → Trusted Publisher → GitHub Actions，
+    填 Organization or user = `Chsw-CC`、Repository = `dsh-connect-doubao-plus`、Workflow filename = `release.yml`、Environment 留空。
+  - 配好后 `git push origin refs/tags/vX.Y.Z` 即自动发布，带 provenance，不需要任何令牌。
+  - 该 workflow 自带同一套闸门（typecheck / build / test / locale），并校验 tag 与 `package.json` 版本一致；
+    若本机脚本已先发过同一版本，它会跳过发布、只补 Release 资产，不算失败。
+  - npm 已于 2026-07-08 公告：**2027 年 1 月起 bypass-2FA 令牌不能再直接发布**。不要为定时任务生成 bypass 令牌，那条路会失效。
+- **本机手动发版**：`node scripts/npm-2fa-publish.mjs`。
+  它跑一次 `npm publish --json --browser=false` 拿到未掩码的认证链接（默认输出会显示成 `auth/cli/***`，抓不到），
+  打开浏览器，等用户碰一下安全密钥，再重试发布。只想看要打开哪个链接用 `--dry-run`；已发布的版本会直接提示无需发布。
+  - **这条需要人**，不能用于夜间无人值守。定时任务若碰到需要授权的情况，报告写明「需要用户手动授权」并停下，不要反复重试。
+
+`release-and-market.mjs` 已接上兜底：`npm publish` 失败时判断错误里有没有认证链接——
+有链接说明只差一次按键，转交 `npm-2fa-publish.mjs`；没有链接说明是真错误（权限 / 网络 / 版本已存在），直接失败并打印原因。
+
 ### 9. 报告
 
 上游新提交清单；每个 PR 的审查结论与理由；3.2 同功能对比取舍结论（逐项写明 保留 / 采纳 / 融合 + 理由）；3.3 交叉优化结论（逐项写明 已更好 / 采纳 / 融合 / 不动 + 理由）；合并结果；主页介绍校对的改动；整合优化的改动摘要（或无可整合项的理由）；闸门各项结果；版本号与 Release 链接；npm 发布结果；市场 PR 链接与状态；部署确认。无更新则一句话。
