@@ -11,14 +11,28 @@
  * `MAX_INBOUND_BODY_BYTES`), so it is far above the old unrelated 4 MiB — the
  * second test pins that, because a regression there rejects ordinary photos
  * before the decoder ever sees them.
+ *
+ * Credentials are INJECTED on purpose. The handler checks the account BEFORE it
+ * reads the body, so a shim built from the machine's real login answers 401 on a
+ * CI runner that never signed in — the cap was then never exercised there, which
+ * is exactly how this test first failed on ubuntu and macOS while passing on a
+ * signed-in Windows box.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
 import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
 import { MAX_IMAGES_PER_TURN, MAX_IMAGE_BYTES, MAX_INBOUND_BODY_BYTES } from '../src/doubao-image-input.ts'
 
 const realFetch = globalThis.fetch
 let shim: DoubaoShim | undefined
+
+/** Enough to pass the sign-in gate; the body cap is decided before any request. */
+const credentials: DoubaoCredentials = {
+  ok: true,
+  header: 'sessionid=test',
+  pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'test-value'])),
+}
 
 afterEach(async () => {
   if (shim !== undefined) await shim.close()
@@ -26,7 +40,7 @@ afterEach(async () => {
 })
 
 async function post(size: number): Promise<{ status: number; body: string }> {
-  const instance = createDoubaoShim()
+  const instance = createDoubaoShim({ resolveCredentials: () => credentials })
   shim = instance
   const base = await instance.baseUrl()
   const response = await realFetch(base + '/v1/chat/completions', {
