@@ -98,7 +98,12 @@ import {
 import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayAvailable, browserRelayEnabled } from './doubao-browser-relay.ts'
-import { IMAGE_UPLOAD_UNAVAILABLE, lastUserImages, uploadInboundImages } from './doubao-image-input.ts'
+import {
+  IMAGE_UPLOAD_UNAVAILABLE,
+  lastUserImages,
+  uploadInboundImages,
+  MAX_INBOUND_BODY_BYTES,
+} from './doubao-image-input.ts'
 import { homeDir } from './doubao-profile.ts'
 import {
   buildToolContract,
@@ -114,8 +119,12 @@ import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 /** Hostnames the inbound half will accept. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
-/** Cap on an inbound chat body. Doubao replies are short; anything larger is abuse. */
-const MAX_BODY_BYTES = 4 * 1024 * 1024
+/**
+ * Cap on an inbound chat body. The multimodal budget is derived from the image
+ * decoder's own 10 MiB × 6 contract (base64 included), not an unrelated 4 MiB
+ * ceiling that rejected ordinary phone photos before they could be decoded.
+ */
+const MAX_BODY_BYTES = MAX_INBOUND_BODY_BYTES
 
 /** Streaming idle ceiling while one read is outstanding. */
 export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
@@ -1756,6 +1765,49 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
   return rest
 }
 
+/**
+ * Bind a server-side turn to the credential that actually opened it.
+ *
+ * The active account can change during failover (risk rotation deliberately
+ * does not persist that change), so looking credentials up again at abort time
+ * can stop account A while account B owns the live generation. Capturing the
+ * credential with the ACK keeps break_stream_msg on the same session.
+ */
+function createTurnStopper(): {
+  onTurnIds: (
+    ids: { conversationId?: string | undefined; questionId?: string | undefined },
+    credentials: DoubaoCredentials,
+  ) => void
+  stop: (reason: string) => void
+} {
+  const turnIds: { conversationId?: string; questionId?: string } = {}
+  let turnCredentials: DoubaoCredentials | undefined
+  let stoppedTurnKey: string | undefined
+
+  return {
+    onTurnIds(ids, credentials): void {
+      if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
+      if (ids.questionId !== undefined) turnIds.questionId = ids.questionId
+      turnCredentials = credentials
+    },
+    stop(reason): void {
+      const { conversationId, questionId } = turnIds
+      if (conversationId === undefined || questionId === undefined) return
+      const key = `${conversationId}:${questionId}`
+      if (stoppedTurnKey === key) return
+      stoppedTurnKey = key
+      const credentials = turnCredentials
+      if (credentials?.ok !== true) return
+      // Fire-and-forget: a failed stop must never disturb the response path.
+      void stopGeneration(credentials, { conversationId, questionId }).catch((error: unknown) => {
+        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+          process.stderr.write(`[plan] stop-generation(${reason}) failed: ${String(error)}\n`)
+        }
+      })
+    },
+  }
+}
+
   async function streamCompletion(
     res: ServerResponse,
     prompt: string,
@@ -1929,29 +1981,8 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
     // Turn identity published by SSE_ACK via callbacks.onTurnIds. The local
     // abort only closes our socket — without break_stream_msg Doubao keeps
     // thinking and burning credits for a reply nobody will read.
-    const turnIds: { conversationId?: string; questionId?: string } = {}
-    let stoppedQuestionId: string | undefined
-    const stopActiveTurn = (reason: string): void => {
-      const { conversationId, questionId } = turnIds
-      // Without both ids there is nothing the stop request can address.
-      if (conversationId === undefined || questionId === undefined) return
-      // At most one stop per turn (a fallback re-issue carries its own question id).
-      if (stoppedQuestionId === questionId) return
-      stoppedQuestionId = questionId
-      let credentials: DoubaoCredentials
-      try {
-        credentials = resolveCredentials()
-      } catch {
-        return
-      }
-      if (!credentials.ok) return
-      // Fire-and-forget: a failed stop must never disturb the response path.
-      void stopGeneration(credentials, { conversationId, questionId }).catch((error: unknown) => {
-        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
-          process.stderr.write(`[plan] stop-generation(${reason}) failed: ${String(error)}\n`)
-        }
-      })
-    }
+    const stopper = createTurnStopper()
+    const stopActiveTurn = stopper.stop
     // Fires only on abnormal end (client hang-up, idle watchdog, upstream
     // failure): normal completion never aborts this signal.
     lifecycle.signal.addEventListener('abort', () => stopActiveTurn('abandoned'), { once: true })
@@ -1983,8 +2014,7 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
         emitContent(delta)
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
-        if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
-        if (ids.questionId !== undefined) turnIds.questionId = ids.questionId
+        stopper.onTurnIds(ids, accounting.credentials)
         // The thread accepted the turn: prose held for the 710020202 fallback
         // can go out now.
         if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
@@ -2050,7 +2080,10 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
           // same way — two wasted round trips instead of one recovery.
           const reissue = fitPromptToByteBudget(parsed.messages ?? [], accounting.emulatedContractText)
           result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + accounting.emulatedContractText, {
-            ...requestOptions(parsed),
+            // Preserve the attempt's images, project, task/tool declaration and
+            // live callbacks. Rebuilding from requestOptions(parsed) dropped all
+            // of them, so the recovery was not the same turn semantically.
+            ...withoutThread(attemptOptions),
             signal: lifecycle.signal,
             callbacks,
             credentials: accounting.credentials,
@@ -2398,6 +2431,9 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
        * an image turn never runs under the 生图 skill — that one answers WITH
        * pictures and would have nothing to read from.
        */
+      // Cancellation starts BEFORE image upload, not only before chat. Otherwise
+      // a disconnected client leaves the official page uploading for minutes.
+      const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
       const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
       if (turnImages.length > 0 && !browserRelayAvailable()) {
         writeOpenAIError(res, 400, 'invalid_request', IMAGE_UPLOAD_UNAVAILABLE)
@@ -2406,8 +2442,9 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
       let attachments: DoubaoImageAttachment[] = []
       if (turnImages.length > 0) {
         try {
-          attachments = await uploadInboundImages(turnImages)
+          attachments = await uploadInboundImages(turnImages, { signal })
         } catch (error) {
+          if (signal.aborted) return
           writeOpenAIError(res, 502, 'upstream_error', `${IMAGE_UPLOAD_UNAVAILABLE} (${(error as Error).message})`)
           return
         }
@@ -2430,12 +2467,7 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
           /* diagnostics must never break the request */
         }
       }
-      // ---- cancellation & liveness -------------------------------------
-      //
-      // Both chat paths share this: an abort reaches the upstream socket, and
-      // a stream that stops sending is given up on instead of held forever.
-      const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
-
+      // ---- upstream options --------------------------------------------
       const upstreamOptions = {
         ...selectedOptions,
         ...projectOption(),
@@ -2482,6 +2514,14 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
           accountId: picked.id,
           accountCandidates: accountSwitching ? roster : [picked],
         }
+        const stopper = createTurnStopper()
+        const stopActiveTurn = stopper.stop
+        const turnCallbacks = {
+          onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }): void => {
+            stopper.onTurnIds(ids, accountState.credentials)
+          },
+        }
+        signal.addEventListener('abort', () => stopActiveTurn('abandoned-nonstream'), { once: true })
         // Rebound when the turn moves to another account: see `freshTurnFor`.
         let attemptPrompt = prompt
         let attemptOptions = upstreamOptions
@@ -2489,11 +2529,16 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
         try {
           for (let attempt = 0; ; attempt += 1) {
             try {
-              result = await chat(attemptPrompt, { ...attemptOptions, credentials: accountState.credentials })
+              result = await chat(attemptPrompt, {
+                ...attemptOptions,
+                credentials: accountState.credentials,
+                callbacks: turnCallbacks,
+              })
               break
             } catch (error) {
               const switched = switchAccountForRetry(accountState, error, false, false)
               if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
+                stopActiveTurn('account-failover-nonstream')
                 credentials = switched.credentials
                 // Same rule as the streaming path: a thread id and a delta
                 // prompt are both issued to one account and cannot travel.
@@ -2507,6 +2552,7 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
               // Same fallback as the streaming path: a continuation rejected with
               // 710020202 stored nothing server-side, so re-issue this turn as a
               // fresh conversation instead of failing it.
+              stopActiveTurn('fallback-reissue-nonstream')
               sessions.forget(sessionKey)
               isContinuationTurn = false
               cachedPrefixMessages = 0
@@ -2517,9 +2563,10 @@ function withoutThread<T extends ChatRequestOptions>(options: T): T {
               // otherwise an oversized turn is rejected twice for one cause.
               const reissue = fitPromptToByteBudget(parsed.messages ?? [], emulatedContractText)
               result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + emulatedContractText, {
-                ...requestOptions(parsed),
+                ...withoutThread(attemptOptions),
                 signal,
                 credentials: accountState.credentials,
+                callbacks: turnCallbacks,
               })
               break
             }

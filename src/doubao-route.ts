@@ -126,10 +126,10 @@ export function planAttempts(
 ): PlannedAttempt[] {
   const attempts: PlannedAttempt[] = []
 
-  // A task turn that never reached its runtime: retry plain on the same egress.
-  // Safe even after text was emitted, because the placeholder those turns return
-  // is not an answer the user would recognize as a reply.
-  if (facts.taskMode && failure.taskRuntimeMissing) {
+  // A task turn that never reached its runtime may retry as plain chat only
+  // while the client is still blank. Once prose OR reasoning escaped, a replay
+  // would show two attempts at the same turn; a clean error is the safer result.
+  if (facts.taskMode && failure.taskRuntimeMissing && !failure.emittedText) {
     attempts.push({ egress: 'direct', dropsTaskMode: true, reason: 'task-fallback' })
   }
 

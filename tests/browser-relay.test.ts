@@ -4,9 +4,10 @@
  * testable without a Doubao account or network traffic.
  */
 import { createServer, type Server } from 'node:http'
+import { existsSync } from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocketServer } from 'ws'
-import { browserRelayChat } from '../src/doubao-browser-relay.ts'
+import { browserRelayChat, uploadImagesViaPage } from '../src/doubao-browser-relay.ts'
 
 let server: Server | undefined
 let wss: WebSocketServer | undefined
@@ -201,4 +202,59 @@ describe('official browser relay', () => {
     }
     expect(rest).toBe(last)
   }, 20_000)
+
+  it('cancels an in-flight upload batch and removes its unique temp file', async () => {
+    const dropped: string[] = []
+    server = createServer((req, res) => {
+      if (req.url !== '/json/list') { res.writeHead(404); res.end(); return }
+      const address = server!.address()
+      const port = typeof address === 'object' && address !== null ? address.port : 0
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify([{
+        type: 'page',
+        url: 'https://www.doubao.com/chat/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/`,
+      }]))
+    })
+    wss = new WebSocketServer({ server })
+    wss.on('connection', socket => {
+      socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as {
+          id?: number
+          method?: string
+          params?: Record<string, any>
+        }
+        if (message.id === undefined) return
+        if (message.method === 'Runtime.evaluate') {
+          socket.send(JSON.stringify({ id: message.id, result: { result: { value: { x: 100, y: 100 } } } }))
+          return
+        }
+        if (message.method === 'Input.dispatchDragEvent' && message.params?.type === 'drop') {
+          const files = message.params.data?.files
+          if (Array.isArray(files) && typeof files[0] === 'string') dropped.push(files[0])
+          // Deliberately no Network.requestWillBeSent: the upload stays pending
+          // until the client aborts it.
+        }
+        socket.send(JSON.stringify({ id: message.id, result: {} }))
+      })
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const controller = new AbortController()
+    const pending = uploadImagesViaPage([
+      { bytes: new Uint8Array([1, 2, 3]), extension: 'png' },
+      { bytes: new Uint8Array([4, 5, 6]), extension: 'png' },
+    ], { port, timeoutMs: 5000, signal: controller.signal })
+    for (let i = 0; i < 100 && dropped.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(dropped).toHaveLength(1)
+    controller.abort()
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    // The second image never starts, and the first one's file is not left behind.
+    expect(dropped).toHaveLength(1)
+    expect(existsSync(dropped[0]!)).toBe(false)
+  }, 10_000)
 })

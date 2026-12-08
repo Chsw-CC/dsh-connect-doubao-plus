@@ -42,6 +42,7 @@ const SEALED_REASON = 'check-in is sealed: postCampaign refuses before the netwo
  * day boundary), none of which involves a live account.
  */
 const browserClaim = vi.hoisted(() => ({ impl: vi.fn() }))
+const authState = vi.hoisted(() => ({ session: 'test' }))
 
 vi.mock('../src/doubao-checkin-browser.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/doubao-checkin-browser.ts')>()
@@ -57,8 +58,8 @@ vi.mock('../src/doubao-auth.ts', async (importOriginal) => {
     ...actual,
     loadDoubaoCredentials: () => ({
       ok: true,
-      header: 'sessionid=test; ttwid=test; msToken=test',
-      pairs: new Map([['sessionid', 'test'], ['ttwid', 'test'], ['msToken', 'test']]),
+      header: `sessionid=${authState.session}; ttwid=test; msToken=test`,
+      pairs: new Map([['sessionid', authState.session], ['ttwid', 'test'], ['msToken', 'test']]),
     }),
   }
 })
@@ -97,6 +98,7 @@ let statePath: string
 
 beforeEach(() => {
   calls = []
+  authState.session = 'test'
   browserClaim.impl.mockReset()
   statePath = join(tmpdir(), `checkin-state-${String(process.pid)}-${String(Math.random()).slice(2)}.json`)
   process.env.DSH_DOUBAO_CHECKIN_STATE = statePath
@@ -150,6 +152,37 @@ describe.skipIf(CHECKIN_SEALED)('readDoubaoCheckin', () => {
     expect(view.error).toBe('今日还未领取')
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(calls.some((url) => url.includes('landing/checkin'))).toBe(false)
+  })
+
+  it('caches pending and no_task reads without sharing them across accounts', async () => {
+    const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      const cookie = String((init?.headers as Record<string, string> | undefined)?.cookie ?? '')
+      return jsonResponse(panelBody({ checked: cookie.includes('sessionid=other') }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect((await readDoubaoCheckin()).outcome).toBe('pending')
+    expect((await readDoubaoCheckin()).outcome).toBe('pending')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    authState.session = 'other'
+    expect((await readDoubaoCheckin()).outcome).toBe('already')
+    expect((await readDoubaoCheckin()).outcome).toBe('already')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    // A's successful pending read is still cached independently; it is neither
+    // replaced by nor confused with B's claimed state.
+    authState.session = 'test'
+    expect((await readDoubaoCheckin()).outcome).toBe('pending')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  }, 10_000)
+
+  it('caches a definitive no_task panel read for the status TTL', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 0, data: { tasks: [] } }))
+    vi.stubGlobal('fetch', fetchMock)
+    expect((await readDoubaoCheckin()).outcome).toBe('no_task')
+    expect((await readDoubaoCheckin()).outcome).toBe('no_task')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('turns a dead session into needs_login, not into an error', async () => {
@@ -328,4 +361,27 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
     expect(seen).toEqual(['claimed'])
     expect(second).toBeNull()
   })
+
+  it('settles each account independently after an automatic account switch', async () => {
+    browserClaim.impl.mockResolvedValue({ status: 'claimed', reward: 200 })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: true }))))
+    const seen: string[] = []
+    const handle = startDoubaoAutoCheckin({
+      enabled: () => true,
+      onResult: (view) => seen.push(view.outcome),
+      tickMs: 60_000,
+      firstTickMs: 60_000,
+    })
+
+    await handle.runNow()
+    authState.session = 'other'
+    const second = await handle.runNow()
+    const repeat = await handle.runNow()
+    handle.stop()
+
+    expect(second?.outcome).toBe('claimed')
+    expect(repeat).toBeNull()
+    expect(seen).toEqual(['claimed', 'claimed'])
+    expect(browserClaim.impl).toHaveBeenCalledTimes(2)
+  }, 10_000)
 })
