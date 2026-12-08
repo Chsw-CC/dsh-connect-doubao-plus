@@ -16,6 +16,23 @@ vi.mock('../src/doubao-auth.ts', async (importOriginal) => {
   return { ...actual, loadDoubaoCredentials: () => fake }
 })
 
+vi.mock('../src/doubao-browser-relay.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/doubao-browser-relay.ts')>()
+  return { ...actual, browserRelayAvailable: () => true }
+})
+
+vi.mock('../src/doubao-image-input.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/doubao-image-input.ts')>()
+  return {
+    ...actual,
+    uploadInboundImages: vi.fn(async (images: Array<{ format: string }>) => images.map((image, index) => ({
+      uri: `tos-cn-i-test/image-${index}.${image.format}`,
+      name: `image-${index}.${image.format}`,
+      format: image.format,
+    }))),
+  }
+})
+
 const credentials: DoubaoCredentials = {
   ok: true,
   header: REQUIRED_COOKIE_NAMES.map((name) => `${name}=test`).join('; '),
@@ -206,6 +223,69 @@ describe('server-side stop generation (break_stream_msg)', () => {
     expect(stops).toHaveLength(1)
   })
 
+  it('stops a non-streaming upstream turn when the client disconnects after ACK', async () => {
+    const stops: Record<string, any>[] = []
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input, init)
+      if (url.includes('/quota/summary/')) return quotaOk()
+      if (url.includes('/im/message/break_stream_msg')) {
+        stops.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, any>)
+        return new Response(JSON.stringify({ status_code: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/chat/completion')) {
+        const encoder = new TextEncoder()
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(
+              'id: 1\nevent: SSE_ACK\ndata: ' + JSON.stringify({
+                ack_client_meta: { conversation_id: 'conv-nonstream' },
+                query_list: [{ question_id: 'question-nonstream' }],
+              }) + '\n\n',
+            ))
+            init?.signal?.addEventListener('abort', () => {
+              try { controller.error(new Error('aborted')) } catch { /* already closed */ }
+            }, { once: true })
+          },
+        }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      throw new Error(`unexpected fetch url: ${url}`)
+    }))
+    const shim = createDoubaoShim({ resolveCredentials: () => credentials })
+    shims.push(shim)
+    const base = await shim.baseUrl()
+    const controller = new AbortController()
+    const pending = realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${shim.token()}`,
+      },
+      body: JSON.stringify({
+        model: '3',
+        stream: false,
+        messages: [{ role: 'user', content: '你好' }],
+      }),
+      signal: controller.signal,
+    }).catch((error: unknown) => error)
+
+    // The ACK is consumed before the abort, so the server has an addressable
+    // question even though this non-streaming response has not completed.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    controller.abort()
+    await pending
+    await until(() => stops.length > 0)
+    expect(stops).toHaveLength(1)
+    expect(stops[0]?.uplink_body.break_stream_msg_uplink_body).toMatchObject({
+      conversation_id: 'conv-nonstream',
+      reply_msg_id: 'question-nonstream',
+    })
+  }, 10_000)
+
   it('never fires the stop for a turn that completed normally', async () => {
     const stops: StopCall[] = []
     const realFetch = globalThis.fetch
@@ -317,7 +397,10 @@ describe('server-side stop generation (break_stream_msg)', () => {
       }),
     )
 
-    const shim = createDoubaoShim({ resolveCredentials: () => credentials })
+    const shim = createDoubaoShim({
+      resolveCredentials: () => credentials,
+      projectId: () => 'project-reissue',
+    })
     shims.push(shim)
     const base = await shim.baseUrl()
     const headers = {
@@ -334,6 +417,12 @@ describe('server-side stop generation (break_stream_msg)', () => {
     expect(res1.status).toBe(200)
 
     // Turn 2 (stream): continues conv-stale, gets 710020202, falls back.
+    // Bigger than the OLD 4 MiB JSON ceiling after base64 expansion. The valid
+    // PNG signature is enough for the decoder; trailing bytes are padding.
+    const largePng = 'data:image/png;base64,' + Buffer.concat([
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'),
+      Buffer.alloc(4 * 1024 * 1024, 1),
+    ]).toString('base64')
     const res2 = await realFetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers,
@@ -343,12 +432,22 @@ describe('server-side stop generation (break_stream_msg)', () => {
         messages: [
           { role: 'user', content: '先聊两句' },
           { role: 'assistant', content: '好的' },
-          { role: 'user', content: '继续' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '继续并读取这张图' },
+              {
+                type: 'image',
+                image: largePng,
+              },
+            ],
+          },
         ],
       }),
     })
+    const raw2 = await res2.text()
     expect(res2.status).toBe(200)
-    expect(await res2.text()).toContain('好的')
+    expect(raw2).toContain('好的')
     await until(() => stops.length > 0)
 
     // Exactly the stale thread is stopped — the fresh re-issue is untouched.
@@ -360,5 +459,11 @@ describe('server-side stop generation (break_stream_msg)', () => {
     // The re-issue really happened (fresh conversation, same turn).
     expect(capturedBodies).toHaveLength(3)
     expect(capturedBodies[2]?.option?.need_create_conversation).toBe(true)
+    // Recovery is the SAME multimodal, project-bound turn, not a text-only
+    // rebuild with the optional fields silently stripped.
+    expect(capturedBodies[2]?.option?.conversation_init_option?.project_id).toBe('project-reissue')
+    const reissueBlocks = capturedBodies[2]?.messages?.[0]?.content_block as Array<Record<string, any>>
+    expect(reissueBlocks.some(block => block.block_type === 10052)).toBe(true)
+    expect(JSON.stringify(reissueBlocks)).toContain('tos-cn-i-test/image-0.png')
   })
 })

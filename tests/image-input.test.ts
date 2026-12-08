@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { buildChatBody } from '../src/doubao-upstream.ts'
-import { imagesOfContent, lastUserImages, MAX_IMAGES_PER_TURN } from '../src/doubao-image-input.ts'
+import {
+  imagesOfContent,
+  lastUserImages,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_TURN,
+  MAX_INBOUND_BODY_BYTES,
+} from '../src/doubao-image-input.ts'
 import { supportsImageInput, discoverDoubaoModels } from '../src/doubao-catalog.ts'
 
 /** Smallest valid 1x1 PNG, so the data URLs in these cases are real images. */
@@ -102,6 +108,16 @@ describe('reading images out of an inbound turn', () => {
       { role: 'user', content: [{ type: 'text', text: 'this one' }, { type: 'image', image: dataUrl() }] },
     ]
     expect(lastUserImages(messages).length).toBe(1)
+  })
+})
+
+describe('multimodal inbound budget', () => {
+  it('admits the declared six 10 MiB images after base64 expansion plus text', () => {
+    const encodedImages = MAX_IMAGES_PER_TURN * 4 * Math.ceil(MAX_IMAGE_BYTES / 3)
+    const textAndImages = 4 * 1024 * 1024 + encodedImages
+    expect(MAX_INBOUND_BODY_BYTES).toBeGreaterThan(textAndImages)
+    // The allowance remains bounded: framing overhead is only 64 KiB.
+    expect(MAX_INBOUND_BODY_BYTES).toBe(textAndImages + 64 * 1024)
   })
 })
 
