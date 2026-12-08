@@ -320,6 +320,143 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
 }
 
 /* ------------------------------------------------------------------ *
+ * Batched DPAPI
+ * ------------------------------------------------------------------ */
+
+/**
+ * Why one child for many blobs.
+ *
+ * Almost none of a DPAPI call's cost is crypt32: it is PowerShell starting,
+ * loading `System.Security` and JIT-compiling the call site. Measured on a cold
+ * Windows runner that is ~20 s per spawn, and ~0.8 s on a warm desktop — paid
+ * once per account on every path that reads a whole roster. A pool of five
+ * accounts therefore stalled a chat turn's first token for five spawns, each
+ * blocking the event loop because `spawnSync` gives it no chance to breathe.
+ *
+ * Batching does not weaken anything the single path does. The payload still
+ * travels on stdin, the environment is still the same allow-list, and PowerShell
+ * is still resolved by absolute path; one process simply handles N lines instead
+ * of one. Anything unexpected about the batch answer — a helper that would not
+ * start, a script error, a reply count that does not match the request — falls
+ * back to the per-blob path, so the worst case is exactly the old behaviour.
+ */
+const DPAPI_ITEM_OK_PREFIX = 'DSH_DPAPI_ITEM_OK:'
+const DPAPI_ITEM_FAIL = 'DSH_DPAPI_ITEM_FAIL'
+
+function dpapiBatchProtectedData(mode: 'protect' | 'unprotect', blobs: readonly Buffer[]): Array<Buffer | undefined> {
+  const op = mode === 'protect' ? 'Protect' : 'Unprotect'
+  // One blob per line in, one verdict per line out. Base64 contains no newline,
+  // so line framing needs no escaping and no JSON depth to reason about.
+  //
+  // A per-item `try` is the whole point: one revoked or corrupt session must not
+  // cost the other accounts their answer, which is what a single batched call
+  // sharing one exception would do.
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    'Add-Type -AssemblyName System.Security',
+    '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
+    '$lines = [Console]::In.ReadToEnd() -split "`r?`n"',
+    'foreach ($line in $lines) {',
+    '  $item = $line.Trim()',
+    "  if ($item -eq '') { continue }",
+    '  try {',
+    '    $bytes = [System.Convert]::FromBase64String($item)',
+    `    $out = [System.Security.Cryptography.ProtectedData]::${op}($bytes, $null, $scope)`,
+    `    [Console]::Out.WriteLine('${DPAPI_ITEM_OK_PREFIX}' + [System.Convert]::ToBase64String($out))`,
+    '  } catch {',
+    `    [Console]::Out.WriteLine('${DPAPI_ITEM_FAIL}')`,
+    '  }',
+    '}',
+  ].join('\r\n')
+  const encoded = Buffer.from(ps, 'utf16le').toString('base64')
+  const result = spawnSync(
+    powershellPath(),
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    {
+      encoding: 'utf8',
+      maxBuffer: 1 << 24,
+      windowsHide: true,
+      input: blobs.map((blob) => blob.toString('base64')).join('\n'),
+      env: dpapiChildEnv(),
+    },
+  )
+  return parseDpapiBatchStdout(result, blobs.length)
+}
+
+function parseDpapiBatchStdout(
+  result: { status: number | null; stdout: string | null; stderr: string | null; error?: Error },
+  expected: number,
+): Array<Buffer | undefined> {
+  if (result.error !== undefined) {
+    throw new Error(`Windows DPAPI batch helper failed to start: ${result.error.message}`)
+  }
+  const stdout = result.stdout ?? ''
+  const results: Array<Buffer | undefined> = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line === DPAPI_ITEM_FAIL) {
+      results.push(undefined)
+      continue
+    }
+    if (!line.startsWith(DPAPI_ITEM_OK_PREFIX)) continue
+    const payload = line.slice(DPAPI_ITEM_OK_PREFIX.length)
+    if (!BASE64_OUTPUT.test(payload) || payload.length % 4 !== 0) {
+      results.push(undefined)
+      continue
+    }
+    const decoded = Buffer.from(payload, 'base64')
+    results.push(decoded.length > 0 ? decoded : undefined)
+  }
+  // A short answer is not a partial success: an item the script never reached
+  // would silently read as "no session", which is indistinguishable from a
+  // revoked one. Fall back instead, so each blob gets the single path's verdict.
+  if (results.length !== expected) {
+    const stderr = result.stderr ?? ''
+    throw new Error(
+      `DPAPI batch helper answered ${results.length}/${expected} items ` +
+      `(status=${result.status}, stderr=${JSON.stringify(stderr.slice(-300))})`,
+    )
+  }
+  return results
+}
+
+/**
+ * One child for many blobs, falling back to one child per blob.
+ *
+ * `undefined` means "this blob did not open" — the same outcome the callers
+ * already produce when `unsealSession` throws, so a rejected or foreign blob
+ * keeps being indistinguishable from an absent session at the registry layer.
+ */
+function dpapiCallBatch(mode: 'protect' | 'unprotect', blobs: readonly Buffer[]): Array<Buffer | undefined> {
+  if (blobs.length === 0) return []
+  // One blob cannot benefit from the batch framing, and the single path is the
+  // one that has the native P/Invoke fallback behind it.
+  if (blobs.length === 1) {
+    const [only] = blobs
+    try {
+      return only === undefined ? [undefined] : [dpapiCall(mode, only)]
+    } catch {
+      return [undefined]
+    }
+  }
+  try {
+    return dpapiBatchProtectedData(mode, blobs)
+  } catch (error: unknown) {
+    if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
+      process.stderr.write(`[dpapi] batch ${mode} failed, falling back per blob: ${(error as Error).message}\n`)
+    }
+    return blobs.map((blob) => {
+      try {
+        return dpapiCall(mode, blob)
+      } catch {
+        return undefined
+      }
+    })
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Platform sealing
  * ------------------------------------------------------------------ */
 
@@ -363,15 +500,25 @@ function sealKey(): Buffer {
 /** Seal a plaintext blob for this machine (DPAPI on win32, AES-GCM elsewhere). */
 function sealBlob(plaintext: Buffer): Buffer {
   if (process.platform === 'win32') return dpapiCall('protect', plaintext)
-  const iv = randomBytes(SEAL_IV_BYTES)
-  const cipher = createCipheriv('aes-256-gcm', sealKey(), iv)
-  const body = Buffer.concat([cipher.update(plaintext), cipher.final()])
-  return Buffer.concat([SEAL_MAGIC, iv, cipher.getAuthTag(), body])
+  return aesSeal(sealKey(), plaintext)
 }
 
 /** Reverse sealBlob; throws on an unknown format or a failed auth tag. */
 function unsealBlob(sealed: Buffer): Buffer {
   if (process.platform === 'win32') return dpapiCall('unprotect', sealed)
+  return aesUnseal(sealKey(), sealed)
+}
+
+/** AES-256-GCM seal with an already-loaded key (see {@link sealKey}). */
+function aesSeal(key: Buffer, plaintext: Buffer): Buffer {
+  const iv = randomBytes(SEAL_IV_BYTES)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const body = Buffer.concat([cipher.update(plaintext), cipher.final()])
+  return Buffer.concat([SEAL_MAGIC, iv, cipher.getAuthTag(), body])
+}
+
+/** Reverse {@link aesSeal}; throws on an unknown format or a failed auth tag. */
+function aesUnseal(key: Buffer, sealed: Buffer): Buffer {
   const header = SEAL_MAGIC.length + SEAL_IV_BYTES + SEAL_TAG_BYTES
   if (sealed.length < header || !sealed.subarray(0, SEAL_MAGIC.length).equals(SEAL_MAGIC)) {
     throw new Error('unknown sealed-session format')
@@ -379,7 +526,7 @@ function unsealBlob(sealed: Buffer): Buffer {
   let off = SEAL_MAGIC.length
   const iv = sealed.subarray(off, off + SEAL_IV_BYTES); off += SEAL_IV_BYTES
   const tag = sealed.subarray(off, off + SEAL_TAG_BYTES); off += SEAL_TAG_BYTES
-  const decipher = createDecipheriv('aes-256-gcm', sealKey(), iv)
+  const decipher = createDecipheriv('aes-256-gcm', key, iv)
   decipher.setAuthTag(tag)
   return Buffer.concat([decipher.update(sealed.subarray(off)), decipher.final()])
 }
@@ -399,6 +546,50 @@ export function sealAccountSecret(plaintext: Buffer): Buffer {
 /** Reverse {@link sealAccountSecret}; throws on tampering or a foreign key. */
 export function unsealAccountSecret(sealed: Buffer): Buffer {
   return unsealBlob(sealed)
+}
+
+/**
+ * Seal many secrets in ONE helper process instead of one process each.
+ *
+ * Same primitive and same failure behaviour as {@link sealAccountSecret} — a
+ * seal that cannot be performed still throws — but an account pool that imports
+ * five sessions pays one PowerShell start-up instead of five.
+ */
+export function sealAccountSecrets(plaintexts: readonly Buffer[]): Buffer[] {
+  if (plaintexts.length === 0) return []
+  if (process.platform === 'win32') {
+    const sealed = dpapiCallBatch('protect', plaintexts)
+    return sealed.map((blob, index) => {
+      if (blob === undefined) {
+        throw new Error(`Windows DPAPI could not seal account secret #${index + 1}`)
+      }
+      return blob
+    })
+  }
+  const key = sealKey()
+  return plaintexts.map((plaintext) => aesSeal(key, plaintext))
+}
+
+/**
+ * Unseal many secrets in ONE helper process.
+ *
+ * `undefined` marks a blob that did not open — rejected, tampered with, or
+ * sealed by another user or machine. It is deliberately not an exception: the
+ * registry keeps every other account's answer, and an account whose session
+ * cannot be read is already reported as "needs a fresh sign-in", which is the
+ * same thing the caller would do with a caught throw.
+ */
+export function unsealAccountSecrets(sealed: readonly Buffer[]): Array<Buffer | undefined> {
+  if (sealed.length === 0) return []
+  if (process.platform === 'win32') return dpapiCallBatch('unprotect', sealed)
+  const key = sealKey()
+  return sealed.map((blob) => {
+    try {
+      return aesUnseal(key, blob)
+    } catch {
+      return undefined
+    }
+  })
 }
 
 /* ------------------------------------------------------------------ *

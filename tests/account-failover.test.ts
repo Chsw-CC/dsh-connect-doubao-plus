@@ -198,11 +198,39 @@ describe('thread portability', () => {
     // A conversation id is issued to ONE account. Replaying it upstream lands in
     // a thread that account never opened, or is rejected outright — either way
     // the turn is lost after a switch that should have saved it.
-    // Asserted on the RAW body, because the id sits at a different depth
-    // depending on which chat path built it; what matters is that it is gone.
-    expect(bodies[1] ?? '').not.toContain('c-a')
+    //
+    // Matched by VALUE, never as a bare substring. The body also carries a
+    // generated `local_conversation_id` UUID, and a UUID containing `c-a`
+    // (`…4e1c-a9ec…`) made this assertion fail on a turn that leaked nothing —
+    // roughly one run in sixty, which is a red gate nobody can trust.
+    expect(conversationIds(bodies[1] ?? '')).not.toContain('c-a')
+    // A non-JSON body would collect nothing above, so keep a guard that cannot
+    // collide with a UUID: the leaked value as a whole quoted string.
+    expect(bodies[1] ?? '').not.toContain('"c-a"')
   })
 })
+
+/** Every `*conversation_id` value anywhere in a request body, parsed by key. */
+function conversationIds(body: string): string[] {
+  const found: string[] = []
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const entry of value) walk(entry)
+      return
+    }
+    if (typeof value !== 'object' || value === null) return
+    for (const [key, entry] of Object.entries(value)) {
+      if (key.endsWith('conversation_id') && typeof entry === 'string') found.push(entry)
+      walk(entry)
+    }
+  }
+  try {
+    walk(JSON.parse(body))
+  } catch {
+    // Not JSON — the quoted-value guard above covers this case.
+  }
+  return found
+}
 
 describe('a pool of one', () => {
   it('still serves the turn while its only account is cooling', async () => {
