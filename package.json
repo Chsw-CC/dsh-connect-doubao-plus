@@ -50,6 +50,7 @@
     "probe": "node lib/cli-probe.js",
     "doctor": "node lib/cli-doctor.js",
     "test": "vitest run",
+    "test:windows": "vitest run tests/login-quota-fixes.test.ts tests/profile.test.ts --testTimeout=300000 --hookTimeout=300000",
     "bench": "vitest bench --run",
     "check": "npm run typecheck && npm run build && npm run test && npm run check:locale",
     "check:locale": "node scripts/check-locale-literals.mjs",
