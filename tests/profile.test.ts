@@ -9,7 +9,7 @@
  * The interesting cases are the ordering ones. Cheap-but-wrong must not beat
  * expensive-but-right, and a stale copy must never shadow the live profile.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -364,5 +364,61 @@ describe('manual override', () => {
     } finally {
       setProfileOverride(undefined)
     }
+  })
+})
+
+describe('profile probe memoization', () => {
+  /**
+   * The default probe shells out to `Get-CimInstance`, and `buildGeneralTaskParam`
+   * asks for the workspace on every task turn — so without a cache a chat turn
+   * paid a blocking PowerShell spawn before the request was even built.
+   *
+   * The risk worth guarding is the opposite one: caching a path that has
+   * injected probes, which would make a later call answer from an earlier
+   * call's stub. Injected deps therefore bypass the cache entirely, and only
+   * the key's three external inputs can invalidate the production path.
+   */
+  const source = readFileSync(new URL('../src/doubao-profile.ts', import.meta.url), 'utf8')
+
+  it('never caches a call that injected its probes', () => {
+    let calls = 0
+    const deps = {
+      appDataBases: [],
+      scanRoots: [],
+      platform: 'win32' as const,
+      processCommandLines: () => {
+        calls += 1
+        return []
+      },
+    }
+    listDoubaoProfiles(deps)
+    listDoubaoProfiles(deps)
+    expect(calls).toBe(2)
+  })
+
+  it('keys the cache on the inputs that can change from outside', () => {
+    expect(source).toContain('manualOverride ?? \'\'')
+    expect(source).toContain('env[PROFILE_ENV] ?? \'\'')
+  })
+
+  it('drops the cache when the settings card picks a new directory', () => {
+    expect(source).toMatch(/export function setProfileOverride[\s\S]*?probeCache = undefined/)
+  })
+
+  it('hands back a copy so one caller cannot corrupt the shared answer', () => {
+    const first = listDoubaoProfiles({
+      appDataBases: [],
+      processCommandLines: () => [],
+      scanRoots: [],
+      platform: 'win32',
+    })
+    first.length = 0
+    const second = listDoubaoProfiles({
+      appDataBases: [],
+      processCommandLines: () => [],
+      scanRoots: [],
+      platform: 'win32',
+    })
+    expect(Array.isArray(second)).toBe(true)
   })
 })

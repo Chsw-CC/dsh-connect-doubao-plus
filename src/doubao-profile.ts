@@ -90,6 +90,26 @@ export const PROFILE_ENV = 'DSH_DOUBAO_PROFILE'
 let manualOverride: string | undefined
 
 /**
+ * Memoized result of the default (no-injected-deps) probe.
+ *
+ * Discovery is not free on Windows: step 3 shells out to `Get-CimInstance` for
+ * every call, and `buildGeneralTaskParam` asks for the workspace on every task
+ * turn — so a chat that should stream its first token within milliseconds paid
+ * a blocking PowerShell spawn (≈0.8 s warm, seconds on a cold machine, with an
+ * 8 s ceiling) before the request was even built.
+ *
+ * The answer cannot change under a running process: the install directory is
+ * fixed, and a client started later would only add a `process` source that
+ * cannot outrank the ones already found. The key carries the three inputs that
+ * CAN change from outside — platform, the settings-card override, and
+ * `DSH_DOUBAO_PROFILE` — and {@link setProfileOverride} drops the entry as well.
+ *
+ * Only the production path is memoized. Every test injects deps, and an injected
+ * probe must keep recomputing, so a caller that passes any dep skips the cache.
+ */
+let probeCache: { key: string; profiles: DoubaoProfileLocation[] } | undefined
+
+/**
  * Point the resolver at a user-chosen directory.
  *
  * Call with `undefined` to go back to automatic detection. Invalid paths are
@@ -99,10 +119,12 @@ let manualOverride: string | undefined
 export function setProfileOverride(raw: string | undefined): void {
   if (raw === undefined) {
     manualOverride = undefined
+    probeCache = undefined
     return
   }
   const resolved = resolveUserProvided(raw)
   manualOverride = resolved
+  probeCache = undefined
 }
 
 /** The active override after validation, or `undefined`. */
@@ -302,6 +324,16 @@ function scanForProfiles(
  */
 export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLocation[] {
   const platform = deps.platform ?? process.platform
+  const env = deps.env ?? process.env
+  const injected = Object.keys(deps).length > 0
+  const cacheKey = injected
+    ? undefined
+    : `${platform}\u0000${manualOverride ?? ''}\u0000${env[PROFILE_ENV] ?? ''}`
+  if (cacheKey !== undefined && probeCache !== undefined && probeCache.key === cacheKey) {
+    // A copy, so a caller sorting or splicing the result cannot corrupt the
+    // shared answer every later call returns.
+    return [...probeCache.profiles]
+  }
   // The Windows-only guard is about the PROBES, not the concept: every branch
   // below that shells out (Get-CimInstance) or walks `C:\Users` is Windows
   // specific, so those are gated individually. Keeping the whole function
@@ -314,7 +346,6 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
   // Doubao client on Linux, and claiming a profile layout we never saw is worse
   // than saying "not supported yet".
   if (platform !== 'win32' && platform !== 'darwin') return []
-  const env = deps.env ?? process.env
   const now = deps.now ?? Date.now
   const out: DoubaoProfileLocation[] = []
   const seen = new Set<string>()
@@ -361,6 +392,7 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
     for (const hit of scanForProfiles(roots, deps.scanBudgetMs ?? 1500, now)) push(hit.dir, hit.source)
   }
 
+  if (cacheKey !== undefined) probeCache = { key: cacheKey, profiles: [...out] }
   return out
 }
 

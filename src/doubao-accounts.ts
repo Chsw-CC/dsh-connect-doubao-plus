@@ -31,8 +31,10 @@ import {
   CORE_AUTH_COOKIE_NAMES,
   loadBrowserCredentials,
   sealAccountSecret,
+  sealAccountSecrets,
   setActiveCredentialProvider,
   unsealAccountSecret,
+  unsealAccountSecrets,
   type DoubaoCredentials,
 } from './doubao-auth.ts'
 import { fetchAccountIdentity } from './doubao-upstream.ts'
@@ -223,15 +225,17 @@ function writeRegistry(registry: Registry): { ok: true } | { ok: false; error: s
   }
 }
 
-function sealSession(header: string, pairs: Array<[string, string]>, savedAt: number): string {
-  const payload = JSON.stringify({ header, pairs, savedAt })
-  return sealAccountSecret(Buffer.from(payload, 'utf8')).toString('base64')
-}
-
-function unsealSession(account: StoredAccount): DoubaoCredentials | undefined {
-  if (account.sealed === '') return undefined
+/**
+ * Turn an opened blob into a usable session, or `undefined` when it is not one.
+ *
+ * Split out of {@link unsealSession} so the batched path below can apply exactly
+ * the same validation to a plaintext it did not unseal itself. Keeping one
+ * decoder is what stops "opened but incomplete" from meaning two different
+ * things on the single and batched paths.
+ */
+function decodeSession(plaintext: Buffer): DoubaoCredentials | undefined {
   try {
-    const parsed = JSON.parse(unsealAccountSecret(Buffer.from(account.sealed, 'base64')).toString('utf8')) as {
+    const parsed = JSON.parse(plaintext.toString('utf8')) as {
       header?: unknown
       pairs?: unknown
     }
@@ -239,6 +243,15 @@ function unsealSession(account: StoredAccount): DoubaoCredentials | undefined {
     const pairs = new Map(parsed.pairs)
     if (CORE_AUTH_COOKIE_NAMES.some((name) => !pairs.get(name))) return undefined
     return { ok: true, header: parsed.header, pairs }
+  } catch {
+    return undefined
+  }
+}
+
+function unsealSession(account: StoredAccount): DoubaoCredentials | undefined {
+  if (account.sealed === '') return undefined
+  try {
+    return decodeSession(unsealAccountSecret(Buffer.from(account.sealed, 'base64')))
   } catch {
     return undefined
   }
@@ -270,6 +283,58 @@ function credentialsFor(account: StoredAccount, force = false): DoubaoCredential
     credentials,
   })
   return credentials
+}
+
+function isFresh(accountId: string): boolean {
+  const cached = credentialCache.get(accountId)
+  return cached !== undefined && Date.now() - cached.at < cached.ttlMs
+}
+
+/**
+ * Fill the credential cache for several accounts with ONE unseal.
+ *
+ * `credentialsFor` already caches per account, so a steady state costs nothing.
+ * The cost this removes is the cold one: the first turn after a restart, an
+ * export, or the accounts panel's 「刷新额度」 used to open every pool member
+ * with its own PowerShell child, and on Windows each of those blocks the event
+ * loop for the whole spawn. Reading a roster is a loop over accounts by nature,
+ * so it should be one process, not one per account.
+ *
+ * Only accounts whose cache entry has expired are opened, so calling this before
+ * every roster read stays free — and a blob that does not open is cached as the
+ * same failure `credentialsFor` would have produced, TTL included.
+ */
+function warmCredentials(accounts: readonly StoredAccount[], force = false): void {
+  const pending = accounts.filter((account) => account.sealed !== '' && (force || !isFresh(account.id)))
+  if (pending.length === 0) return
+  const opened = unsealAccountSecrets(pending.map((account) => Buffer.from(account.sealed, 'base64')))
+  pending.forEach((account, index) => {
+    const plaintext = opened[index]
+    const credentials = plaintext === undefined
+      ? undefined
+      : decodeSession(plaintext)
+    const value = credentials ?? failure(
+      `账号「${accountLabel(account)}」的登录已失效，请在豆包卡片里重新登录，或切换到其他账号。`,
+    )
+    credentialCache.set(account.id, {
+      at: Date.now(),
+      ttlMs: value.ok ? CREDENTIAL_TTL_MS : FAILURE_TTL_MS,
+      credentials: value,
+    })
+  })
+}
+
+/**
+ * Warm the cache for every signed-in account.
+ *
+ * Exported for the accounts panel, whose 「刷新额度」 walks the whole list: doing
+ * the unseal up front turns N blocking child processes into one, and the loop
+ * below then reads straight from the cache.
+ */
+export function prefetchAccountCredentials(): void {
+  const read = readRegistry()
+  if (!read.ok || read.registry === undefined) return
+  warmCredentials(read.registry.accounts)
 }
 
 /** Test hook / explicit refresh. */
@@ -373,12 +438,20 @@ export function accountCandidates(): AccountCandidate[] {
       ]
     : (registry.activeAccountId === null ? [] : [registry.activeAccountId])
   const seen = new Set<string>()
-  const candidates: AccountCandidate[] = []
+  const ordered: StoredAccount[] = []
   for (const id of order) {
     if (seen.has(id)) continue
     seen.add(id)
     const account = registry.accounts.find((entry) => entry.id === id)
-    if (account === undefined) continue
+    if (account !== undefined) ordered.push(account)
+  }
+  // One unseal for the roster this turn may use: this runs on the request path,
+  // so a cold pool must not cost one blocking PowerShell spawn per member
+  // before the first token can be written. Only the roster is opened — an
+  // account the user did not put in the pool stays sealed in memory as before.
+  warmCredentials(ordered)
+  const candidates: AccountCandidate[] = []
+  for (const account of ordered) {
     const credentials = credentialsFor(account)
     if (!credentials.ok) continue
     candidates.push({ id: account.id, label: account.label, credentials })
@@ -388,6 +461,44 @@ export function accountCandidates(): AccountCandidate[] {
 
 function nextLabel(registry: Registry): string {
   return `豆包账号 ${registry.accounts.length + 1}`
+}
+
+/** A seal still to be applied, so a bulk import can pay for one helper process. */
+interface PendingSeal {
+  account: StoredAccount
+  plaintext: Buffer
+}
+
+/**
+ * Record a session on an account, sealing it now or deferring it.
+ *
+ * Deferring exists for bulk import: sealing inline would spawn one PowerShell
+ * child per imported account, and the caller already knows it is about to seal
+ * all of them. Assignment order is preserved, so two entries that land on the
+ * same row still end up with the last one's session.
+ */
+function applySeal(
+  account: StoredAccount,
+  header: string,
+  pairs: Array<[string, string]>,
+  savedAt: number,
+  pending: PendingSeal[] | undefined,
+): void {
+  const plaintext = Buffer.from(JSON.stringify({ header, pairs, savedAt }), 'utf8')
+  if (pending !== undefined) {
+    pending.push({ account, plaintext })
+    return
+  }
+  account.sealed = sealAccountSecret(plaintext).toString('base64')
+}
+
+/** Seal every deferred session in one pass. Throws if any seal fails. */
+function sealPending(pending: PendingSeal[]): void {
+  if (pending.length === 0) return
+  const sealed = sealAccountSecrets(pending.map((entry) => entry.plaintext))
+  pending.forEach((entry, index) => {
+    entry.account.sealed = sealed[index]?.toString('base64') ?? ''
+  })
 }
 
 function mergeAccount(
@@ -400,6 +511,7 @@ function mergeAccount(
     nickname: string | null
     source: AccountSource
   },
+  pending?: PendingSeal[],
 ): { account: StoredAccount; created: boolean } {
   let existing = input.userId === null
     ? undefined
@@ -408,9 +520,13 @@ function mergeAccount(
     // Identity was unavailable (offline sign-in). The header is the only
     // remaining stable key: matching it prevents every re-scan from becoming a
     // duplicate row just because the identity endpoint timed out.
+    //
+    // Read through the cache, not `unsealSession` directly: this comparison
+    // walks every row, and a direct unseal would open each one with its own
+    // blocking child process even when the session was already loaded.
     existing = registry.accounts.find((account) => {
-      const credentials = unsealSession(account)
-      return credentials !== undefined && credentials.header === input.header
+      const credentials = credentialsFor(account)
+      return credentials.ok && credentials.header === input.header
     })
   }
   if (existing === undefined && input.userId !== null) {
@@ -423,7 +539,7 @@ function mergeAccount(
   }
   const savedAt = Date.now()
   if (existing !== undefined) {
-    existing.sealed = sealSession(input.header, input.pairs, savedAt)
+    applySeal(existing, input.header, input.pairs, savedAt, pending)
     existing.savedAt = savedAt
     existing.userId = input.userId
     if (input.nickname !== null) existing.nickname = input.nickname
@@ -437,9 +553,10 @@ function mergeAccount(
     nickname: input.nickname,
     createdAt: savedAt,
     source: input.source,
-    sealed: sealSession(input.header, input.pairs, savedAt),
+    sealed: '',
     savedAt,
   }
+  applySeal(account, input.header, input.pairs, savedAt, pending)
   registry.accounts.push(account)
   return { account, created: true }
 }
@@ -644,31 +761,27 @@ export function exportAccounts(): { backup: AccountBackup; skipped: number } {
   }
   if (!read.ok || read.registry === undefined) return { backup, skipped: 0 }
   let skipped = 0
+  // One unseal for the list, and nothing at all for accounts a recent turn
+  // already opened — an export used to re-spawn a child per row regardless.
+  warmCredentials(read.registry.accounts)
   for (const account of read.registry.accounts) {
     if (account.sealed === '') {
       skipped += 1
       continue
     }
-    try {
-      const parsed = JSON.parse(unsealAccountSecret(Buffer.from(account.sealed, 'base64')).toString('utf8')) as {
-        header?: unknown
-        pairs?: unknown
-      }
-      if (typeof parsed.header !== 'string' || !isPairArray(parsed.pairs)) {
-        skipped += 1
-        continue
-      }
-      backup.accounts.push({
-        label: account.label,
-        header: parsed.header,
-        pairs: parsed.pairs,
-        savedAt: account.savedAt,
-        userId: account.userId,
-        nickname: account.nickname,
-      })
-    } catch {
+    const credentials = credentialsFor(account)
+    if (!credentials.ok) {
       skipped += 1
+      continue
     }
+    backup.accounts.push({
+      label: account.label,
+      header: credentials.header,
+      pairs: [...credentials.pairs.entries()],
+      savedAt: account.savedAt,
+      userId: account.userId,
+      nickname: account.nickname,
+    })
   }
   return { backup, skipped }
 }
@@ -723,6 +836,9 @@ export async function importAccounts(input: unknown): Promise<ImportResult> {
   let added = 0
   let updated = 0
   const failed: Array<{ label: string; reason: string }> = []
+  // Every verified session is sealed together at the end: importing a backup of
+  // ten accounts should cost one DPAPI helper, not ten blocking spawns.
+  const pending: PendingSeal[] = []
 
   for (const entry of backup.accounts) {
     const pairs = new Map(entry.pairs)
@@ -746,9 +862,20 @@ export async function importAccounts(input: unknown): Promise<ImportResult> {
       userId: identity.userId,
       nickname: identity.nickname ?? entry.nickname,
       source: 'import',
-    })
+    }, pending)
     if (merged.created) added += 1
     else updated += 1
+  }
+
+  // Seal before choosing the active row: a deferred seal leaves `sealed` empty,
+  // so picking "the first signed-in account" first would see every imported row
+  // as signed out.
+  try {
+    sealPending(pending)
+  } catch (error: unknown) {
+    // Nothing has been written yet, so a failed seal leaves the registry exactly
+    // as it was — better than persisting rows whose session is unreadable.
+    return { ok: false, added: 0, updated: 0, failed, error: `登录态加密失败：${(error as Error).message}` }
   }
 
   if (registry.activeAccountId === null) {

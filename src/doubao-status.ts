@@ -33,6 +33,7 @@ import {
   invalidateAccountCredentialCache,
   listAccounts,
   loadAccountCredentials,
+  prefetchAccountCredentials,
   registerLoggedInAccount,
   removeAccount,
   renameAccount,
@@ -887,6 +888,10 @@ export function registerDoubaoAccountsRoute(
       try {
         if (action === 'refresh') {
           const list = listAccounts()
+          // Open every session in one pass before walking the list: each
+          // `loadAccountCredentials` below would otherwise start its own
+          // blocking DPAPI child on Windows.
+          prefetchAccountCredentials()
           for (const account of list.accounts) {
             if (!account.signedIn) continue
             const credentials = loadAccountCredentials(account.id)
