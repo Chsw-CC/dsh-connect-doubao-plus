@@ -70,12 +70,18 @@ describe('risk circuit strikes', () => {
   })
 
   it('clears both the cooldown and the strike count once a human fixed it', () => {
-    writeFileSync(statePath, JSON.stringify({ until: 0, strikes: 3 }), 'utf8')
-    expect(riskCircuitRemainingMs()).toBe(0)
+    // A LEGACY global record (no `accounts`) still reads as a cooldown, which is
+    // what an upgraded install keeps honouring until the record is rewritten.
+    writeFileSync(statePath, JSON.stringify({ until: Date.now() + 60_000, strikes: 3 }), 'utf8')
+    expect(riskCircuitRemainingMs()).toBeGreaterThan(0)
     clearRiskCircuit()
-    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { until?: number; strikes?: number }
-    expect(state.until).toBe(0)
-    expect(state.strikes).toBe(0)
+    // `--resume` means "a human dealt with the challenge", so no account may stay
+    // cooling afterwards -- asserting the top-level fields would pin the OLD file
+    // shape rather than the behaviour.
+    expect(riskCircuitRemainingMs()).toBe(0)
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts?: Record<string, { until?: number }> }
+    const cooling = Object.values(state.accounts ?? {}).filter(entry => (entry.until ?? 0) > 0)
+    expect(cooling).toEqual([])
   })
 
   it('keeps a live cooldown readable and clears it on demand', () => {

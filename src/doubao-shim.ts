@@ -1622,25 +1622,40 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     return timingSafeEqual(a, b)
   }
 
-  /** Read a size-capped request body. Rejects over-limit and wrong content types. */
+  /**
+   * Read a size-capped request body. Rejects over-limit and wrong content types.
+   *
+   * An over-limit body RESOLVES ONCE with `undefined` but does not destroy the
+   * socket: the caller still has to write the 413, and destroying the request
+   * first left it writing into a dead connection, so the client saw a bare
+   * `fetch failed` instead of a status it could report. Buffering stops at the
+   * ceiling and the rest of the body is drained, so an oversized upload costs
+   * no memory beyond the cap and still gets an answer.
+   */
   function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
     return new Promise((resolve) => {
       const chunks: Buffer[] = []
       let size = 0
-      let aborted = false
+      let tooLarge = false
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        resolve(tooLarge ? undefined : Buffer.concat(chunks))
+      }
       req.on('data', (chunk: Buffer) => {
-        if (aborted) return
         size += chunk.length
         if (size > MAX_BODY_BYTES) {
-          aborted = true
-          resolve(undefined)
-          req.destroy()
+          // Over the cap: keep the socket for the 413, stop paying for bytes.
+          tooLarge = true
+          chunks.length = 0
           return
         }
-        chunks.push(chunk)
+        if (!tooLarge) chunks.push(chunk)
       })
-      req.on('end', () => { if (!aborted) resolve(Buffer.concat(chunks)) })
-      req.on('error', () => { if (!aborted) resolve(undefined) })
+      req.on('end', finish)
+      req.on('error', finish)
+      req.on('close', finish)
     })
   }
 

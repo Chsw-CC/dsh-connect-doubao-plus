@@ -1,15 +1,20 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
-import { streamChat } from '../src/doubao-upstream.ts'
+import { describeDoubaoFailure, streamChat } from '../src/doubao-upstream.ts'
 
 const credentials: DoubaoCredentials = {
   ok: true,
   header: 'sessionid=test',
   pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'test-value'])),
 }
+
+/** Must match `accountCircuitKey` in doubao-upstream.ts. */
+const circuitKeyOf = (sessionId: string): string =>
+  createHash('sha256').update(sessionId).digest('hex').slice(0, 16)
 
 function frame(event: string, data: unknown): string {
   return `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -82,9 +87,71 @@ describe('direct-Node request controls', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Simulate expiry, then a healthy turn is allowed and clears the circuit.
-    writeFileSync(statePath, JSON.stringify({ until: Date.now() - 1 }), 'utf8')
+    // The record is account-scoped, so it is keyed like the breaker writes it.
+    // Far enough in the past to beat the 5 s state mirror; `-1` would still read
+    // the cached OPEN record and block the turn.
+    writeFileSync(statePath, JSON.stringify({ accounts: { [circuitKeyOf('test-value')]: { until: Date.now() - 10_000 } } }), 'utf8')
     vi.stubGlobal('fetch', vi.fn(async () => successResponse()))
     const result = await streamChat('third', { credentials })
     expect(result.text).toBe('ok')
+  })
+
+  it('still honours a LEGACY global circuit record from an older install', async () => {
+    // Upgrading must not silently forget a cooldown the previous version opened.
+    writeFileSync(statePath, JSON.stringify({ until: Date.now() + 60_000, strikes: 2 }), 'utf8')
+    const fetchMock = vi.fn(async () => successResponse())
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(streamChat('hi', { credentials })).rejects.toMatchObject({
+      code: 710022004,
+      message: expect.stringContaining('没有向上游发送请求'),
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('records a cooldown against the account, not the whole install', async () => {
+    process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '10000'
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'rate limit', extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } } }),
+      { status: 200 },
+    )))
+    await expect(streamChat('first', { credentials })).rejects.toMatchObject({ code: 710022004 })
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      accounts?: Record<string, { until?: number; strikes?: number }>
+      until?: number
+    }
+    const entry = state.accounts?.[circuitKeyOf('test-value')]
+    expect(entry?.strikes).toBe(1)
+    expect(entry?.until).toBeGreaterThan(Date.now())
+    // The scoped record is what stops one account's slider from cooling the rest.
+    expect(state.until).toBeUndefined()
+  })
+})
+describe('710022004 has two shapes and they need different advice', () => {
+  const slider = frame('STREAM_ERROR', {
+    error_code: 710022004,
+    error_msg: 'rate limit',
+    extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } },
+  })
+  const bare = frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'rate limit' })
+
+  it('sends a GRADED slider to human verification', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(slider, { status: 200 })))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: 710022004, rateLimited: true })
+    // The one thing that helps here is a human clearing the challenge.
+    expect(describeDoubaoFailure(error)).toContain('滑块')
+    expect(describeDoubaoFailure(error)).toContain('--verify')
+  })
+
+  it('does NOT send a bare throttle to the slider', async () => {
+    // Measured 2026-12-08: a nearly-spent quota answers 710022004 with no
+    // decision block. Advising a CAPTCHA here is a dead end -- the server never
+    // asked for one, and retrying into it is what makes a challenge stricter.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(bare, { status: 200 })))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ code: 710022004, rateLimited: false })
+    const text = describeDoubaoFailure(error)
+    expect(text).toContain('上游限流')
+    expect(text).not.toContain('--verify')
   })
 })
