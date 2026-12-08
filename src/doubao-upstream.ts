@@ -2029,10 +2029,12 @@ export async function streamChat(
       if (delta) emittedText = true
       options.callbacks?.onText?.(delta, source)
     },
-    // Forwarded, or the deep-think deltas die here: consumeStream emits them
-    // through this wrapper, so omitting the field silently swallowed every
-    // reasoning delta and `reasoning_content` was always empty.
-    onThinking: (delta) => options.callbacks?.onThinking?.(delta),
+    // Reasoning is visible output too. A fallback after it would repeat the
+    // thought process even when no answer prose happened to arrive first.
+    onThinking: (delta) => {
+      if (delta) emittedText = true
+      options.callbacks?.onThinking?.(delta)
+    },
     onEvent: (event) => options.callbacks?.onEvent?.(event),
     // Forwarded like onThinking: without it the ids die in this wrapper and
     // the shim can never address a stop at the active turn.
@@ -2856,14 +2858,18 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
         const priorThinking = reasoningParts.join('')
         const growth = joinedAccThinking === '' ? '' : thinkingSnapshotDelta(priorThinking, joinedAccThinking)
         if (joinedAccThinking === '' || !priorThinking.startsWith(joinedAccThinking)) {
-          if (growth !== '') relayThinking(growth)
+          // An agent_err_real_answer notify is an error envelope, not a reply.
+          // Keep its placeholder prose/reasoning out of the client so the
+          // plain-chat fallback remains invisible instead of showing two turns.
+          if (growth !== '' && taskAgentError === undefined) relayThinking(growth)
         }
         for (const piece of acc.answer) {
           if (!piece) continue
           notifyTexts.push(piece)
-          // Emitted live: this frame carries the OPENING of the reply, and the
-          // chunk patches that follow are deltas appended after it.
-          if (callbacks?.onText) callbacks.onText(piece, 'notify')
+          // Emitted live for real replies only. The task-runtime placeholder is
+          // still retained locally for diagnostics, but must never mark this
+          // attempt as user-visible or reach the OpenAI stream.
+          if (taskAgentError === undefined && callbacks?.onText) callbacks.onText(piece, 'notify')
         }
       }
       return

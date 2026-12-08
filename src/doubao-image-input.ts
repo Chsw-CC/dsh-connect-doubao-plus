@@ -12,15 +12,25 @@
  *
  * @module dsh-connect-doubao-plus/image-input
  */
-import { uploadImageViaPage } from './doubao-browser-relay.ts'
+import { uploadImagesViaPage } from './doubao-browser-relay.ts'
 import { browserRelayAvailable } from './doubao-browser-relay.ts'
 import type { DoubaoImageAttachment } from './doubao-upstream.ts'
 
 /** Hard cap per image, matching what the official composer accepts. */
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 /** How many images one turn may carry; the composer attaches at most this many. */
 export const MAX_IMAGES_PER_TURN = 6
+
+/**
+ * Largest inbound JSON body the shim may accept without rejecting a declared
+ * multimodal turn before its decoder runs. Base64 needs 4 * ceil(bytes / 3)
+ * characters per image; the extra 4 MiB preserves the existing text allowance
+ * and 64 KiB covers data-URL headers and JSON framing.
+ */
+export const MAX_INBOUND_BODY_BYTES = 4 * 1024 * 1024
+  + MAX_IMAGES_PER_TURN * 4 * Math.ceil(MAX_IMAGE_BYTES / 3)
+  + 64 * 1024
 
 /** One image decoded out of an inbound content part. */
 export interface InboundImage {
@@ -143,13 +153,20 @@ export const IMAGE_UPLOAD_UNAVAILABLE = '图片输入需要官方浏览器通道
  * concurrent drops would race for it. The relay already funnels turns the same
  * way, and an upload is far cheaper than a turn.
  */
-export async function uploadInboundImages(images: readonly InboundImage[]): Promise<DoubaoImageAttachment[]> {
+export async function uploadInboundImages(
+  images: readonly InboundImage[],
+  options: { signal?: AbortSignal } = {},
+): Promise<DoubaoImageAttachment[]> {
   if (images.length === 0) return []
   if (!browserRelayAvailable()) throw new Error(IMAGE_UPLOAD_UNAVAILABLE)
-  const attachments: DoubaoImageAttachment[] = []
-  for (const image of images) {
-    const upload = await uploadImageViaPage(image.bytes, image.format)
-    attachments.push({ uri: upload.uri, name: `image.${image.format}`, format: image.format })
-  }
-  return attachments
+  // One queue item for the WHOLE turn: another request cannot take the composer
+  // between two of these images, and cancellation skips every remaining upload.
+  const uploaded = await uploadImagesViaPage(
+    images.map(image => ({ bytes: image.bytes, extension: image.format })),
+    options,
+  )
+  return uploaded.map((upload, index) => {
+    const image = images[index] as InboundImage
+    return { uri: upload.uri, name: `image.${image.format}`, format: image.format }
+  })
 }

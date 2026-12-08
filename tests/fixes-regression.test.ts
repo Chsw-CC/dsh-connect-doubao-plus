@@ -71,6 +71,7 @@ let tempDirs: string[] = []
 let shims: Array<{ close: () => Promise<void> }> = []
 
 beforeEach(() => {
+  process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
   invalidateDiscovery()
   invalidateQuotaCache()
 })
@@ -79,6 +80,7 @@ afterEach(async () => {
   vi.unstubAllGlobals()
   setProfileOverride(undefined)
   delete process.env.DSH_DOUBAO_DEEP_THINK
+  delete process.env.DSH_DOUBAO_MIN_INTERVAL_MS
   for (const shim of shims.splice(0)) {
     await shim.close()
   }
@@ -114,6 +116,64 @@ describe('DSH workspace tool routing', () => {
     // onto the tools this request declared, so the turn must reach upstream.
     expect(response.status).not.toBe(422)
     expect(chatCalls).toBe(1)
+  })
+})
+
+describe('task-runtime fallback', () => {
+  it('suppresses the error placeholder and emits only the plain-chat answer', async () => {
+    process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
+    const seen: string[] = []
+    const chatBodies: Array<Record<string, any>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/tool_local/msg/ack')) {
+        return new Response(JSON.stringify({ status_code: 710010702 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/chat/completion')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>
+        chatBodies.push(body)
+        if (chatBodies.length === 1) {
+          return sseResponse([
+            frame('STREAM_MSG_NOTIFY', {
+              message: { message_id: 'task-error' },
+              content: {
+                ext: { expose_reason: 'agent_err_real_answer' },
+                content_block: [{
+                  block_type: 10000,
+                  block_id: 'task-placeholder',
+                  content: { text_block: { text: '任务运行不可用' } },
+                }],
+              },
+            }),
+            frame('SSE_REPLY_END', {}),
+          ])
+        }
+        return sseResponse([
+          frame('STREAM_CHUNK', {
+            block_type: 10000,
+            block_id: 'plain-answer',
+            content: { text_block: { text: '真正回答' } },
+          }),
+          frame('SSE_REPLY_END', {}),
+        ])
+      }
+      throw new Error(`unexpected fetch url: ${url}`)
+    }))
+
+    const result = await streamChat('执行任务', {
+      credentials,
+      modelKey: '0',
+      taskMode: true,
+      callbacks: { onText: (delta) => seen.push(delta) },
+    })
+
+    expect(result.text).toBe('真正回答')
+    expect(seen).toEqual(['真正回答'])
+    expect(chatBodies).toHaveLength(2)
+    expect(chatBodies[1]?.option?.general_task_param).toEqual({ server_do_compare: true })
   })
 })
 
