@@ -101,7 +101,12 @@ describe('login & DPAPI credential fixes', () => {
       expect(failed.ok).toBe(false)
       expect(failed.reason).toContain('uid_tt')
     },
-    20_000,
+    // Sealing goes through a synchronous PowerShell DPAPI call, and a cold
+    // GitHub Windows runner pays ~20 s for each one (Add-Type + JIT, plus the
+    // P/Invoke fallback when ProtectedData cannot load). This case makes five
+    // calls, so the old 20 s budget killed it mid-spawn rather than on a wrong
+    // result. Assertions are unchanged; only the budget now matches the cost.
+    180_000,
   )
 
   it('includes per-user LOCALAPPDATA Chrome/Edge install paths in browserCandidates', () => {
