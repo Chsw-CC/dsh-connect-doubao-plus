@@ -6,7 +6,8 @@
  * turn outright and left the healthy member idle, because the retry only
  * rotated on spent quota.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -27,6 +28,10 @@ import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
  * leaves the test.
  */
 const realFetch = globalThis.fetch
+
+/** Must match `accountCircuitKey` in doubao-upstream.ts. */
+const circuitKeyOf = (sessionId: string): string =>
+  createHash('sha256').update(sessionId).digest('hex').slice(0, 16)
 
 const SESSION_A = new Map<string, string>([
   ['sessionid', 'a-session'],
@@ -356,5 +361,38 @@ describe('a pool of one', () => {
 
     // A completed turn is proof the account works.
     expect(isAccountCooling(id)).toBe(false)
+  })
+})
+describe('risk cooldown scope', () => {
+  it('serves the next turn from a healthy account while another is cooling', async () => {
+    // The breaker used to be ONE global record, so a slider on A answered
+    // RISK_CHALLENGE for the whole pool without sending a single request --
+    // the exact thing the pool exists to avoid. Scoped per account, B serves.
+    const pool = await registerPool()
+    expect(setActiveAccount(pool.first).ok).toBe(true)
+    writeFileSync(
+      join(home, 'circuit.json'),
+      JSON.stringify({ accounts: { [circuitKeyOf('a-session')]: { until: Date.now() + 5 * 60_000, strikes: 1 } } }),
+      'utf8',
+    )
+    const seen: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/quota/')) {
+        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), { status: 200 })
+      }
+      const who = accountOf(init)
+      seen.push(who)
+      return answer(`from-${who}`)
+    }))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    const body = await res.text()
+
+    expect(seen).toEqual(['b'])
+    expect(body).toContain('from-b')
+    expect(body).not.toContain('RISK_CHALLENGE')
   })
 })

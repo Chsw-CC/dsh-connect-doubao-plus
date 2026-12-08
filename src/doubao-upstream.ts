@@ -18,7 +18,7 @@
  * Frames are three lines — `id:`, `event:`, `data:` — followed by a blank
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
@@ -1862,9 +1862,9 @@ function riskStatePath(): string {
  */
 const RISK_STATE_TTL_MS = 5_000
 /** Keyed by PATH as well: the mirror must never answer for another file. */
-let riskStateMirror: { path: string; at: number; state: RiskCircuitState | undefined } | undefined
+let riskStateMirror: { path: string; at: number; state: ScopedRiskState | undefined } | undefined
 
-function readRiskState(): RiskCircuitState | undefined {
+function readRiskState(): ScopedRiskState | undefined {
   const path = riskStatePath()
   const now = Date.now()
   if (
@@ -1872,18 +1872,27 @@ function readRiskState(): RiskCircuitState | undefined {
     && riskStateMirror.path === path
     && now - riskStateMirror.at < RISK_STATE_TTL_MS
   ) {
-    const cachedUntil = riskStateMirror.state?.until
+    // ANY still-open entry keeps the mirror unusable: with account-scoped
+    // records the top-level `until` is absent, so checking it alone cached an
+    // OPEN scoped state and made a cleared cooldown look live until the TTL
+    // lapsed.
+    const cachedUntil = riskStateMirror.state === undefined
+      ? 0
+      : Math.max(
+        riskStateMirror.state.until ?? 0,
+        ...Object.values(riskStateMirror.state.accounts ?? {}).map(entry => entry.until ?? 0),
+      )
     // A cached CLOSED circuit is safe to trust for the whole TTL: it can only
     // turn OPEN by a write this process performs (which updates the mirror) or
     // by another host (whose cooldown this process may honour a few seconds
     // late, which is harmless). A cached OPEN circuit is re-read instead --
     // blocking a turn on a cooldown a human has already cleared is the worse
     // error, and blocked turns are the rare case anyway.
-    if (!(typeof cachedUntil === 'number' && cachedUntil > now)) return riskStateMirror.state
+    if (cachedUntil <= now) return riskStateMirror.state
   }
-  let state: RiskCircuitState | undefined
+  let state: ScopedRiskState | undefined
   try {
-    state = JSON.parse(readFileSync(path, 'utf8')) as RiskCircuitState
+    state = JSON.parse(readFileSync(path, 'utf8')) as ScopedRiskState
   } catch {
     state = undefined
   }
@@ -1891,20 +1900,64 @@ function readRiskState(): RiskCircuitState | undefined {
   return state
 }
 
-function writeRiskState(state: RiskCircuitState): void {
+function writeRiskState(state: ScopedRiskState): void {
   const path = riskStatePath()
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(state), 'utf8')
   riskStateMirror = { path, at: Date.now(), state }
 }
 
-function remainingRiskCooldown(): number {
-  const until = readRiskState()?.until
+/**
+ * Per-account circuit state.
+ *
+ * The breaker used to be ONE global file, which defeated the account rotation it
+ * was meant to support: measured 2026-12-08, a slider on account A left a
+ * two-account pool sending ZERO requests on the next turn and answering
+ * RISK_CHALLENGE even though B was healthy — the pool existed precisely so that
+ * a challenge on one account could be routed around. A global cooldown turns a
+ * per-account penalty into a whole-plugin outage.
+ *
+ * Accounts are keyed by a hash of the session cookie, never the cookie itself:
+ * the file is local, but a credential belongs in the sealed store, not in a
+ * cooldown record.
+ */
+function accountCircuitKey(credentials: DoubaoCredentials | undefined): string {
+  if (credentials === undefined || !credentials.ok) return 'anonymous'
+  const identity = credentials.pairs.get('sessionid') ?? credentials.header
+  return createHash('sha256').update(identity).digest('hex').slice(0, 16)
+}
+
+/**
+ * Cooldown state, keyed by account.
+ *
+ * A legacy global record (no `accounts`) is still honoured: an upgrade must not
+ * silently drop a cooldown the running install opened a minute ago. It is read
+ * as the state for EVERY account, and the first write replaces it with the
+ * scoped shape.
+ */
+interface ScopedRiskState {
+  accounts?: Record<string, RiskCircuitState>
+  until?: number
+  strikes?: number
+  updatedAt?: string
+}
+
+function riskStateFor(state: ScopedRiskState | undefined, key: string): RiskCircuitState | undefined {
+  if (state === undefined) return undefined
+  const scoped = state.accounts?.[key]
+  if (scoped !== undefined) return scoped
+  // Legacy global record: applies to everyone until it is rewritten scoped.
+  if (state.accounts === undefined && typeof state.until === 'number') return state
+  return undefined
+}
+
+function remainingRiskCooldown(credentials?: DoubaoCredentials): number {
+  const until = riskStateFor(readRiskState() as ScopedRiskState | undefined, accountCircuitKey(credentials))?.until
   return typeof until === 'number' ? Math.max(0, until - Date.now()) : 0
 }
 
-function enforceRiskCircuit(): void {
-  const remaining = remainingRiskCooldown()
+function enforceRiskCircuit(credentials?: DoubaoCredentials): void {
+  const remaining = remainingRiskCooldown(credentials)
   if (remaining <= 0) return
   const minutes = Math.max(1, Math.ceil(remaining / 60_000))
   process.stderr.write(`[circuit] blocked; ${minutes}m remaining\n`)
@@ -1919,7 +1972,7 @@ function enforceRiskCircuit(): void {
 /** Cooldown ladder, in ms, indexed by consecutive strike count - 1. */
 const RISK_COOLDOWN_LADDER_MS: readonly number[] = [5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60 * 1000]
 
-function openRiskCircuit(error: unknown): void {
+function openRiskCircuit(error: unknown, credentials?: DoubaoCredentials): void {
   // Only a GRADED slider opens the breaker. A bare 710022004 is upstream
   // throttling, which usually clears in seconds -- halting for minutes over it
   // turned a small jitter into an outage.
@@ -1929,14 +1982,20 @@ function openRiskCircuit(error: unknown): void {
   // A cooldown of 0 is the documented breaker-off switch. Honour it without
   // counting a strike, so switching the breaker back on starts from rung one.
   if (envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS) <= 0) return
-  const previous = readRiskState()
+  const key = accountCircuitKey(credentials)
+  const root = (readRiskState() ?? {}) as ScopedRiskState
+  const previous = riskStateFor(root, key)
   const strikes = Math.max(0, Math.floor(previous?.strikes ?? 0)) + 1
   const rung = Math.min(strikes, RISK_COOLDOWN_LADDER_MS.length) - 1
   const cooldownMs = overridden
     ? envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
     : RISK_COOLDOWN_LADDER_MS[rung] ?? DEFAULT_RISK_COOLDOWN_MS
   const until = Date.now() + cooldownMs
-  writeRiskState({ until, updatedAt: new Date().toISOString(), strikes })
+  // One account's challenge cooldowns THAT account only. Copying the other
+  // entries also migrates a legacy global record on the first write.
+  const accounts: Record<string, RiskCircuitState> = { ...(root.accounts ?? {}) }
+  accounts[key] = { until, strikes }
+  writeRiskState({ accounts, updatedAt: new Date().toISOString() })
   process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004 (strike ${String(strikes)})\n`)
 }
 
@@ -1945,14 +2004,34 @@ export function riskCircuitRemainingMs(): number {
   return remainingRiskCooldown()
 }
 
-/** Clear the local cooldown once a human has cleared the challenge upstream. */
-export function clearRiskCircuit(): void {
-  const state = readRiskState()
-  if ((state?.until ?? 0) <= 0 && (state?.strikes ?? 0) <= 0) return
-  // A human clearing the challenge proves the account is fine again, so this
-  // also resets the ladder -- otherwise a verified turn would still be followed
-  // by the next rung of a cooldown nobody can now justify.
-  writeRiskState({ until: 0, updatedAt: new Date().toISOString(), strikes: 0 })
+/**
+ * Clear the local cooldown.
+ *
+ * With `credentials` only THAT account is cleared — a successful turn on B is
+ * not proof that A's slider is gone, and clearing everything would let the very
+ * next request walk back into the challenge. Without it every account is
+ * cleared, which is what `--resume` means: a human says the challenge is dealt
+ * with.
+ *
+ * Clearing also resets the ladder: a verified turn would otherwise still be
+ * followed by the next rung of a cooldown nobody can justify.
+ */
+export function clearRiskCircuit(credentials?: DoubaoCredentials): void {
+  const root = (readRiskState() ?? {}) as ScopedRiskState
+  const key = accountCircuitKey(credentials)
+  if (credentials === undefined) {
+    const anyOpen = root.accounts === undefined
+      ? (root.until ?? 0) > 0 || (root.strikes ?? 0) > 0
+      : Object.values(root.accounts).some(entry => (entry.until ?? 0) > 0 || (entry.strikes ?? 0) > 0)
+    if (!anyOpen) return
+    writeRiskState({ accounts: {}, updatedAt: new Date().toISOString() })
+    return
+  }
+  const current = riskStateFor(root, key)
+  if ((current?.until ?? 0) <= 0 && (current?.strikes ?? 0) <= 0) return
+  const accounts: Record<string, RiskCircuitState> = { ...(root.accounts ?? {}) }
+  accounts[key] = { until: 0, strikes: 0 }
+  writeRiskState({ accounts, updatedAt: new Date().toISOString() })
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1974,23 +2053,29 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-async function runNodeCall<T>(call: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function runNodeCall<T>(
+  call: () => Promise<T>,
+  signal?: AbortSignal,
+  credentials?: DoubaoCredentials,
+): Promise<T> {
   const execute = async (): Promise<T> => {
-    enforceRiskCircuit()
+    // Account-scoped: a cooldown on A must not stop B from serving this turn.
+    enforceRiskCircuit(credentials)
     const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_NODE_INTERVAL_MS)
     const waitMs = Math.max(0, lastNodeAttemptAt + interval - Date.now())
     if (waitMs > 0) {
       process.stderr.write(`[throttle] waiting ${waitMs}ms before the next Node request\n`)
       await delay(waitMs, signal)
     }
-    enforceRiskCircuit()
+    enforceRiskCircuit(credentials)
     lastNodeAttemptAt = Date.now()
     try {
       const result = await call()
-      clearRiskCircuit()
+      // Only THIS account is proven working; the others keep their cooldowns.
+      clearRiskCircuit(credentials)
       return result
     } catch (error) {
-      openRiskCircuit(error)
+      openRiskCircuit(error, credentials)
       throw error
     }
   }
@@ -2074,7 +2159,7 @@ export async function streamChat(
       })
     // The page path drives a real browser, so it must run outside the Node
     // request scope; the direct path stays inside it.
-    return forceRelay ? execute() : runNodeCall(execute, options.signal)
+    return forceRelay ? execute() : runNodeCall(execute, options.signal, options.credentials)
   }
 
   /** A failure another egress could plausibly fix, as the planner sees it. */
@@ -2794,13 +2879,29 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           { kind: 'content_blocked' },
         )
       }
-      throw new DoubaoUpstreamError(
-        rateLimited
-          ? '豆包请求触发风控（710022004）。请停止重试并等待风控缓解；如果豆包网页出现人机验证，请完成验证。插件无法绕过风控。'
-          : `Doubao stream error ${code ?? '?'}: ${message}`,
-        code,
-        rateLimited,
-      )
+      if (rateLimited) {
+        throw new DoubaoUpstreamError(
+          '豆包要求滑块人机验证（710022004）。请在官方页面人工完成验证后重试——插件不会也无法绕过。'
+          + '如果随后被本地冷却拦住，完成验证后运行 dsh-connect-doubao-doctor --resume 立即解除。',
+          code,
+          true,
+        )
+      }
+      // 710022004 WITHOUT a decision block. Measured 2026-12-08 on a real
+      // account: this is what a nearly-spent quota returns, and the bare
+      // English "rate limit" used to reach the user with no next step at all.
+      // Sending them to the slider here is the opposite mistake: the server
+      // never asked for one, so completing a challenge cannot help.
+      if (code === CODE_RATE_LIMITED) {
+        throw new DoubaoUpstreamError(
+          '豆包在这个账号上限制了本轮请求（710022004，服务端未给出滑块判定，属于上游限流）。'
+          + '常见原因是额度接近用尽或请求过于频繁，去过滑块并不会改善。'
+          + '请稍等几分钟再试，或换用账号池里的其他账号。',
+          code,
+          false,
+        )
+      }
+      throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code, false)
     }
 
     if (name === 'SSE_ACK') {
