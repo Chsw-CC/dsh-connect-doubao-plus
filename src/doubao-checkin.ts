@@ -356,6 +356,7 @@ function campaignCoolingDown(): boolean {
 async function postCampaign(
   endpoint: string,
   body: Readonly<Record<string, unknown>>,
+  resolvedCredentials?: DoubaoCredentials,
 ): Promise<CampaignReply> {
   // Sealed: refuse before any credential read or network call, so a scheduler
   // tick, a card render and a manual press all become local no-ops.
@@ -366,7 +367,7 @@ async function postCampaign(
     const minutes = Math.max(1, Math.ceil((campaignBlockedUntil - Date.now()) / 60_000))
     return { kind: 'failed', error: `签到接口冷却中，约 ${String(minutes)} 分钟后再试。本次没有发出请求。` }
   }
-  const credentials = loadDoubaoCredentials()
+  const credentials = resolvedCredentials ?? loadDoubaoCredentials()
   if (!credentials.ok) {
     return {
       kind: 'needs_login',
@@ -488,17 +489,36 @@ function rewardOf(daily: RawDaily): { amount: number | null; type: string | null
  * Reads
  * ------------------------------------------------------------------ */
 
-let cached: DoubaoCheckinView | undefined
-/** The Beijing day whose grant we already know landed: a status read stays local. */
-let claimedDay: string | undefined
-/** The read on the wire, shared by every caller that asks meanwhile. */
-let inFlight: Promise<DoubaoCheckinView> | undefined
+/**
+ * Panel state is account-scoped. A single global cache showed A's "已签到" after
+ * an automatic switch to B, and a single settledDay suppressed B's scheduler run.
+ * Session ids are used only as in-memory keys and are never logged or returned.
+ */
+const cachedByAccount = new Map<string, DoubaoCheckinView>()
+const claimedDayByAccount = new Map<string, string>()
+const inFlightByAccount = new Map<string, Promise<DoubaoCheckinView>>()
+const CHECKIN_ACCOUNT_CACHE_LIMIT = 32
 
-/** Forget the cache. Used by the card's claim and by tests. */
+function checkinAccountKey(credentials: DoubaoCredentials): string {
+  if (!credentials.ok) return 'signed-out'
+  return credentials.pairs.get('sessionid')
+    ?? credentials.pairs.get('sessionid_ss')
+    ?? credentials.header
+}
+
+function rememberAccountValue<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size <= CHECKIN_ACCOUNT_CACHE_LIMIT) return
+  const oldest = map.keys().next().value
+  if (oldest !== undefined) map.delete(oldest)
+}
+
+/** Forget the cache. Used by account switching, the card's claim and by tests. */
 export function invalidateCheckinCache(): void {
-  cached = undefined
-  claimedDay = undefined
-  inFlight = undefined
+  cachedByAccount.clear()
+  claimedDayByAccount.clear()
+  inFlightByAccount.clear()
   // The campaign throttle is module state too: leaving it armed would let one
   // refusal strand every later call, which in a test run means the fixtures
   // after the first one silently see a cooldown instead of their own stub.
@@ -531,23 +551,29 @@ function view(
 
 /** Read the panel. Cached for {@link CHECKIN_STATUS_TTL_MS} unless `force`. */
 export async function readDoubaoCheckin(
-  options: { force?: boolean } = {},
+  options: { force?: boolean; credentials?: DoubaoCredentials } = {},
 ): Promise<DoubaoCheckinView> {
   const now = Date.now()
   const day = beijingDayKey(now)
+  const credentials = options.credentials ?? loadDoubaoCredentials()
+  const accountKey = checkinAccountKey(credentials)
+  const cached = cachedByAccount.get(accountKey)
 
   // A grant this process landed itself needs no confirmation for the rest of the
   // day: the server is idempotent, so re-reading could only agree.
-  if (options.force !== true && claimedDay === day && cached !== undefined) return cached
+  if (options.force !== true && claimedDayByAccount.get(accountKey) === day && cached !== undefined) {
+    return cached
+  }
   if (options.force !== true && cached !== undefined && now - cached.fetchedAt < CHECKIN_STATUS_TTL_MS) {
     return cached
   }
-  if (inFlight !== undefined) return inFlight
+  const pending = inFlightByAccount.get(accountKey)
+  if (pending !== undefined) return pending
 
   const run = (async (): Promise<DoubaoCheckinView> => {
     const reply = await postCampaign(CHECKIN_DETAIL_ENDPOINT, {
       campaign_group_code: CHECKIN_CAMPAIGN_GROUP,
-    })
+    }, credentials)
     if (reply.kind === 'sealed') return view('sealed', day, { error: reply.error })
     if (reply.kind === 'needs_login') return view('needs_login', day, { error: reply.error })
     if (reply.kind === 'no_task') return view('no_task', day, { error: reply.error })
@@ -574,16 +600,18 @@ export async function readDoubaoCheckin(
     })
   })()
 
-  inFlight = run
+  inFlightByAccount.set(accountKey, run)
   try {
     const result = await run
-    // Only a SUCCESSFUL read is worth memoising: caching a failure would pin
-    // "needs login" or "no activity" for a minute after the user fixed it, which
-    // is the silent-revert shape this plugin has been bitten by before.
-    if (result.ok) cached = result
+    // Cache only definitive panel reads. Pending/no_task are successful states,
+    // not transport failures; needs_login/failed stay uncached so a repaired
+    // session is visible immediately. The TTL is short enough for a new activity.
+    if (result.ok || result.outcome === 'pending' || result.outcome === 'no_task') {
+      rememberAccountValue(cachedByAccount, accountKey, result)
+    }
     return result
   } finally {
-    if (inFlight === run) inFlight = undefined
+    if (inFlightByAccount.get(accountKey) === run) inFlightByAccount.delete(accountKey)
   }
 }
 
@@ -641,6 +669,7 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
     return view('sealed', day, { error: '签到功能已暂时封存，需要补上 report 步骤后再启用。' })
   }
   const credentials = loadDoubaoCredentials()
+  const accountKey = checkinAccountKey(credentials)
   if (!credentials.ok) {
     return view('needs_login', day, {
       error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
@@ -688,7 +717,7 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
   // written to disk by an earlier refusal in a previous process -- is spent.
   clearCheckinCooldown()
   invalidateCheckinCache()
-  const enriched = await readDoubaoCheckin({ force: true })
+  const enriched = await readDoubaoCheckin({ force: true, credentials })
     .then((fresh) => (fresh.checkedInToday === null ? undefined : fresh))
     .catch(() => undefined)
 
@@ -699,8 +728,8 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
     rewardType: enriched?.rewardType ?? 'quota_grant',
     totalAmount: enriched?.totalAmount ?? null,
   })
-  cached = claimed
-  claimedDay = day
+  rememberAccountValue(cachedByAccount, accountKey, claimed)
+  rememberAccountValue(claimedDayByAccount, accountKey, day)
   return claimed
 }
 
@@ -746,10 +775,11 @@ export function startDoubaoAutoCheckin(deps: {
   const firstTickMs = deps.firstTickMs ?? CHECKIN_FIRST_TICK_MS
   const maxAttempts = deps.maxAttempts ?? CHECKIN_AUTO_MAX_ATTEMPTS
   const retryGapMs = deps.retryGapMs ?? CHECKIN_AUTO_RETRY_GAP_MS
-  let settledDay: string | undefined
+  const settledDayByAccount = new Map<string, string>()
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let attemptsDay: string | undefined
+  let attemptsAccountKey: string | undefined
   let attempts = 0
   let lastAttemptAt = 0
   let lastFailed = false
@@ -758,9 +788,11 @@ export function startDoubaoAutoCheckin(deps: {
     if (stopped) return null
     if (!deps.enabled()) return null
     const day = beijingDayKey()
-    if (settledDay === day) return null
-    if (attemptsDay !== day) {
+    const accountKey = checkinAccountKey(loadDoubaoCredentials())
+    if (settledDayByAccount.get(accountKey) === day) return null
+    if (attemptsDay !== day || attemptsAccountKey !== accountKey) {
       attemptsDay = day
+      attemptsAccountKey = accountKey
       attempts = 0
       lastFailed = false
     }
@@ -797,7 +829,9 @@ export function startDoubaoAutoCheckin(deps: {
     // day's grant, so a later tick may try again -- within the budget above.
     // Everything else is a definite answer for the day.
     lastFailed = result.outcome === 'failed'
-    if (result.outcome !== 'failed') settledDay = day
+    if (result.outcome !== 'failed') {
+      rememberAccountValue(settledDayByAccount, accountKey, day)
+    }
     return result
   }
 

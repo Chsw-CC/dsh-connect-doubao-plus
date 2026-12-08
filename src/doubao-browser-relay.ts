@@ -12,6 +12,7 @@
  * parser still handles every frame afterwards.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 
 import { tmpdir } from 'node:os'
@@ -153,6 +154,8 @@ class Cdp {
   }
 
   close(): void {
+    for (const pending of this.pending.values()) pending.reject(new Error('CDP socket closed'))
+    this.pending.clear()
     this.socket.close()
   }
 }
@@ -160,7 +163,44 @@ class Cdp {
 let browserProcess: ChildProcess | undefined
 let relayQueue: Promise<unknown> = Promise.resolve()
 
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+function abortError(): Error {
+  const error = new Error('The operation was aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted === true) throw abortError()
+}
+
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
+  throwIfAborted(signal)
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', aborted)
+    resolve()
+  }, ms)
+  const aborted = (): void => {
+    clearTimeout(timer)
+    reject(abortError())
+  }
+  signal?.addEventListener('abort', aborted, { once: true })
+})
+
+/** Race an external operation against cancellation and always detach the listener. */
+async function withAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  throwIfAborted(signal)
+  if (signal === undefined) return operation
+  let listener: (() => void) | undefined
+  const cancelled = new Promise<never>((_, reject) => {
+    listener = () => reject(abortError())
+    signal.addEventListener('abort', listener, { once: true })
+  })
+  try {
+    return await Promise.race([operation, cancelled])
+  } finally {
+    if (listener !== undefined) signal.removeEventListener('abort', listener)
+  }
+}
 
 function debug(message: string): void {
   if (process.env.DSH_DOUBAO_RELAY_DEBUG !== '1') return
@@ -177,19 +217,23 @@ async function listTargets(port: number): Promise<CdpTarget[]> {
   return await response.json() as CdpTarget[]
 }
 
-async function ensureChatTarget(port: number): Promise<CdpTarget> {
+async function ensureChatTarget(port: number, signal?: AbortSignal): Promise<CdpTarget> {
+  throwIfAborted(signal)
   const find = async (): Promise<CdpTarget | undefined> => {
     const targets = await listTargets(port)
     return targets.find(target => target.type === 'page' && target.url?.includes('doubao.com'))
   }
   try {
-    const existing = await find()
+    const existing = await withAbort(find(), signal)
     if (existing?.webSocketDebuggerUrl) return existing
-  } catch {
+  } catch (error) {
+    throwIfAborted(signal)
     // No debuggable browser yet; launch the QR profile below.
+    void error
   }
 
   if (browserProcess === undefined) {
+    throwIfAborted(signal)
     const executable = findBrowser()
     if (executable === undefined) throw new Error('找不到 Chrome 或 Edge，无法启动官方浏览器')
     browserProcess = spawn(executable, [
@@ -207,12 +251,14 @@ async function ensureChatTarget(port: number): Promise<CdpTarget> {
   const deadline = Date.now() + 20_000
   while (Date.now() < deadline) {
     try {
-      const target = await find()
+      const target = await withAbort(find(), signal)
       if (target?.webSocketDebuggerUrl) return target
-    } catch {
+    } catch (error) {
+      throwIfAborted(signal)
       // Browser is still starting.
+      void error
     }
-    await sleep(400)
+    await sleep(400, signal)
   }
   throw new Error('官方浏览器调试端口未就绪；如果扫码浏览器已打开，请先关闭它再重试')
 }
@@ -254,7 +300,7 @@ async function relayOnce(prompt: string, options: RelayOptions): Promise<RelayTu
   const cfg = config()
   const port = options.port ?? cfg.port ?? DEFAULT_PORT
   const timeoutMs = options.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const target = await ensureChatTarget(port)
+  const target = await ensureChatTarget(port, options.signal)
   if (!target.webSocketDebuggerUrl) throw new Error('官方页面没有 CDP 地址')
   const cdp = await Cdp.open(target.webSocketDebuggerUrl)
 
@@ -496,25 +542,31 @@ const UPLOAD_PATH = '/upload/v1/'
  * `Input.dispatchDragEvent` with a real path IS a trusted user drop and makes the
  * page run its uploader exactly as if the user had dragged the file in.
  */
-export async function uploadImageViaPage(
+async function uploadImageOnce(
   bytes: Uint8Array,
   extension: string,
-  options: RelayOptions = {},
+  options: RelayOptions,
 ): Promise<PageUpload> {
+  throwIfAborted(options.signal)
   const cfg = config()
   const port = options.port ?? cfg.port ?? DEFAULT_PORT
   const timeoutMs = options.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const target = await ensureChatTarget(port)
+  const target = await ensureChatTarget(port, options.signal)
   if (!target.webSocketDebuggerUrl) throw new Error('官方页面没有 CDP 地址')
-  const cdp = await Cdp.open(target.webSocketDebuggerUrl)
-  const file = join(tmpdir(), `dsh-doubao-image-${Date.now()}.${extension}`)
+  const cdp = await withAbort(Cdp.open(target.webSocketDebuggerUrl), options.signal)
+  // Date.now() alone collided for concurrent same-format uploads. A UUID keeps
+  // every drop's path distinct even when requests arrive in the same millisecond.
+  const file = join(tmpdir(), `dsh-doubao-image-${Date.now()}-${randomUUID()}.${extension}`)
+  const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    withAbort(cdp.call(method, params), options.signal)
+  let off = (): void => {}
   try {
     writeFileSync(file, bytes)
-    await cdp.call('Network.enable')
-    await cdp.call('Runtime.enable')
+    await call('Network.enable')
+    await call('Runtime.enable')
 
     let uploaded: string | undefined
-    const off = cdp.on('Network.requestWillBeSent', (params) => {
+    off = cdp.on('Network.requestWillBeSent', (params) => {
       const request = params.request as { url?: unknown } | undefined
       const url = typeof request?.url === 'string' ? request.url : ''
       const at = url.indexOf(UPLOAD_PATH)
@@ -529,7 +581,8 @@ export async function uploadImageViaPage(
     const deadline = Date.now() + timeoutMs
     let rect: { x: number; y: number } | undefined
     while (Date.now() < deadline && rect === undefined) {
-      const probe = await cdp.call('Runtime.evaluate', {
+      throwIfAborted(options.signal)
+      const probe = await call('Runtime.evaluate', {
         expression: `(() => {
           const el = document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]')
           if (!el) return null
@@ -540,23 +593,61 @@ export async function uploadImageViaPage(
         returnByValue: true,
       })
       rect = (probe.result as { value?: { x: number; y: number } | null } | undefined)?.value ?? undefined
-      if (rect === undefined) await sleep(400)
+      if (rect === undefined) await sleep(400, options.signal)
     }
     if (rect === undefined) throw new Error('官方页面没有找到对话输入框')
 
     const data = { items: [], files: [file], dragOperationsMask: 1 }
     for (const type of ['dragEnter', 'dragOver', 'drop']) {
-      await cdp.call('Input.dispatchDragEvent', { type, x: rect.x, y: rect.y, data })
-      await sleep(200)
+      await call('Input.dispatchDragEvent', { type, x: rect.x, y: rect.y, data })
+      await sleep(200, options.signal)
     }
-    while (Date.now() < deadline && uploaded === undefined) await sleep(200)
-    off()
+    while (Date.now() < deadline && uploaded === undefined) {
+      await sleep(200, options.signal)
+    }
     if (uploaded === undefined) throw new Error('官方页面没有完成图片上传')
     return { uri: uploaded as string }
   } finally {
+    off()
     try { unlinkSync(file) } catch { /* the OS temp dir owns it now */ }
     try { cdp.close() } catch { /* already gone */ }
   }
+}
+
+/** Serialize a page operation against both chats and other upload batches. */
+function enqueueRelay<T>(operation: () => Promise<T>): Promise<T> {
+  const run = relayQueue.then(operation, operation)
+  relayQueue = run.then(() => undefined, () => undefined)
+  return run
+}
+
+/**
+ * Upload one whole turn atomically with respect to the shared composer. Another
+ * request cannot submit a chat or drop a file between this turn's images.
+ */
+export function uploadImagesViaPage(
+  images: readonly { bytes: Uint8Array; extension: string }[],
+  options: RelayOptions = {},
+): Promise<PageUpload[]> {
+  return enqueueRelay(async () => {
+    const uploaded: PageUpload[] = []
+    for (const image of images) {
+      throwIfAborted(options.signal)
+      uploaded.push(await uploadImageOnce(image.bytes, image.extension, options))
+    }
+    return uploaded
+  })
+}
+
+/** Backward-compatible single-image entry point, using the same queue. */
+export async function uploadImageViaPage(
+  bytes: Uint8Array,
+  extension: string,
+  options: RelayOptions = {},
+): Promise<PageUpload> {
+  const [upload] = await uploadImagesViaPage([{ bytes, extension }], options)
+  if (upload === undefined) throw new Error('官方页面没有完成图片上传')
+  return upload
 }
 
 /** Serialize turns: one official page must never submit two turns at once. */

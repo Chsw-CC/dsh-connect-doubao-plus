@@ -93,6 +93,11 @@ describe('planAttempts', () => {
     expect(plan[0]).toMatchObject({ egress: 'direct', dropsTaskMode: true, reason: 'task-fallback' })
   })
 
+  it('does not replay task mode after visible output escaped', () => {
+    const facts = { ...base, taskMode: true }
+    expect(planAttempts(facts, { ...clean, taskRuntimeMissing: true, emittedText: true })).toEqual([])
+  })
+
   it('drops task mode before considering the page', () => {
     // A task turn is never page-eligible, so the plain-mode fallback on the same
     // channel is the only thing that can unstick it.
