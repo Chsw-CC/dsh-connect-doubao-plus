@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.0.2-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.1.0-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -38,6 +38,7 @@
 - **Reasoning passthrough and effort ladders** — thinking content is streamed verbatim (Doubao sends it as cumulative snapshots, so only the growth per block is forwarded — the reasoning no longer repeats itself); a guard stops relaying and explains when the thinking degenerates into pathological repetition (the turn is not cancelled; `DSH_DOUBAO_THINKING_GUARD=0` disables it); the ladder comes from the per-model `reasoning_effort_config`, measured values 3 / 4 / 5, higher levels declared only in the menu. Deep thinking is on by default; `DSH_DOUBAO_DEEP_THINK=0` turns it off.
 - **Image input (vision)** — a picture attached in the composer is actually read: the plugin uploads it through the official page's own uploader to obtain the resource id, then sends the `block_type: 10052` attachment block with the turn. Vision is declared per model, so only models measured to read images offer an attachment entry; 10 MB per image, 6 per turn, newest user message only.
 - **Seedream image generation** — end to end; images stream to disk with a 24 MB per-image and 8-per-turn ceiling; over-limit images keep their remote URL instead of being written locally.
+- **OpenAI-compatible images endpoint (off by default)** — once `imagegenToken` is set, the same Doubao account also answers `POST /v1/images/generations` (`{prompt, n, size}` → `data[].b64_json`), reusing the account pool, quota gate, circuit valve and statistics; empty means the route does **not exist**. Dimensions are decided by Doubao's server, so a requested `size` is echoed with `size_applied: false`.
 - **Quota panel and daily check-in** — an available-credits total on top, then monthly and grant windows with separate countdowns; one-click 「天天领额度」 (+200/day), plus an optional automatic check-in (off by default, Beijing-time day boundary).
 - **Multiple accounts and a pool** — up to 20 QR sign-ins, each session sealed separately; rename, switch, remove, tick pool members and enable “switch when quota runs out”. Switching only happens on an exhausted quota before any output; dead sessions, risk-control challenges and network errors never switch.
 - **Account export / import** — a portable JSON backup (plaintext cookies, same idea as `dsh-doubao-dock`). Import verifies each session with the read-only identity endpoint and merges by stable user id; the card warns about the plaintext file first. The backup never touches the server's disk.
@@ -71,7 +72,7 @@
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.0.2.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.1.0.tgz"
 ```
 
 > The release tarball is this fork's canonical distribution and matches the tag one-to-one; the same package is also on npm, published in step with the release by the release workflow through OIDC trusted publishing. `dsh plugin add <git url>` is still unsupported: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
@@ -204,7 +205,7 @@ DSH (pi-ai provider)
 
 ```bash
 # ① install the packaged tarball from the GitHub release (recommended)
-dsh plugin --profile desktop add "path\dsh-connect-doubao-plus-1.0.2.tgz"
+dsh plugin --profile desktop add "path\dsh-connect-doubao-plus-1.1.0.tgz"
 
 # ② local development (links the source directory)
 git clone https://github.com/Chsw-CC/dsh-connect-doubao-plus.git

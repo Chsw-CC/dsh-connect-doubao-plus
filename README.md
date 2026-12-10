@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.0.2-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.1.0-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -35,6 +35,7 @@
 - **思考链与思考档位** —— 思考过程逐字透传（豆包以**累积快照**下发推理，插件按块只转发新增部分，推理段不会重复叠加）；若思考陷入病态重复，守卫会停止转发并说明原因（不中止回合），`DSH_DOUBAO_THINKING_GUARD=0` 可关；档位阶梯来自菜单 `reasoning_effort_config`，逐模型不同，实测值 3 / 4 / 5，更高档仅见菜单声明。深度思考默认开启，`DSH_DOUBAO_DEEP_THINK=0` 可关。
 - **图片输入（读图）** —— 对话里附图片会被真正读懂：先用官方页面自己的上传通道取回资源 id，再把 `block_type: 10052` 附件块随请求发出。视觉能力逐模型标注，只有实测能读图的模型才会给出图片入口；单图 10 MB、单轮 6 张，只取最新一条用户消息里的图片。
 - **Seedream 生图** —— 端到端打通；图片流式落盘，单图 24 MB、单轮 8 张上限；超限保留远程 URL，不落盘。
+- **OpenAI 兼容生图端点（默认关闭）** —— 填了 `imagegenToken` 之后，同一个豆包账号额外提供 `POST /v1/images/generations`（`{prompt, n, size}` → `data[].b64_json`），账号池、额度闸门、风控熔断与用量统计全部复用；留空则这条路由**不存在**。分辨率由豆包服务端决定，请求里的 `size` 原样回显并标 `size_applied: false`。
 - **项目归档** —— 新会话**直接创建**在豆包「项目」里（建会话请求带 `option.conversation_init_option.project_id`），「最近」栏只留用户自己的对话。事后调用 `/im/project/move_conversation` 会被服务端以 `712017004` 拒绝，所以归属只能建会话时一次确定。只填项目**名字**也能用：插件先在账号里按名字查，没有就用 `/im/project/create` 建一个，再把会话建进去；填了 id 则以 id 为准。名字解析结果进程内缓存 10 分钟，不在每轮对话前多打一次请求。
 - **额度看板与签到** —— 顶部「可用额度」汇总剩余合计，下面分月度与赠送双窗口、各自倒计时；「天天领额度」一键领取（+200/天，官方活动页驱动，需要本机有 Chromium 内核浏览器），可选每天自动签到（默认关闭，按北京时间日界）。
 - **多账号与账号池** —— 扫码登录可累积多个账号（最多 20 个），每份 Cookie 独立密封；可命名、切换、移除，勾选池成员并开启「额度耗尽时自动切换」。切换只在**额度耗尽且本轮还没有任何输出**时发生；登录失效、风控滑块、网络错误都不换号。失败账号保留名字并标记「需登录」，不会拖垮其他账号。
@@ -75,7 +76,7 @@
 
 ```bash
 # 从 tarball 安装（推荐）
-dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-1.0.2.tgz"
+dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-1.1.0.tgz"
 ```
 
 > Release 里的 tarball 是本 fork 的正式分发物，与 tag 一一对应；同名包也发在 npm 上，由 Release workflow 通过 OIDC 可信发布同步，两者版本一致。也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。
@@ -271,6 +272,24 @@ Bearer、把 `host` 加进 SignedHeaders）全部返回 `4002 Signature Format E
 
 验证脚本：`node scripts/verify-imagegen.mjs`（会真实消耗生图额度）。
 
+### OpenAI 兼容生图端点（可选）
+
+插件原本只有聊天端点，讲 `/v1/images/generations` 的客户端（`dsh-image-gen` 等）拿到的是
+`404 unsupported route`，只能在外面再挂一个自带登录态与额度记账的桥接进程。填了 token 之后这条路由
+直接在插件本体内应答，底下跑的就是上面那一轮 `imageGen` 技能，没有另起一套。
+
+| 设置 | 默认 | 说明 |
+| --- | --- | --- |
+| `imagegenToken` | 空 | 留空 = 路由**不存在**（升级插件不会凭空多出一个监听）；填任意非空字符串即开启，调用方必须带 `Authorization: Bearer <该 token>` |
+| `imagegenPort` | `0` | `0` = 随机端口；1024–65535 = 固定端口，方便外部客户端写死地址。被占用会自动顺延并在 stderr 说明，不会让插件启动失败 |
+
+环境变量 `DSH_DOUBAO_IMAGEGEN_TOKEN` / `DSH_DOUBAO_IMAGEGEN_PORT` 与这两项等价。它只监听
+`127.0.0.1`，而且只认上面那个 token —— 豆包不认它（豆包只认桌面客户端的 cookie），它的作用是拦住
+网络上的页面调用这个会花积分的本机接口。改端口需重启宿主（端口是 socket 绑定），token 每请求读取，
+保存即生效。`n` 逐张串行出图：豆包一轮出一组，并发出图更容易触发风控，中途 403 会白花积分还拿不到图。
+`size` 不会被应用 —— 图由 Seedream 决定，真实宽高在 `data[].width/height` 里回报。设置卡显示的是
+**实际**监听地址；首选端口被占用时是顺延后的真实端口，不是你填的那个。
+
 ---
 
 ## 模型清单是自动发现的
@@ -353,7 +372,7 @@ DSH (pi-ai provider)
 
 ```bash
 # ① 从 GitHub Release 下载打包好的 tarball，再按本地包安装（推荐）
-dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus-1.0.2.tgz"
+dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus-1.1.0.tgz"
 
 # ② 本地开发（不发布，直接挂源码目录）
 git clone https://github.com/Chsw-CC/dsh-connect-doubao-plus.git
