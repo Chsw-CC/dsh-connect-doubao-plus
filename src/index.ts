@@ -142,6 +142,7 @@ export {
   registerDoubaoCheckinRoute,
   registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
+  registerDoubaoImagegenRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_ACCOUNTS_PATH,
   DOUBAO_ACTIVITY_PATH,
@@ -149,6 +150,7 @@ export {
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_IMAGEGEN_PATH,
 } from './doubao-status.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
 // Loader needs it as a real schemastery schema on this entry module.
@@ -601,6 +603,15 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           },
         })
         const disposeActivity = registerDoubaoActivityRoute(webCtx)
+        // Reports the origin the images endpoint ACTUALLY bound: a preferred
+        // port that was busy fell back, so echoing the setting would be a lie
+        // the card then hands to an image client as a real address.
+        const disposeImagegen = registerDoubaoImagegenRoute(webCtx, {
+          status: () => ({
+            enabled: shim?.imagesEnabled() === true,
+            origin: shim?.baseUrlSync(),
+          }),
+        })
         const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
           onClaimed: () => {
             // A fresh +200 moves the quota bars; refresh them the way the card's
@@ -618,6 +629,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           disposeCheckin()
           disposeAccounts()
           disposeActivity()
+          disposeImagegen()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao-plus: web route registration failed', error)

@@ -236,16 +236,31 @@ async function ensureChatTarget(port: number, signal?: AbortSignal): Promise<Cdp
     throwIfAborted(signal)
     const executable = findBrowser()
     if (executable === undefined) throw new Error('找不到 Chrome 或 Edge，无法启动官方浏览器')
-    browserProcess = spawn(executable, [
+    const child = spawn(executable, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${browserProfileDir()}`,
       '--no-first-run',
       '--no-default-browser-check',
       CHAT_URL,
     ], { stdio: 'ignore' })
+    browserProcess = child
+    /**
+     * Forget the handle when its process is gone.
+     *
+     * Without this the module keeps a dead ChildProcess forever: every later
+     * relayed turn sees `browserProcess !== undefined`, skips the launch, and
+     * polls a port nothing listens on — the browser fallback stayed broken until
+     * the HOST restarted, long after the user reopened their browser.
+     */
+    const forget = (): void => { if (browserProcess === child) browserProcess = undefined }
+    child.once('exit', forget)
+    // `spawn` reports ENOENT / EACCES as an 'error' EVENT, and an unhandled one
+    // is an uncaught exception in the host process — a plugin must not be able to
+    // take the whole application down because a browser path went stale.
+    child.once('error', forget)
     // The browser is a shared user-facing service, not a reason the plugin CLI
     // or host must stay alive after its own work has finished.
-    browserProcess.unref()
+    child.unref()
   }
 
   const deadline = Date.now() + 20_000
