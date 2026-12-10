@@ -308,6 +308,44 @@ export interface DoubaoAuthView {
 }
 
 /* ------------------------------------------------------------------ *
+ * Image endpoint (OpenAI-shaped 文生图)
+ * ------------------------------------------------------------------ */
+
+/** Host route reporting where the plugin's images endpoint actually landed. */
+export const DOUBAO_IMAGEGEN_PATH = '/plugins/dsh-connect-doubao-plus/imagegen'
+
+/** What `GET {DOUBAO_IMAGEGEN_PATH}` answers. */
+export interface DoubaoImagegenView {
+  ok: boolean
+  /** False while `imagegenToken` is empty: the route does not exist. */
+  enabled: boolean
+  /** The bound origin, or null while the socket is still binding. */
+  origin: string | null
+  /** The path to append to that origin. */
+  path: string
+  error?: string
+}
+
+/** Settings field holding the fixed loopback port (0 = ephemeral). */
+export const DOUBAO_IMAGEGEN_PORT_FIELD = 'imagegenPort'
+
+/** Settings field holding the images-endpoint bearer. */
+export const DOUBAO_IMAGEGEN_TOKEN_FIELD = 'imagegenToken'
+
+/** The saved token, or `''` when the endpoint is closed. */
+export function imagegenTokenOf(configured: unknown): string {
+  const value = (configured as { imagegenToken?: unknown } | undefined)?.imagegenToken
+  return typeof value === 'string' ? value : ''
+}
+
+/** The saved port, or 0 for "ephemeral". Out-of-range values read as 0. */
+export function imagegenPortOf(configured: unknown): number {
+  const value = (configured as { imagegenPort?: unknown } | undefined)?.imagegenPort
+  if (typeof value !== 'number' || !Number.isInteger(value)) return 0
+  return value >= 1024 && value <= 65535 ? value : 0
+}
+
+/* ------------------------------------------------------------------ *
  * Session & token stats
  * ------------------------------------------------------------------ */
 

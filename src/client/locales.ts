@@ -182,6 +182,21 @@ export const zh = {
   'stats.refreshing': '刷新中…',
   'stats.reset': '清零统计',
   'stats.note': '实时累计本进程通过 Doubao 转发的所有请求与 DSH 原生 token 用量；上游服务端窗口仅工作任务轮次上报',
+
+  'imagegen.title': '文生图接口（豆包生图）',
+  'imagegen.enabled': '已开启',
+  'imagegen.disabled': '未开启',
+  'imagegen.note': '同样的豆包登录态、账号池和额度，额外开一个 OpenAI 兼容端点：POST http://127.0.0.1:{port}/v1/images/generations，请求体 {prompt, n, size}，返回 data[].b64_json。dsh-image-gen 等生图客户端可直接填这个地址。分辨率由豆包服务端决定（Seedream），请求里的 size 不会被应用。',
+  'imagegen.token': '调用方必须带的 Bearer（任意非空字符串，留空 = 关闭这个端点）',
+  'imagegen.tokenPlaceholder': '例如 my-imagegen-token',
+  'imagegen.port': '固定端口（0 = 随机端口，只有本进程用得上）',
+  'imagegen.apply': '保存并生效',
+  'imagegen.saving': '保存中…',
+  'imagegen.saved': '已保存',
+  'imagegen.actual': '实际监听：{origin}',
+  'imagegen.actualUnknown': '实际监听端口尚未就绪，稍后刷新本页可看到',
+  'imagegen.warning': '这个端点会花你的豆包积分。它只监听 127.0.0.1，并且必须带上你上面填的 Bearer 才会应答；不要把端口或 token 交给不可信的网页。',
+  'imagegen.restartNeeded': '改端口要重启宿主才生效（随机端口不受影响）。',
 } as const
 
 /** Every key the card can ask for. */
@@ -360,6 +375,21 @@ export const en: Record<DoubaoCardKey, string> = {
   'stats.refreshing': 'Refreshing…',
   'stats.reset': 'Reset stats',
   'stats.note': 'Aggregates runtime Doubao traffic alongside DSH native token & session metrics; upstream window is reported by task turns',
+
+  'imagegen.title': 'Image generation endpoint (Doubao Draw)',
+  'imagegen.enabled': 'Enabled',
+  'imagegen.disabled': 'Off',
+  'imagegen.note': "The same Doubao session, account pool and quota, exposed as one extra OpenAI-compatible endpoint: POST http://127.0.0.1:{port}/v1/images/generations with {prompt, n, size}, answering data[].b64_json. Image clients such as dsh-image-gen can point at it directly. Dimensions are decided by Doubao\'s server (Seedream); a requested size is not applied.",
+  'imagegen.token': 'Bearer callers must present (any non-empty string; empty = this endpoint stays closed)',
+  'imagegen.tokenPlaceholder': 'e.g. my-imagegen-token',
+  'imagegen.port': 'Fixed port (0 = ephemeral, only this process uses it)',
+  'imagegen.apply': 'Save and apply',
+  'imagegen.saving': 'Saving…',
+  'imagegen.saved': 'Saved',
+  'imagegen.actual': 'Actually listening: {origin}',
+  'imagegen.actualUnknown': 'The bound port is not ready yet; reload this page to see it',
+  'imagegen.warning': 'This endpoint spends your Doubao quota. It binds 127.0.0.1 only and answers only with the bearer you set above; do not hand the port or token to an untrusted page.',
+  'imagegen.restartNeeded': 'Changing the port needs a host restart (an ephemeral port is unaffected).',
 }
 
 /** Locale namespace registered by the browser-plugin entry. */

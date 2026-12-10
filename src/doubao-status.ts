@@ -61,6 +61,16 @@ export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao-plus/accounts'
 /** Activity log: GET lists, POST clears. */
 export const DOUBAO_ACTIVITY_PATH = '/plugins/dsh-connect-doubao-plus/activity'
 
+/**
+ * Image endpoint status: where the loopback images route actually landed.
+ *
+ * `imagegenPort` is a request, not a promise — a busy preferred port falls back
+ * to an ephemeral one. The card therefore reads the bound origin instead of
+ * echoing what the user typed, and a copy-paste into an image client's settings
+ * is correct rather than plausible.
+ */
+export const DOUBAO_IMAGEGEN_PATH = '/plugins/dsh-connect-doubao-plus/imagegen'
+
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
@@ -745,6 +755,45 @@ export function registerDoubaoAuthRoute(
  * and last-turn telemetry (including upstream `context_window_usage` when
  * reported). POST `{"action":"reset"}` clears accumulated counters.
  */
+/**
+ * `GET /plugins/dsh-connect-doubao-plus/imagegen` — read-only status of the
+ * OpenAI-shaped image endpoint this plugin can serve.
+ *
+ * Reports the ACTUAL bound origin (a configured port may have fallen back), and
+ * whether the route is open at all. Never echoes the token: the card already
+ * knows what it saved, and a status route that returns a secret is a route that
+ * leaks it to anything that can read the response.
+ */
+export function registerDoubaoImagegenRoute(
+  ctx: { webServer: WebServerLike },
+  deps: {
+    status: () => { enabled: boolean; origin: string | undefined }
+  },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_IMAGEGEN_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res)) return
+      try {
+        const view = deps.status()
+        json(res, 200, {
+          ok: true,
+          enabled: view.enabled,
+          origin: view.origin ?? null,
+          path: '/v1/images/generations',
+        })
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
 export function registerDoubaoStatsRoute(
   ctx: { webServer: WebServerLike },
   deps: {
