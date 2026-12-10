@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.1.0-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.1.1-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -72,7 +72,7 @@
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.1.0.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.1.1.tgz"
 ```
 
 > The release tarball is this fork's canonical distribution and matches the tag one-to-one; the same package is also on npm, published in step with the release by the release workflow through OIDC trusted publishing. `dsh plugin add <git url>` is still unsupported: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
@@ -205,7 +205,7 @@ DSH (pi-ai provider)
 
 ```bash
 # ① install the packaged tarball from the GitHub release (recommended)
-dsh plugin --profile desktop add "path\dsh-connect-doubao-plus-1.1.0.tgz"
+dsh plugin --profile desktop add "path\dsh-connect-doubao-plus-1.1.1.tgz"
 
 # ② local development (links the source directory)
 git clone https://github.com/Chsw-CC/dsh-connect-doubao-plus.git

@@ -45,7 +45,6 @@ import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerpr
 import { createDoubaoShim } from './doubao-shim.ts'
 import { projectIdOf, projectNameOf } from './doubao-config.ts'
 import { readStoredSettings } from './doubao-store.ts'
-import { createDoubaoAdapter } from './doubao-adapter.ts'
 import {
   DOUBAO_MODELS,
   DOUBAO_PROVIDER,
@@ -165,6 +164,14 @@ export async function runDoctor(): Promise<DoctorReport> {
   }
 
   // ---- 4. provider assembly -------------------------------------------
+  //
+  // The adapter is loaded with a DYNAMIC import, and that is load-bearing: it is
+  // the only module here that imports `@earendil-works/pi-ai`, a peer dependency
+  // supplied by the Harness host and therefore absent from a plugin's own
+  // `node_modules`. A static import made this file unevaluatable outside the
+  // host — running `node lib/cli-doctor.js` from the installed profile died with
+  // `ERR_MODULE_NOT_FOUND: @earendil-works/pi-ai` before ONE check could run,
+  // which is exactly where a user goes when something is wrong.
   const needsPiAi = missingPeer('@earendil-works/pi-ai') ||
     missingPeer('@deepseek-ai/dsh-llm-pi-ai') ||
     missingPeer('@deepseek-ai/dsh-llm')
@@ -172,13 +179,16 @@ export async function runDoctor(): Promise<DoctorReport> {
     checks.push({
       name: 'provider',
       status: 'skip',
-      detail: 'peer dependencies (@earendil-works/pi-ai, @deepseek-ai/dsh-llm-pi-ai) are not installed in this checkout',
+      detail: 'peer dependencies (@earendil-works/pi-ai, @deepseek-ai/dsh-llm-pi-ai) are not resolvable here, so the adapter cannot be built in this process. '
+        + 'That is expected when running this file OUTSIDE the Harness host (a plugin is not shipped its peer dependencies); '
+        + 'inside the host the same check runs normally. Everything above and below this line still works.',
     })
   } else {
     try {
       const shim = createDoubaoShim()
       try {
         const base = await shim.baseUrl()
+        const { createDoubaoAdapter } = await import('./doubao-adapter.ts')
         const { adapter, invalidate } = createDoubaoAdapter({ shim })
         invalidate()
 
@@ -327,10 +337,26 @@ export async function runDoctor(): Promise<DoctorReport> {
   }
 
   return {
-    ok: checks.every((check) => check.status === 'ok'),
+    ok: reportOk(checks),
     plugin: 'dsh-connect-doubao-plus',
     checks,
   }
+}
+
+/**
+ * Whether a report counts as a pass.
+ *
+ * A `skip` is NOT a failure, and that distinction is the point of having one:
+ * every skip in this file is caused by something already reported as a `fail`
+ * right above it (no credentials -> identity / account / quota skip), except the
+ * provider check, which skips when the peer dependencies cannot be resolved —
+ * the normal state OUTSIDE the Harness host. Treating skip as failure made
+ * `doctor` exit 1 and print "some checks did not pass" on a machine where every
+ * runnable check was green, which teaches the user to distrust the one command
+ * that is supposed to be trustworthy.
+ */
+export function reportOk(checks: ReadonlyArray<{ status: CheckStatus }>): boolean {
+  return checks.every((check) => check.status !== 'fail')
 }
 
 function renderText(report: DoctorReport): string {
@@ -340,7 +366,9 @@ function renderText(report: DoctorReport): string {
     lines.push(`${mark[check.status]} ${check.name.padEnd(12)} ${check.detail}`)
   }
   lines.push('')
-  lines.push(report.ok ? 'all checks passed' : 'some checks did not pass')
+  const skipped = report.checks.filter((check) => check.status === 'skip').length
+  const skippedNote = skipped === 0 ? '' : ` (${String(skipped)} skipped — each says why)`
+  lines.push(report.ok ? `all checks passed${skippedNote}` : 'some checks did not pass')
   return lines.join('\n')
 }
 
