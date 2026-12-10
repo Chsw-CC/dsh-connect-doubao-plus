@@ -4,6 +4,50 @@
 
 ---
 
+## 1.1.0 — 2026-12-10
+
+### 新增
+
+- **OpenAI 兼容的文生图端点**：`POST /v1/images/generations`，请求体
+  `{prompt, n, size}`，返回 `data[].b64_json`（另附 `mime_type` / `url` /
+  `width` / `height`）。用的是**同一个豆包登录态、同一个账号池、同一份额度**：
+  底下走的就是本插件原有的 `imageGen` 技能轮次，账号轮换、额度闸门、风控熔断、
+  每轮 stop 请求和用量统计全部复用，没有另起一套。
+  - 以前只有聊天端点，讲 OpenAI images 协议的客户端（`dsh-image-gen` 等）拿到的是
+    `404 unsupported route`，只能外挂一个自带登录态和额度记账的桥接进程。
+  - **默认关闭**：设置里 `imagegenToken` 留空时这条路由根本不存在，升级插件不会
+    凭空多出一个监听。填任意非空字符串即开启，调用方必须带
+    `Authorization: Bearer <该 token>`。它不发往豆包（豆包只认桌面客户端 cookie），
+    作用是拦住网络上的页面调用这个会花积分的本机接口。
+  - **可选固定端口**：`imagegenPort` 填 1024–65535 让外部客户端能在自己设置里写死
+    地址；默认 0 = 随机端口（保持原有行为）。端口被占用会自动顺延到空闲端口并在
+    stderr 说明，不会导致插件启动失败。改端口需重启宿主（socket 绑定，中途改会
+    打断已连上的连接）；token 每请求读取，保存即生效。
+  - `n` 逐张串行出图：豆包一轮出一组，`n > 1` 即发起 `n` 轮。串行是故意的——同
+    客户端并发出图更容易触发风控，中途 403 会白花积分还拿不到图。
+  - `size` **不会**被应用：豆包的 `imageGen` 技能没有尺寸参数，图由 Seedream 决定，
+    真实宽高在 `data[].width/height` 里回报，请求的 `size` 原样回显并附
+    `size_applied: false`。不做客户端重采样来假装顺从了请求。
+  - 卡片新增一节显示**实际**监听地址（固定端口被占用时是顺延后的真实端口，
+    而不是你填的那个）。
+
+### 测试
+
+- `tests/imagegen-parse.test.ts`（15 项）：请求体校验、token 常量时间比对、
+  magic-byte 类型嗅探、下载超限中止。
+- `tests/imagegen-route.test.ts`（12 项）：真起 socket 打真 HTTP——默认关闭、
+  bearer 闸门、415/413、`data[]` 形状与 `size_applied: false`、串行 n 轮、
+  「豆包只回文字不出图」报 502 而不是空成功、固定端口与占用顺延。
+
+### 修复
+
+- **`imagegenToken` / `imagegenPort` 漏进写入白名单**：设置卡片保存会抛
+  `field imagegenToken is not persistable`。`writeStoredSetting` 的白名单与
+  `store.test.ts` 的往返用例一并补上（`tests/store.test.ts` 新增一条往返断言）。
+- **错误响应发不出去**：终态失败分支先 `abortUpstream()` 再读 `signal.aborted`，
+  而中止正是我们自己做的，于是每个上游失败都被判成「客户端已离开」，
+  直接 return 而不写响应——客户端只能等到自己超时。现在先取客户端状态再中止。
+
 ## 1.0.2 — 2026-12-08
 
 > **三处真实缺陷，都是实机验证或实测抓出来的**：请求体超限会断开连接、

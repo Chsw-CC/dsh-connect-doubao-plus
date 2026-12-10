@@ -27,6 +27,7 @@ import {
   registerDoubaoCheckinRoute,
   registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
+  registerDoubaoImagegenRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
@@ -41,7 +42,7 @@ import {
   enabledModelsOf,
   supportsImageInput,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
+import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, imagegenPortOf, imagegenTokenOf, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
@@ -107,6 +108,20 @@ export {
   DISCOVERY_TTL_MS,
 } from './doubao-discovery.ts'
 export { createDoubaoAdapter, DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-adapter.ts'
+export {
+  IMAGEGEN_ALT_PATH,
+  IMAGEGEN_MAX_IMAGES,
+  IMAGEGEN_PATH,
+  ImagegenDownloadError,
+  downloadImageBytes,
+  imageToDataItem,
+  imagegenTokenOk,
+  parseImagesBody,
+  sniffImageType,
+  validPrompt,
+  type ImagesDataItem,
+  type ImagesRequest,
+} from './doubao-imagegen.ts'
 export {
   createDoubaoShim,
   buildPrompt,
@@ -232,7 +247,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '', imagegenPort: 0, imagegenToken: '' }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -296,8 +311,26 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       projectId: () => projectIdOf(current),
       // 只填名字也能归档：先按名字查账号里的项目，没有就建一个。
       projectName: () => projectNameOf(current),
+      // 固定端口只在构造时读一次：端口是一个 socket 绑定，中途挪位置会打断
+      // 已经连上的每一路连接。改端口要重启宿主，这是这套设置里唯一的非即时项。
+      imagegenPort: () => imagegenPortOf(current),
+      // 生图端点的 token 每请求读，所以保存即生效。
+      imagegenToken: () => imagegenTokenOf(current),
       stats,
     })
+    // Tell the user the port the image endpoint actually landed on: the whole
+    // point of `imagegenPort` is to name it once in the caller's settings, and a
+    // preferred port that was busy silently fell back to a random one.
+    if (imagegenTokenOf(current) !== undefined) {
+      void Promise.resolve(shim.baseUrl())
+        .then((origin) => {
+          process.stderr.write(
+            `[imagegen] 豆包生图端点已开启：POST ${origin}/v1/images/generations`
+            + `（Bearer 填你在设置里选的那个 token；分辨率由豆包服务端决定）\n`,
+          )
+        })
+        .catch(() => { /* the shim logs its own bind failure */ })
+    }
     let invalidateAdapter: (() => void) | undefined
     notifyAdapters = (): void => {
       if (disposed) return

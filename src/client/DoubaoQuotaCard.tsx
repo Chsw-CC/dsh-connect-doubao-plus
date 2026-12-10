@@ -37,7 +37,12 @@ import {
   enabledModelIdsOf,
   DOUBAO_TOOL_EMULATION_FIELD,
   DOUBAO_AUTO_CHECKIN_FIELD,
+  DOUBAO_IMAGEGEN_PATH,
+  DOUBAO_IMAGEGEN_PORT_FIELD,
+  DOUBAO_IMAGEGEN_TOKEN_FIELD,
   autoCheckinOf,
+  imagegenPortOf,
+  imagegenTokenOf,
   toolEmulationOf,
   formatCountdown,
   formatCompactTokens,
@@ -50,6 +55,7 @@ import type {
   DoubaoQuotaView,
   DoubaoStatsView,
   DoubaoCheckinView,
+  DoubaoImagegenView,
 } from './contract.ts'
 import type { DoubaoCardKey, Translate } from './locales.ts'
 
@@ -778,6 +784,81 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    * while the value never lands (see `onSave`), and silently failing to turn OFF
    * a capability that lets a model touch files is the worse error.
    */
+  // ---- image endpoint (OpenAI-shaped 文生图) --------------------------
+  /**
+   * Where the images route ACTUALLY landed.
+   *
+   * Read from its own route rather than echoing the saved port: a preferred port
+   * another process already holds falls back to an ephemeral one, and this
+   * section exists so a user can copy a WORKING address into an image client's
+   * settings. Showing what was typed instead would be a plausible lie.
+   */
+  const [imagegen, setImagegen] = useState<DoubaoImagegenView | undefined>(undefined)
+  const [imagegenLoading, setImagegenLoading] = useState(true)
+  const [imagegenBusy, setImagegenBusy] = useState(false)
+  const [imagegenError, setImagegenError] = useState<string | null>(null)
+  const [imagegenSaved, setImagegenSaved] = useState(false)
+  const savedToken = imagegenTokenOf(configured)
+  const savedPort = imagegenPortOf(configured)
+  /** Local drafts: text fields commit on the user's press, not on every keystroke. */
+  const [tokenDraft, setTokenDraft] = useState(savedToken)
+  const [portDraft, setPortDraft] = useState(String(savedPort))
+  useEffect(() => {
+    setTokenDraft(imagegenTokenOf(configured))
+    setPortDraft(String(imagegenPortOf(configured)))
+  }, [configured])
+
+  const loadImagegen = useCallback(async (): Promise<void> => {
+    setImagegenLoading(true)
+    try {
+      const response = await fetch(DOUBAO_IMAGEGEN_PATH, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      const detail = await response.json().catch(() => ({ error: `HTTP ${String(response.status)}` })) as DoubaoImagegenView
+      if (!response.ok) {
+        setImagegenError(String(detail.error ?? `HTTP ${String(response.status)}`))
+        return
+      }
+      setImagegen(detail)
+      setImagegenError(null)
+    } catch (error: unknown) {
+      setImagegenError((error as Error)?.message ?? 'unknown error')
+    } finally {
+      setImagegenLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void loadImagegen() }, [loadImagegen])
+
+  /**
+   * Commit both fields, then re-read the bound origin.
+   *
+   * Two fields because they are one feature: a token with a stale port, or a
+   * port with no token, both describe an endpoint that does not answer. The
+   * port only binds at construction, so the section says plainly that changing
+   * it needs a host restart.
+   */
+  const onApplyImagegen = useCallback(async (): Promise<void> => {
+    setImagegenError(null)
+    setImagegenSaved(false)
+    setImagegenBusy(true)
+    const port = Number.parseInt(portDraft, 10)
+    const portValue = Number.isNaN(port) ? 0 : port
+    try {
+      await persistField(DOUBAO_IMAGEGEN_TOKEN_FIELD, tokenDraft.trim())
+      await persistField(DOUBAO_IMAGEGEN_PORT_FIELD, portValue)
+      setImagegenSaved(true)
+      // The origin reflects the NEW process intent only after a restart, so this
+      // refresh reports the truth of the running shim rather than the save.
+      await loadImagegen()
+    } catch (error: unknown) {
+      setImagegenError((error as Error)?.message ?? 'unknown error')
+    } finally {
+      setImagegenBusy(false)
+    }
+  }, [persistField, tokenDraft, portDraft, loadImagegen])
+
   const toolsOn = toolEmulationOf(configured)
   const [toolsError, setToolsError] = useState<string | null>(null)
   const onToggleTools = useCallback(async (next: boolean): Promise<void> => {
@@ -1247,6 +1328,71 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </label>
         {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
+      </div>
+
+      {/* ---- 文生图端点（OpenAI 兼容） ---------------------------------- */}
+      <div className="dbq-section">
+        <div className="dbq-section-title">
+          <span>{t('imagegen.title')}</span>
+          <span className="dbq-count">
+            {imagegen === undefined ? (imagegenLoading ? '…' : '') : (imagegen.enabled ? t('imagegen.enabled') : t('imagegen.disabled'))}
+          </span>
+        </div>
+        <div className="dbq-note">
+          {t('imagegen.note', { port: String(savedPort === 0 ? (imagegen?.origin ?? '').replace(/^http:\/\/127\.0\.0\.1:/, '') : savedPort) })}
+        </div>
+        <div className="dbq-row">
+          <div className="dbq-row-head">
+            <span className="dbq-label">{t('imagegen.token')}</span>
+          </div>
+          <input
+            className="dbq-input"
+            type="text"
+            value={tokenDraft}
+            spellCheck={false}
+            autoComplete="off"
+            disabled={!canWrite}
+            placeholder={t('imagegen.tokenPlaceholder')}
+            onChange={event => setTokenDraft(event.currentTarget.value)}
+          />
+        </div>
+        <div className="dbq-row">
+          <div className="dbq-row-head">
+            <span className="dbq-label">{t('imagegen.port')}</span>
+          </div>
+          <input
+            className="dbq-input"
+            type="number"
+            min={0}
+            max={65535}
+            step={1}
+            value={portDraft}
+            disabled={!canWrite}
+            onChange={event => setPortDraft(event.currentTarget.value)}
+          />
+        </div>
+        <div className="dbq-actions">
+          <button
+            type="button"
+            className="dbq-btn"
+            onClick={() => void onApplyImagegen()}
+            disabled={!canWrite || imagegenBusy}
+          >
+            {imagegenBusy ? t('imagegen.saving') : t('imagegen.apply')}
+          </button>
+          <button type="button" className="dbq-btn" onClick={() => void loadImagegen()} disabled={imagegenLoading}>
+            {t('stats.refresh')}
+          </button>
+          {imagegenSaved && <span className="dbq-saved">{t('imagegen.saved')}</span>}
+          {imagegenError !== null && <span className="dbq-error">{imagegenError}</span>}
+        </div>
+        <div className="dbq-note">
+          {imagegen?.origin !== undefined && imagegen.origin !== null
+            ? t('imagegen.actual', { origin: `${imagegen.origin}${imagegen.path}` })
+            : t('imagegen.actualUnknown')}
+        </div>
+        {imagegen?.enabled === true && <div className="dbq-note dbq-warn">{t('imagegen.warning')}</div>}
+        {savedPort !== 0 && <div className="dbq-note">{t('imagegen.restartNeeded')}</div>}
       </div>
     </div>
   )
