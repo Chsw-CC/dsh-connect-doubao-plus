@@ -99,7 +99,19 @@ describe('writeStoredSetting', () => {
 describe('withStoredSettings', () => {
   it('falls back to the Loader config when no file exists', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
-    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '' })
+    expect(merged).toEqual({
+      enabledModelIds: ['0'],
+      toolEmulation: true,
+      profileDir: '',
+      autoCheckin: false,
+      projectId: '',
+      projectName: '',
+      // The images endpoint stays CLOSED on an upgrade: port 0 is ephemeral
+      // (the plugin's chat-only behaviour) and an empty token means the route
+      // does not exist until the user configures one.
+      imagegenPort: 0,
+      imagegenToken: '',
+    })
   })
 
   it('lets the file win over the Loader config', () => {
@@ -149,8 +161,26 @@ describe('withStoredSettings', () => {
       autoCheckin: false,
       projectId: '',
       projectName: '',
+      // Defaults that add a capability must be CLOSED by default: upgrading the
+      // plugin must not open a listener that spends the user's quota.
+      imagegenPort: 0,
+      imagegenToken: '',
     })
     expect(withStoredSettings({ enabledModelIds: [] }, file).enabledModelIds).toBeUndefined()
+  })
+
+  it('round-trips the image endpoint settings', () => {
+    // Both fields are persisted through the same whitelist as everything else:
+    // a field the normaliser drops would save "successfully" and never land.
+    writeStoredSetting('imagegenToken', 'my-imagegen-token', file)
+    writeStoredSetting('imagegenPort', 37907, file)
+    expect(readStoredSettings(file)).toMatchObject({
+      imagegenToken: 'my-imagegen-token',
+      imagegenPort: 37907,
+    })
+    const merged = withStoredSettings({}, file)
+    expect(merged.imagegenToken).toBe('my-imagegen-token')
+    expect(merged.imagegenPort).toBe(37907)
   })
 
   it('keeps a stored empty list as a deliberate "ticked none"', () => {

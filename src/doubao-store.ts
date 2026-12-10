@@ -36,6 +36,8 @@ import { dirname, join } from 'node:path'
 import {
   AUTO_CHECKIN_FIELD,
   ENABLED_MODEL_IDS_FIELD,
+  IMAGEGEN_PORT_FIELD,
+  IMAGEGEN_TOKEN_FIELD,
   PROFILE_DIR_FIELD,
   PROJECT_ID_FIELD,
   PROJECT_NAME_FIELD,
@@ -65,6 +67,10 @@ function normalise(raw: unknown): Partial<DoubaoSettings> {
   if (typeof project === 'string') out.projectId = project
   const projectName = (raw as { projectName?: unknown } | undefined)?.projectName
   if (typeof projectName === 'string') out.projectName = projectName
+  const port = (raw as { imagegenPort?: unknown } | undefined)?.imagegenPort
+  if (typeof port === 'number') out.imagegenPort = port
+  const token = (raw as { imagegenToken?: unknown } | undefined)?.imagegenToken
+  if (typeof token === 'string') out.imagegenToken = token
   return out
 }
 
@@ -118,6 +124,10 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     projectName: typeof (config as { projectName?: unknown } | undefined)?.projectName === 'string'
       ? (config as { projectName: string }).projectName.trim()
       : '',
+    // A non-integer or out-of-range port is read as "not configured" (ephemeral),
+    // never guessed at; see imagegenPortOf.
+    imagegenPort: 0,
+    imagegenToken: '',
   }
   const stored = readStoredSettings(path)
   return {
@@ -129,6 +139,8 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     autoCheckin: stored.autoCheckin ?? base.autoCheckin,
     projectId: stored.projectId ?? base.projectId,
     projectName: stored.projectName ?? base.projectName,
+    imagegenPort: stored.imagegenPort ?? base.imagegenPort,
+    imagegenToken: stored.imagegenToken ?? base.imagegenToken,
   }
 }
 
@@ -152,6 +164,8 @@ export function writeStoredSetting(
     && field !== AUTO_CHECKIN_FIELD
     && field !== PROJECT_ID_FIELD
     && field !== PROJECT_NAME_FIELD
+    && field !== IMAGEGEN_PORT_FIELD
+    && field !== IMAGEGEN_TOKEN_FIELD
   ) {
     throw new Error(`field ${field} is not persistable`)
   }
@@ -170,6 +184,24 @@ export function writeStoredSetting(
     const trimmedName = value.trim()
     if (trimmedName === '') delete next.projectName
     else next.projectName = trimmedName
+  } else if (field === IMAGEGEN_PORT_FIELD) {
+    // A port is a number in a narrow range. Anything else is refused here rather
+    // than stored and silently ignored at bind time: a setting that appears to
+    // save but never takes effect is the failure mode this module exists to stop.
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      throw new Error(`invalid value for ${field}`)
+    }
+    if (value !== 0 && (value < 1024 || value > 65535)) {
+      throw new Error(`${field} must be 0 or between 1024 and 65535`)
+    }
+    if (value === 0) delete next.imagegenPort
+    else next.imagegenPort = value
+  } else if (field === IMAGEGEN_TOKEN_FIELD) {
+    if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
+    const trimmedToken = value.trim()
+    // An empty token means "endpoint closed", which is the absence of the field.
+    if (trimmedToken === '') delete next.imagegenToken
+    else next.imagegenToken = trimmedToken
   } else if (field === PROJECT_ID_FIELD) {
     // 项目 id 单独一支：写错分支会让 projectId 落进 profileDir，既丢配置又污染
     // 一个毫不相干的字段（profileDir 一旦变脏，模型发现会去读一个不存在的目录）。
