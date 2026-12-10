@@ -4,6 +4,20 @@
 
 ---
 
+## 1.1.1 — 2026-12-10
+
+### 修复
+
+- **`doctor` 在宿主之外跑不起来**：`cli-doctor` 静态 import 了 `doubao-adapter`，而后者是本仓库
+  唯一 import `@earendil-works/pi-ai` 的模块——那是宿主提供的 peer 依赖，插件自己的
+  `node_modules` 里本来就没有。于是从已安装目录执行 `node lib/cli-doctor.js`，会在**一项检查都
+  没跑**之前就 `ERR_MODULE_NOT_FOUND`，而那正是出问题时用户会去的地方。现在改成动态 import，
+  只有在 peer 依赖可解析时才加载。
+- **skip 被当成失败**：provider 一项在宿主外必然 skip，而原先的判定是「每项都必须 ok」，
+  于是六项全绿、只有跳过的那一项时，结论仍是「some checks did not pass」、退出码 1。
+  现在 skip 不算失败（本文件里每个 skip 都由上面某个 fail 引起，只有 provider 是环境性的），
+  汇总行会点出跳过了几项。
+
 ## 1.1.0 — 2026-12-10
 
 ### 新增
