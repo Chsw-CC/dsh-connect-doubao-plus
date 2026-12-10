@@ -115,6 +115,17 @@ import {
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
 import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } from './doubao-live-text.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
+import {
+  IMAGEGEN_ALT_PATH,
+  IMAGEGEN_PATH,
+  ImagegenDownloadError,
+  downloadImageBytes,
+  imageToDataItem,
+  imagegenTokenOk,
+  parseImagesBody,
+  validPrompt,
+  type ImagesDataItem,
+} from './doubao-imagegen.ts'
 
 /** Hostnames the inbound half will accept. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -231,6 +242,13 @@ export interface DoubaoShim {
   stats(): DoubaoStatsView
   /** Clear accumulated runtime session & token statistics. */
   resetStats(): void
+  /**
+   * Whether `POST /v1/images/generations` is currently answered by this shim.
+   *
+   * Reflects the LIVE setting (read per request), so a caller can tell "the
+   * feature is off" apart from "the feature is on and this call failed".
+   */
+  imagesEnabled(): boolean
   /** Release the port. */
   close(): Promise<void>
 }
@@ -958,6 +976,20 @@ export interface DoubaoShimOptions {
   projectName?: () => string | undefined
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
+  /**
+   * Fixed loopback port to bind, or `undefined` for an ephemeral one.
+   *
+   * Read ONCE at construction (unlike the live switches): a port is a socket
+   * binding, and moving it mid-life would break every connection already open
+   * on it. A preferred port that is busy falls back to an ephemeral one.
+   */
+  imagegenPort?: () => number | undefined
+  /**
+   * Bearer the images endpoint requires, or `undefined` to keep it closed.
+   *
+   * Read per request so saving the setting takes effect without a host restart.
+   */
+  imagegenToken?: () => string | undefined
 }
 
 /**
@@ -1692,13 +1724,40 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   // protocol legitimately needs longer: the body is one JSON object.
   server.requestTimeout = 60_000
 
+  /**
+   * Bind, loopback only.
+   *
+   * An ephemeral port is what the chat half has always used: pi-ai is in this
+   * process and learns the port from `baseUrl()`. A configured port additionally
+   * lets an EXTERNAL image client name the endpoint once. A preferred port that
+   * another process already holds falls back to an ephemeral one and says so on
+   * stderr — the chat provider must not fail to start because of it.
+   */
+  const preferredPort = options.imagegenPort?.()
+  let bindFallbackTried = false
+  let settled = false
   const ready = new Promise<void>((resolve, reject) => {
-    server.once('listening', () => resolve())
-    server.once('error', reject)
+    server.on('listening', () => {
+      if (settled) return
+      settled = true
+      resolve()
+    })
+    server.on('error', (error: NodeJS.ErrnoException) => {
+      if (!bindFallbackTried && preferredPort !== undefined && error.code === 'EADDRINUSE') {
+        bindFallbackTried = true
+        process.stderr.write(
+          `[imagegen] 首选端口 ${preferredPort} 已被占用，改用随机端口；生图端点仍然可用，请把实际端口填进调用方设置。\n`,
+        )
+        server.listen(0, '127.0.0.1')
+        return
+      }
+      // After the socket is bound this promise is already settled; a later
+      // server-level error must not become an unhandled rejection.
+      if (!settled) reject(error)
+    })
   })
 
-  // Loopback only, ephemeral port.
-  server.listen(0, '127.0.0.1')
+  server.listen(preferredPort ?? 0, '127.0.0.1')
 
   const baseUrl = async (): Promise<string> => {
     await ready.catch(() => {})
@@ -1822,6 +1881,242 @@ function createTurnStopper(): {
     },
   }
 }
+
+  /**
+   * One `POST /v1/images/generations` turn, start to finish.
+   *
+   * WHY IT LOOKS LIKE THE CHAT TURN. It IS the same turn: Doubao's 「生图」 is a
+   * chat turn that runs under the `imageGen` skill and answers with a creation
+   * block. Only the envelope differs — `{prompt, n, size}` in, `data[].b64_json`
+   * out — so everything the chat path has earned (account pool, quota gate, the
+   * circuit valve that stops a retry loop from burning generation quota, the
+   * per-turn stop request, the statistics) is reused rather than re-implemented.
+   *
+   * WHAT `n` COSTS. Doubao draws one creation set per turn, so `n > 1` issues
+   * that many serial turns. Serial on purpose: the account's risk control
+   * responds to concurrent draws from one client, and a 403 mid-request would
+   * spend quota for pictures nobody received.
+   *
+   * WHAT `size` DOES. Nothing upstream — Doubao's skill takes no dimension
+   * parameter, so the picture comes back at whatever size Seedream chose and the
+   * real dimensions are reported. The request's `size` is echoed with
+   * `size_applied: false` instead of being silently ignored or faked with a
+   * client-side resize.
+   */
+  async function imagesCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const token = options.imagegenToken?.()
+    if (token === undefined || token === '') {
+      writeOpenAIError(res, 404, 'not_found',
+        '豆包生图端点未开启：请在插件设置里填写 imagegenToken（任意非空字符串）')
+      return
+    }
+    if (!imagegenTokenOk(req.headers.authorization, token)) {
+      writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
+      return
+    }
+    if (!isJsonContentType(req)) {
+      writeOpenAIError(res, 415, 'unsupported_media_type', 'image requests must be application/json')
+      return
+    }
+
+    const resolved = resolveCredentials()
+    const roster = turnAccountRoster(() => resolved)
+    if (roster.length === 0) {
+      writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
+      return
+    }
+
+    const raw = await readBody(req)
+    if (raw === undefined) {
+      writeOpenAIError(res, 413, 'payload_too_large', 'request body exceeds the size limit')
+      return
+    }
+
+    let body: unknown
+    try {
+      body = JSON.parse(raw.toString('utf8')) as unknown
+    } catch {
+      writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
+      return
+    }
+
+    const parsed = parseImagesBody(body)
+    if ('status' in parsed) {
+      writeOpenAIError(res, parsed.status, parsed.code, parsed.message)
+      return
+    }
+
+    // A `prompt` is the OpenAI shape; a `messages` transcript is accepted for
+    // clients that only know the chat endpoint, and is reduced by the SAME rule
+    // image chat turns use: newest user message, framework prose dropped.
+    const prompt = parsed.prompt ?? buildImagePrompt(parsed.messages ?? [], parsed.messages ?? [])
+    const invalid = validPrompt(prompt)
+    if (invalid !== undefined) {
+      writeOpenAIError(res, invalid.status, invalid.code, invalid.message)
+      return
+    }
+
+    const accountSwitching = autoSwitchEnabled() && roster.length > 1
+    const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
+    if (quota?.exhausted === true) {
+      writeOpenAIError(res, 429, 'quota_exhausted',
+        accountSwitching
+          ? '账号池里的豆包账号额度都已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。'
+          : '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
+      return
+    }
+    let credentials = picked.credentials
+
+    /**
+     * Circuit valve, keyed for this endpoint.
+     *
+     * The chat valve keys per conversation because a failing thread is the thing
+     * being retried. An image request has no thread, so the key is the endpoint
+     * itself: three consecutive failures pause image turns for the cooldown,
+     * which is the whole point — a caller retrying in a loop otherwise re-triggers
+     * generation and burns quota on answers it never receives.
+     */
+    const circuitKey = 'imagegen'
+    const cooldown = recentFailures.get(circuitKey)
+    if (cooldown !== undefined && cooldown.count >= CIRCUIT_FAILURES && Date.now() < cooldown.until) {
+      const waitSec = Math.ceil((cooldown.until - Date.now()) / 1000)
+      writeOpenAIError(res, 429, 'RATE_LIMIT',
+        `豆包生图已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`)
+      return
+    }
+
+    const { signal, onActivity, clientGone, abortUpstream, release } = createRequestLifecycle(res)
+    const startedAt = Date.now()
+    const stopper = createTurnStopper()
+    signal.addEventListener('abort', () => stopper.stop('abandoned-images'), { once: true })
+
+    const data: ImagesDataItem[] = []
+    try {
+      for (let draw = 0; draw < parsed.n; draw += 1) {
+        const accountState = {
+          credentials,
+          accountId: picked.id,
+          accountCandidates: accountSwitching ? roster : [picked],
+        }
+        let result
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            result = await chat(prompt, {
+              modelKey: SKILL_CARRIER_MODEL_ID,
+              skill: 'imageGen',
+              deepThink: false,
+              credentials: accountState.credentials,
+              signal,
+              callbacks: {
+                // Every upstream delta proves the turn is alive: without this the
+                // idle watchdog could abort a long draw that is progressing fine.
+                onText: () => {
+                  onActivity()
+                },
+                onTurnIds: (ids) => {
+                  stopper.onTurnIds(ids, accountState.credentials)
+                },
+              },
+            })
+            break
+          } catch (error) {
+            // Read the client state BEFORE `abortUpstream`: aborting is what
+            // *we* do to a failing turn, and it sets `signal.aborted` too. Asking
+            // afterwards answers "every failure was a disconnect", which is the
+            // bug that made the first version of this route hang instead of
+            // reporting anything.
+            if (signal.aborted || clientGone()) {
+              abortUpstream(error instanceof Error ? error : undefined)
+              release()
+              return
+            }
+            const switched = switchAccountForRetry(accountState, error, false, false)
+            if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
+              stopper.stop('account-failover-images')
+              credentials = switched.credentials
+              continue
+            }
+            throw error
+          }
+        }
+
+        if (result.images.length === 0) {
+          // Doubao answered with prose instead of a creation. The text is the
+          // only evidence of what it actually said, so it goes into the error.
+          const hint = typeof result.text === 'string' ? result.text.slice(0, 160) : ''
+          throw new Error(`豆包没有返回图片${hint === '' ? '' : `：${hint}`}`)
+        }
+
+        for (const image of result.images) {
+          if (data.length >= parsed.n) break
+          const { bytes, mimeType } = await downloadImageBytes(image.url, { signal })
+          data.push(imageToDataItem(image, bytes, mimeType))
+        }
+      }
+    } catch (error) {
+      // ORDER MATTERS. `clientGone()` is the honest source for "the caller left";
+      // `abortUpstream` below flips `signal.aborted` on purpose, so reading the
+      // signal after it would report every upstream failure as a disconnect and
+      // answer with nothing at all — the client would wait out its own timeout.
+      const clientLeft = clientGone() || signal.aborted
+      statsTracker.recordFailure({
+        model: DOUBAO_IMAGE_MODEL_ID,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      })
+      abortUpstream(error instanceof Error ? error : undefined)
+      if (error instanceof DoubaoUpstreamError) bumpFailure(circuitKey)
+      if (clientLeft) {
+        release()
+        return
+      }
+      if (error instanceof ImagegenDownloadError) {
+        const status = error.kindHint === 'timeout' ? 504 : 502
+        writeOpenAIError(res, status, error.kindHint === 'timeout' ? 'timeout' : 'upstream_error', error.message)
+        return
+      }
+      if (error instanceof DoubaoUpstreamError) {
+        writeFailure(res, error)
+        return
+      }
+      writeOpenAIError(res, 502, 'upstream_error', error instanceof Error ? error.message : String(error))
+      return
+    }
+
+    if (data.length === 0) {
+      statsTracker.recordFailure({
+        model: DOUBAO_IMAGE_MODEL_ID,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      })
+      writeOpenAIError(res, 502, 'upstream_error', '豆包生图没有返回可用的图片')
+      return
+    }
+
+    recentFailures.delete(circuitKey)
+    clearAccountCooldown(picked.id)
+    const completedAt = Date.now()
+    const usage = resolveChatUsage({
+      messages: [{ role: 'user', content: prompt }],
+      answerText: '',
+    })
+    statsTracker.recordSuccess({
+      model: DOUBAO_IMAGE_MODEL_ID,
+      stream: false,
+      continuation: false,
+      usage,
+      ttftMs: null,
+      durationMs: Math.max(0, completedAt - startedAt),
+      decodeMs: 0,
+      now: completedAt,
+    })
+
+    writeJson(res, 200, {
+      created: Math.floor(completedAt / 1000),
+      data,
+      model: parsed.model ?? DOUBAO_IMAGE_MODEL_ID,
+      ...(parsed.size === undefined ? {} : { size: parsed.size, size_applied: false }),
+    })
+    release()
+  }
 
   async function streamCompletion(
     res: ServerResponse,
@@ -2282,12 +2577,27 @@ function createTurnStopper(): {
         writeOpenAIError(res, 403, 'origin_not_allowed', 'Origin must be a loopback origin')
         return
       }
+      const url = req.url ?? '/'
+      /**
+       * `POST /v1/images/generations` — the OpenAI image endpoint, served by the
+       * same Doubao session, account pool and quota gate as chat.
+       *
+       * Dispatched BEFORE `bearerOk` on purpose. That check compares against the
+       * per-process `SHARED_SECRET`, a value that exists only inside this process
+       * and is handed to pi-ai as its OpenAI apiKey. An EXTERNAL image client
+       * cannot know it, so routing here first is what makes the endpoint usable
+       * at all — the first version of this route put the check ahead of it and
+       * every request came back 401. The endpoint carries its own gate instead:
+       * a configured bearer (`imagegenToken`) or nothing at all.
+       */
+      if (req.method === 'POST' && (url === IMAGEGEN_PATH || url === IMAGEGEN_ALT_PATH)) {
+        await imagesCompletion(req, res)
+        return
+      }
       if (!bearerOk(req)) {
         writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
         return
       }
-
-      const url = req.url ?? '/'
       if (req.method === 'GET' && (url === '/healthz' || url === '/healthz/')) {
         writeJson(res, 200, { ok: true })
         return
@@ -2710,6 +3020,10 @@ function createTurnStopper(): {
     baseUrl,
     baseUrlSync,
     token: () => SHARED_SECRET,
+    imagesEnabled: () => {
+      const token = options.imagegenToken?.()
+      return token !== undefined && token !== ''
+    },
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
     async close() {

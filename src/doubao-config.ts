@@ -86,6 +86,29 @@ export interface DoubaoSettings {
    * `projectId` 优先（明确的 id 不做任何猜测）。
    */
   projectName: string
+  /**
+   * Fixed loopback port for the plugin's OpenAI-shaped endpoints.
+   *
+   * `0` (the default) keeps the existing behaviour: the shim binds an
+   * ephemeral 127.0.0.1 port that only pi-ai, inside this process, can reach.
+   * A chosen port is what lets an EXTERNAL consumer — `dsh-image-gen`'s
+   * openai-compat channel, or any OpenAI images client — name the endpoint in
+   * its own settings instead of discovering it per process.
+   *
+   * The bind is loopback-only either way, and a busy preferred port falls back
+   * to the next free one rather than failing plugin start-up.
+   */
+  imagegenPort: number
+  /**
+   * Bearer a caller must present to `POST /v1/images/generations`.
+   *
+   * Any non-empty string the user picks. It is NOT a secret handed to Doubao —
+   * Doubao authenticates on the desktop app's cookie jar — it is the gate that
+   * keeps a page on the network from reaching a loopback endpoint that spends
+   * the user's paid quota. Empty (the default) DISABLES the images endpoint
+   * outright, so upgrading the plugin never opens a new listener by accident.
+   */
+  imagegenToken: string
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -102,6 +125,51 @@ export const PROJECT_ID_FIELD = 'projectId'
 
 /** The settings field holding the target project NAME (id resolved at runtime). */
 export const PROJECT_NAME_FIELD = 'projectName'
+
+/** The settings field holding the fixed loopback port (0 = ephemeral). */
+export const IMAGEGEN_PORT_FIELD = 'imagegenPort'
+
+/** The settings field holding the images-endpoint bearer token. */
+export const IMAGEGEN_TOKEN_FIELD = 'imagegenToken'
+
+/** Port bounds this plugin will honour; below 1024 is privileged and refused. */
+const IMAGEGEN_PORT_MIN = 1024
+const IMAGEGEN_PORT_MAX = 65535
+
+/**
+ * The port the shim should try first, or `undefined` for "ephemeral".
+ *
+ * `DSH_DOUBAO_IMAGEGEN_PORT` is an equal source so a probe or script can point
+ * an image client at a known port without touching the settings file. A value
+ * outside the port range is read as "not configured" rather than guessed at.
+ */
+export function imagegenPortOf(config: unknown): number | undefined {
+  const fromConfig = (config as { imagegenPort?: unknown } | undefined)?.imagegenPort
+  const candidates: unknown[] = [
+    fromConfig,
+    process.env.DSH_DOUBAO_IMAGEGEN_PORT,
+  ]
+  for (const candidate of candidates) {
+    const value = typeof candidate === 'number'
+      ? candidate
+      : typeof candidate === 'string' && candidate.trim() !== ''
+        ? Number(candidate)
+        : undefined
+    if (value === undefined || !Number.isInteger(value)) continue
+    if (value === 0) return undefined
+    if (value >= IMAGEGEN_PORT_MIN && value <= IMAGEGEN_PORT_MAX) return value
+  }
+  return undefined
+}
+
+/** The images-endpoint token, or `undefined` when the endpoint is disabled. */
+export function imagegenTokenOf(config: unknown): string | undefined {
+  const fromConfig = (config as { imagegenToken?: unknown } | undefined)?.imagegenToken
+  const value = typeof fromConfig === 'string' && fromConfig.trim() !== ''
+    ? fromConfig.trim()
+    : process.env.DSH_DOUBAO_IMAGEGEN_TOKEN?.trim() ?? ''
+  return value === '' ? undefined : value
+}
 
 /** Read the target project id, falling back to `DSH_DOUBAO_PROJECT_ID`. */
 export function projectIdOf(config: unknown): string | undefined {
@@ -199,6 +267,10 @@ export const Config: z<DoubaoSettings & { enabledModelIds: string[] }> = z.objec
     .description('豆包「项目」id（纯数字）。填写后，插件创建的新会话会直接建在该项目内；留空则不启用。也可用环境变量 DSH_DOUBAO_PROJECT_ID 指定。'),
   projectName: asVolatile(z.string().default(''))
     .description('豆包「项目」名称（如 dsh-connect-doubao-plus）。只填名字时，插件会在账号里按名字查找，找不到就新建，然后把新会话直接建进去；projectId 同时存在时以 id 为准。'),
+  imagegenPort: asVolatile(z.number().default(0))
+    .description('把本插件的 OpenAI 兼容端点固定在这个 127.0.0.1 端口（1024–65535），让 dsh-image-gen 等外部生图客户端能在自己的设置里写死地址。默认 0 = 随机端口，只有本进程内的 pi-ai 用得上。端口被占用会自动顺延下一个空闲端口，不会因此启动失败。'),
+  imagegenToken: asVolatile(z.string().default(''))
+    .description('开启 POST /v1/images/generations（文生图，豆包「生图」Seedream）并规定调用方必须带的 Bearer（任意非空字符串）。留空 = 该端点完全不开启。这个 token 不会发给豆包（豆包只认桌面客户端的 cookie），它的作用是拦住网络上的页面调用本机这个会消耗你豆包积分的接口。也可用环境变量 DSH_DOUBAO_IMAGEGEN_TOKEN 指定。'),
 })
 
 /**
