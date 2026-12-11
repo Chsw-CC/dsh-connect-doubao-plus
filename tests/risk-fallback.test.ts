@@ -3,7 +3,8 @@
  * page can still answer it — measured 2026-11-26: the direct path was refused
  * while the same account answered normally through the page.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -50,7 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   rmSync(directory, { recursive: true, force: true })
-  for (const key of ['DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_RISK_COOLDOWN_MS', 'DSH_DOUBAO_MIN_INTERVAL_MS', 'DSH_DOUBAO_TASK', 'DSH_DOUBAO_BROWSER_RELAY']) delete process.env[key]
+  for (const key of ['DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_RISK_COOLDOWN_MS', 'DSH_DOUBAO_RISK_RETRY_PAUSE_MS', 'DSH_DOUBAO_MIN_INTERVAL_MS', 'DSH_DOUBAO_TASK', 'DSH_DOUBAO_BROWSER_RELAY']) delete process.env[key]
 })
 
 function challenge(): Response {
@@ -61,6 +62,19 @@ function challenge(): Response {
 }
 
 describe('automatic fallback to the official page', () => {
+  it('clears only the rescued account circuit', async () => {
+    process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '10000'
+    const otherKey = createHash('sha256').update('other-value').digest('hex').slice(0, 16)
+    writeFileSync(process.env.DSH_DOUBAO_RISK_STATE_PATH!, JSON.stringify({ accounts: {
+      [otherKey]: { until: Date.now() + 60_000, strikes: 2 },
+    } }), 'utf8')
+    vi.stubGlobal('fetch', vi.fn(async () => challenge()))
+    const result = await streamChat('hello', { credentials })
+    expect(result.text).toBe('from-page')
+    const state = JSON.parse(readFileSync(process.env.DSH_DOUBAO_RISK_STATE_PATH!, 'utf8')) as { accounts?: Record<string, { until?: number }> }
+    expect(state.accounts?.[otherKey]?.until).toBeGreaterThan(Date.now())
+  })
+
   it('answers through the page instead of failing the turn', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => challenge()))
     const result = await streamChat('hello', { credentials })

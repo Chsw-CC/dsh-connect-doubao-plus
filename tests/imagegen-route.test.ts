@@ -288,6 +288,36 @@ describe('image endpoint: a real turn', () => {
     await shim.close()
   })
 
+  it('returns a request id and retry metadata in the native error envelope', async () => {
+    const { shim, origin } = await startShim({ token: 'secret-token' })
+    const { DoubaoUpstreamError } = await import('../src/doubao-upstream.ts')
+    chatMock.mockRejectedValue(new DoubaoUpstreamError(
+      'risk challenge',
+      710022004,
+      true,
+      { kind: 'rate_limited', retryAfterMs: 2_700 },
+    ))
+
+    const response = await fetch(origin + '/v1/images/generations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer secret-token' },
+      body: JSON.stringify({ prompt: 'a cat' }),
+    })
+    const body = await response.json() as { error?: Record<string, unknown> }
+    const requestId = response.headers.get('x-request-id')
+    expect(response.status).toBe(429)
+    expect(requestId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(response.headers.get('retry-after')).toBe('3')
+    expect(body.error).toMatchObject({
+      type: 'RISK_CHALLENGE',
+      code: 'RISK_CHALLENGE',
+      retryable: false,
+      retry_after_ms: 2_700,
+      request_id: requestId,
+    })
+    await shim.close()
+  })
+
   it('surfaces an upstream failure through the OpenAI error envelope', async () => {
     const { shim, origin } = await startShim({ token: 'secret-token' })
     const { DoubaoUpstreamError } = await import('../src/doubao-upstream.ts')
