@@ -14,10 +14,11 @@ import {
 
 const REFRESH_INTERVAL_MS = 60_000
 const MIN_FOCUS_REFRESH_GAP_MS = 15_000
+const REQUEST_TIMEOUT_MS = 20_000
 
 const listeners = new Set<() => void>()
 let catalogSnapshot: DoubaoCatalogView | undefined
-let inflight: Promise<void> | undefined
+let inflight: { reload: boolean; promise: Promise<void> } | undefined
 let lastFetchedAt = 0
 let intervalTimer: ReturnType<typeof setInterval> | undefined
 let listenersAttached = false
@@ -90,31 +91,47 @@ export function resolveClientText(
   return ''
 }
 
-export async function refreshDoubaoCatalog(force = false): Promise<void> {
+async function requestCatalog(reload: boolean, force = false): Promise<void> {
   if (typeof fetch !== 'function') return
-  const now = Date.now()
-  if (!force && now - lastFetchedAt < MIN_FOCUS_REFRESH_GAP_MS && catalogSnapshot !== undefined) {
+  if (inflight !== undefined && (inflight.reload || !reload)) return inflight.promise
+  if (!reload && !force && catalogSnapshot !== undefined && Date.now() - lastFetchedAt < MIN_FOCUS_REFRESH_GAP_MS) {
     return
   }
-  if (inflight !== undefined) return inflight
-  inflight = (async () => {
+
+  const promise = Promise.resolve().then(async () => {
     try {
-      const response = await fetch(DOUBAO_CATALOG_PATH)
+      const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      const response = await fetch(DOUBAO_CATALOG_PATH, reload
+        ? { method: 'POST', headers: { 'x-dsh-doubao-write': '1' }, signal }
+        : { signal })
       if (!response.ok) return
-      const parsed = (await response.json()) as DoubaoCatalogView
-      catalogSnapshot = parsed
-      lastFetchedAt = Date.now()
-      emitCatalog()
+      const catalog = (await response.json()) as DoubaoCatalogView | undefined
+      // A manual refresh supersedes an older GET even if the GET finishes last.
+      if (inflight?.promise === promise && catalog?.ok === true && Array.isArray(catalog.models)) {
+        setDoubaoCatalogSnapshot(catalog)
+      }
     } catch {
-      /* leave prior snapshot intact on transient errors */
-    } finally {
-      inflight = undefined
+      // Keep the current catalog on timeout or a transient server error.
     }
-  })()
-  return inflight
+  })
+  inflight = { reload, promise }
+  try {
+    await promise
+  } finally {
+    if (inflight?.promise === promise) inflight = undefined
+  }
+}
+
+export function refreshDoubaoCatalog(force = false): Promise<void> {
+  return requestCatalog(false, force)
+}
+
+export function reloadDoubaoCatalog(): Promise<void> {
+  return requestCatalog(true)
 }
 
 export function setDoubaoCatalogSnapshot(next: DoubaoCatalogView | undefined): void {
+  inflight = undefined
   catalogSnapshot = next
   lastFetchedAt = next === undefined ? 0 : Date.now()
   emitCatalog()
@@ -155,9 +172,7 @@ function stopPollingIfUnused(): void {
 function subscribeCatalog(listener: () => void): () => void {
   listeners.add(listener)
   startPollingIfNeeded()
-  if (catalogSnapshot === undefined) {
-    void refreshDoubaoCatalog(true)
-  }
+  void refreshDoubaoCatalog()
   return () => {
     listeners.delete(listener)
     stopPollingIfUnused()
@@ -194,10 +209,9 @@ export function resetCatalogStoreForTests(): void {
   lastFetchedAt = 0
   inflight = undefined
   triggerBySession.clear()
-  if (intervalTimer !== undefined) {
-    clearInterval(intervalTimer)
-    intervalTimer = undefined
-  }
+  listeners.clear()
+  triggerListeners.clear()
+  stopPollingIfUnused()
 }
 
 export function useObservedTriggerModel(

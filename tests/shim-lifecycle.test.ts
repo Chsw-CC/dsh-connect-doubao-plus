@@ -71,6 +71,7 @@ describe('request lifecycle', () => {
       lifecycle.onActivity()
     }
     lifecycle.release()
+    lifecycle.onActivity()
     vi.advanceTimersByTime(30)
     // release disarms: nothing fires after the request is over.
     expect(lifecycle.signal.aborted).toBe(false)
@@ -80,7 +81,18 @@ describe('request lifecycle', () => {
     const { res, fake } = fakeRes()
     const lifecycle = createRequestLifecycle(res, { idleMs: 10_000 })
     lifecycle.release()
+    expect(fake.listenerCount('close')).toBe(0)
+    expect(fake.listenerCount('finish')).toBe(0)
     fake.emit('close')
     expect(lifecycle.signal.aborted).toBe(false)
+  })
+
+  it('handles a response that closed before the lifecycle was installed', () => {
+    const { res, fake } = fakeRes()
+    fake.destroyed = true
+    const lifecycle = createRequestLifecycle(res)
+    expect(lifecycle.clientGone()).toBe(true)
+    expect(lifecycle.signal.aborted).toBe(true)
+    expect(fake.listenerCount('close')).toBe(0)
   })
 })

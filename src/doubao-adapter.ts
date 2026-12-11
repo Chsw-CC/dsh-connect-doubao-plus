@@ -25,6 +25,7 @@ import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { DoubaoShim } from './doubao-shim.ts'
+import { DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-http-response.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
@@ -38,8 +39,7 @@ import {
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 
-/** Provider idle ceiling while one stream read is outstanding. */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
+export { DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-http-response.ts'
 
 /**
  * Inert pi-ai auth plane.

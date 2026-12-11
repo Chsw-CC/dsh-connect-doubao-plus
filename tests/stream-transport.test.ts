@@ -107,6 +107,27 @@ describe('readFrames', () => {
     expect(collected).toEqual(['SSE_ACK', 'SSE_REPLY_END'])
   })
 
+  it('preserves split UTF-8, CRLF, data lines and the final unterminated frame', async () => {
+    const text = ': keepalive\r\n\r\nid: 7\r\nevent: CHUNK\r\ndata: 你好\r\ndata: 🐋\r\n\r\nevent: END\r\ndata: {}'
+    const bytes = new TextEncoder().encode(text)
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < bytes.length; offset += 1) {
+          controller.enqueue(bytes.subarray(offset, offset + 1))
+        }
+        controller.close()
+      },
+    })
+    const frames = []
+    for await (const frame of readFrames(body.getReader(), { firstEventMs: 0, idleMs: 0 })) {
+      frames.push(frame)
+    }
+    expect(frames).toEqual([
+      { id: '7', event: 'CHUNK', data: '你好\n🐋' },
+      { event: 'END', data: '{}' },
+    ])
+  })
+
   it('raises StreamSilenceError when the socket goes quiet', async () => {
     const stream = controlled()
     const started = Date.now()

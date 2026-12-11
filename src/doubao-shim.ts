@@ -1,9 +1,6 @@
-import { appendFileSync, createWriteStream } from 'node:fs'
-import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Transform, Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
 /**
  * Loopback shim for the Doubao route.
  *
@@ -67,7 +64,6 @@ import {
   type ChatRequestOptions,
   type DoubaoErrorKind,
   type ProjectBinding,
-  type DoubaoImage,
   type DoubaoImageAttachment,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
@@ -108,11 +104,11 @@ import { homeDir } from './doubao-profile.ts'
 import {
   buildToolContract,
   parseToolCalls,
-  toolResultAsText,
   type EmulatedToolCall,
   type InboundTool,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
+import { buildImagePrompt, fitPromptToByteBudget, flattenContent, isImageModel, type PromptFit } from './doubao-prompt.ts'
 import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } from './doubao-live-text.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 import {
@@ -127,6 +123,13 @@ import {
   type ImagesDataItem,
 } from './doubao-imagegen.ts'
 
+import { createRequestLifecycle, createStreamSink, DoubaoRequestTimeoutError, type DoubaoRequestLifecycle } from './doubao-http-response.ts'
+import { imageMarkdownLocal } from './doubao-image-cache.ts'
+
+export { imageCacheDir, imageMarkdown, imageMarkdownLocal, pruneImageCache } from './doubao-image-cache.ts'
+export { buildImagePrompt, buildPrompt, fitPromptToByteBudget, type PromptFit } from './doubao-prompt.ts'
+export { createRequestLifecycle, createStreamSink, DOUBAO_STREAM_IDLE_TIMEOUT_MS, type DoubaoStreamSink } from './doubao-http-response.ts'
+
 /** Hostnames the inbound half will accept. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
@@ -136,9 +139,6 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
  * ceiling that rejected ordinary phone photos before they could be decoded.
  */
 const MAX_BODY_BYTES = MAX_INBOUND_BODY_BYTES
-
-/** Streaming idle ceiling while one read is outstanding. */
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
 
 /** Strip a port and IPv6 brackets from a Host/Origin hostname. */
 function hostnameOfHost(host: string): string {
@@ -279,6 +279,22 @@ interface InboundChatRequest {
    * tool emulation is switched on, where they become the prompt contract.
    */
   tools?: InboundTool[]
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isInboundChatRequest(body: unknown): body is InboundChatRequest {
+  if (!isJsonObject(body)) return false
+  const { model, messages, tools } = body
+  if (model !== undefined && typeof model !== 'string') return false
+  if (tools !== undefined && (!Array.isArray(tools) || !tools.every(isJsonObject))) return false
+  return messages === undefined || (Array.isArray(messages) && messages.every(message =>
+    isJsonObject(message) && (message.tool_calls == null || (
+      Array.isArray(message.tool_calls) && message.tool_calls.every(isJsonObject)
+    )),
+  ))
 }
 
 /**
@@ -434,523 +450,6 @@ export function requestOptions(
   }
 }
 
-/**
- * Render generated images as Markdown so they survive a text-only transport.
- *
- * The OpenAI surface pi-ai speaks has no image part on the assistant side, so
- * the URL in text is what reaches the user — and it is also what makes the
- * Harness able to download the file afterwards.
- */
-export function imageMarkdown(images: readonly DoubaoImage[]): string {
-  if (images.length === 0) return ''
-  return images
-    .map((image, i) => `![豆包生图 ${i + 1}](${markdownSafeUrl(image.url)})`)
-    .join('\n\n')
-}
-
-/**
- * Where generated pictures are kept.
- *
- * `DSH_DOUBAO_IMAGES_DIR` overrides it — for a small system drive, a roaming
- * profile, or a test fixture. The default sits next to the credential cache so
- * the whole plugin owns one directory under `~/.dsh`.
- */
-export function imageCacheDir(): string {
-  const override = process.env.DSH_DOUBAO_IMAGES_DIR?.trim()
-  return override !== undefined && override !== '' ? override : join(homeDir(), '.dsh', 'doubao-images')
-}
-
-/** Per-download deadline. A CDN that goes quiet used to hang the turn forever. */
-const IMAGE_DOWNLOAD_TIMEOUT_MS = 20_000
-
-/**
- * Largest single picture worth keeping.
- *
- * A 2048×2048 JPEG is well under 8 MB; 24 MB is enough head-room for a
- * lossless take while still bounding what one upstream response can pin on
- * disk. Past the cap the picture is dropped and the URL stays in its place.
- */
-const IMAGE_MAX_BYTES = 24 * 1024 * 1024
-
-/**
- * How many pictures one turn will save locally.
- *
- * The rest keep their (already Markdown-safe) URLs: a runaway creation block
- * with fifty images is a bug upstream, not a reason to start fifty downloads.
- */
-const IMAGE_MAX_EMBEDDED = 8
-
-/** Pictures older than this are pruned at startup. */
-const IMAGE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
-/**
- * And an abandoned download is given up on much sooner.
- *
- * A `.part` file means the process died (or the socket did) between `create`
- * and `rename`; nobody will ever reference it, so keeping it for the full
- * picture lifetime only wastes the disk it occupies.
- */
-const IMAGE_PART_TTL_MS = 24 * 60 * 60 * 1000
-/** And the directory as a whole is kept under this. */
-const IMAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024
-
-/**
- * IMAGEGEN_LOCAL_FILE: download the picture and reference it locally.
- *
- * The Harness renders local files reliably; a signed CDN URL in Markdown shows
- * up as 「图片无法预览」 (the `~tplv-…` segment breaks link parsing and the
- * origin may be blocked). Saving the bytes next to the session sidesteps both.
- *
- * Returns Markdown with the local path, or the remote URL when the download
- * fails — a broken preview is better than a missing picture.
- *
- * PERF and SAFETY, in the order they were fixed:
- *
- * 1. Downloads run CONCURRENTLY. They were a `for` loop with `await`, so a
- *    four-image turn paid the sum of four round trips while the stream's
- *    `finish_reason` chunk waited behind them (measured 608 ms → 165 ms).
- * 2. Bytes are STREAMED to disk through `pipeline`, not buffered. `arrayBuffer()`
- *    held the whole picture in memory, and `writeFileSync` then blocked the
- *    event loop for the duration of the write — every other session's stream
- *    stalled with it. Peak memory per image is now one stream chunk.
- * 3. Each download has its own deadline and a hard size cap: a slow or
- *    oversized response cannot hold the turn or the disk.
- * 4. The file name carries a random suffix. Same-second, same-index turns
- *    (two chats drawing at once) used to overwrite each other's pictures.
- * 5. A `.part` file is used and renamed on success, so a failed download never
- *    leaves a truncated image behind under a name that looks finished.
- */
-export async function imageMarkdownLocal(
-  images: readonly DoubaoImage[],
-  options: { maxBytes?: number } = {},
-): Promise<string> {
-  if (images.length === 0) return ''
-  const maxBytes = options.maxBytes ?? IMAGE_MAX_BYTES
-  const dir = imageCacheDir()
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-  try {
-    await mkdir(dir, { recursive: true })
-  } catch {
-    // An unwritable directory is not fatal: every image falls back to its URL.
-  }
-
-  const parts = await Promise.all(images.map(async (image, i): Promise<string> => {
-    const label = `豆包生图 ${i + 1}`
-    const fallback = `![${label}](${markdownSafeUrl(image.url)})`
-    if (i >= IMAGE_MAX_EMBEDDED) return fallback
-    // The suffix keeps concurrent turns apart; the index keeps the pictures in
-    // the order Doubao produced them.
-    const file = join(dir, `doubao-${stamp}-${randomBytes(3).toString('hex')}-${i + 1}.png`)
-    const temp = `${file}.part`
-    try {
-      const res = await fetch(image.url, {
-        signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
-      })
-      if (!res.ok || res.body === null) return fallback
-      let received = 0
-      let tooLarge = false
-      const meter = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          received += chunk.length
-          if (received > maxBytes) {
-            tooLarge = true
-            callback(new Error('image exceeds the local cache size cap'))
-            return
-          }
-          callback(null, chunk)
-        },
-      })
-      const source = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0])
-      await pipeline(source, meter, createWriteStream(temp))
-      if (tooLarge) {
-        await rm(temp, { force: true }).catch(() => {})
-        return fallback
-      }
-      await rename(temp, file)
-      return `![${label}](${file.replace(/\\/g, '/')})`
-    } catch {
-      // Timeout, aborted body, size cap, unwritable disk: leave the URL.
-      await rm(temp, { force: true }).catch(() => {})
-      return fallback
-    }
-  }))
-  return parts.join('\n\n')
-}
-
-/**
- * Trim the picture cache: age first, then total size.
- *
- * Both bounds exist because the directory is otherwise unbounded — a heavy
- * image user accumulates hundreds of megabytes that nothing ever revisits,
- * and it lives in the user's home directory rather than under any store
- * with an eviction policy. Pruning runs at plugin startup (never on the
- * request path) and only touches files this plugin writes, including
- * abandoned `.part` leftovers.
- *
- * Returns `{ removed, keptBytes }` for the diagnostics line; failures are
- * swallowed because a cache that cannot be cleaned must not stop the plugin.
- */
-export async function pruneImageCache(options: {
-  dir?: string
-  now?: number
-  ttlMs?: number
-  maxBytes?: number
-} = {}): Promise<{ removed: number; keptBytes: number }> {
-  const dir = options.dir ?? imageCacheDir()
-  const now = options.now ?? Date.now()
-  const ttlMs = options.ttlMs ?? IMAGE_CACHE_TTL_MS
-  const maxBytes = options.maxBytes ?? IMAGE_CACHE_MAX_BYTES
-  let removed = 0
-  try {
-    const entries = await readdir(dir, { withFileTypes: true })
-    const kept: Array<{ path: string; size: number; mtimeMs: number }> = []
-    for (const entry of entries) {
-      if (!entry.isFile() || !/^doubao-.*\.(png|part)$/.test(entry.name)) continue
-      const path = join(dir, entry.name)
-      try {
-        const info = await stat(path)
-        const ageLimit = entry.name.endsWith('.part') ? Math.min(ttlMs, IMAGE_PART_TTL_MS) : ttlMs
-        if (now - info.mtimeMs > ageLimit) {
-          await rm(path, { force: true })
-          removed += 1
-          continue
-        }
-        kept.push({ path, size: info.size, mtimeMs: info.mtimeMs })
-      } catch {
-        // Vanished or unreadable between readdir and stat: nothing to do.
-      }
-    }
-    let keptBytes = kept.reduce((total, file) => total + file.size, 0)
-    if (keptBytes > maxBytes) {
-      // Oldest first: the newest pictures are the ones a session still references.
-      kept.sort((a, b) => a.mtimeMs - b.mtimeMs)
-      for (const file of kept) {
-        if (keptBytes <= maxBytes) break
-        try {
-          await rm(file.path, { force: true })
-          keptBytes -= file.size
-          removed += 1
-        } catch {
-          /* best effort */
-        }
-      }
-    }
-    return { removed, keptBytes }
-  } catch {
-    // No directory yet, or unreadable: nothing cached, nothing to prune.
-    return { removed, keptBytes: 0 }
-  }
-}
-
-/**
- * IMAGEGEN_URL_SAFE: make a CDN URL survive Markdown link parsing.
- *
- * Doubao's signed URLs carry `~tplv-…` and `x-signature=…%3D`. A bare `~` is the
- * strikethrough marker, so the link breaks and the Harness renders
- * 「图片无法预览：*」 instead of the picture. Percent-encoding the path segment
- * keeps the bytes identical while removing the ambiguous characters.
- */
-function markdownSafeUrl(raw: string): string {
-  if (typeof raw !== 'string' || raw === '') return ''
-  // Split query off so its separators are not re-encoded.
-  const q = raw.indexOf('?')
-  const path = q === -1 ? raw : raw.slice(0, q)
-  const query = q === -1 ? '' : raw.slice(q)
-  const safePath = path.replace(/~/g, '%7E').replace(/\(/g, '%28').replace(/\)/g, '%29')
-  const safeQuery = query.replace(/\(/g, '%28').replace(/\)/g, '%29')
-  return safePath + safeQuery
-}
-
-/**
- * Flatten pi-ai's content shapes (string | block array) into plain text.
- *
- * Doubao's endpoint takes one `text_block`, so multimodal blocks are not
- * forwarded: this provider advertises text-only input and the adapter never
- * offers anything else.
- */
-function flattenContent(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-  const parts: string[] = []
-  for (const block of content) {
-    if (typeof block === 'string') { parts.push(block); continue }
-    if (block && typeof block === 'object') {
-      const record = block as { type?: string; text?: unknown; content?: unknown }
-      if (typeof record.text === 'string') parts.push(record.text)
-      else if (typeof record.content === 'string') parts.push(record.content)
-    }
-  }
-  return parts.join('\n')
-}
-
-/**
- * Assemble the final prompt from the inbound transcript.
- *
- * Doubao's endpoint carries one user message; a multi-turn transcript is
- * flattened newest-last with role prefixes so the model still sees the
- * history. The system prompt is folded in as context rather than dropped.
- *
- * A `role: "tool"` message becomes a `[tool result] …` line, which is the exact
- * shape the tool contract promises — the model is asked to recognise that prefix,
- * so the two sides must not drift apart.
- */
-
-/**
- * Whether this turn targets the image alias.
- *
- * DSH may spell the model id with a provider prefix (`doubao/image-gen`) or in
- * another case; a missed match silently falls back to the full agent prompt,
- * which is how framework text ended up drawn into the picture.
- */
-function isImageModel(model: string | undefined): boolean {
-  if (typeof model !== 'string' || model === '') return false
-  const tail = model.includes('/') ? model.slice(model.lastIndexOf('/') + 1) : model
-  return tail.trim().toLowerCase() === DOUBAO_IMAGE_MODEL_ID
-}
-
-/**
- * IMAGEGEN_PROMPT: pick the sentence the user actually typed.
- *
- * The transcript DSH hands us is not just that sentence: it carries the
- * developer prompt, a runtime snapshot, the skill catalog, the MCP listing and
- * memory pages, each as its own `user` message. Taking the last user message
- * therefore picked up a `<system-reminder>` block, and Doubao drew that text
- * into the picture — the reported "turn 1 step 1 / tup / tun" artefacts.
- *
- * A picture description is short and plain, so a message qualifies only when it
- * is bounded in length and carries no known marker or XML-ish wrapper.
- */
-const FRAMEWORK_MARKERS = [
-  'Current runtime context',
-  'Current working directory:',
-  'Time sampled while preparing',
-  'Elapsed since the preceding',
-  'Available skills:',
-  '[Plugin context from',
-  '[the previous turn was interrupted',
-  '<system-reminder>',
-  '<available_skills>',
-  '<mcp_catalog>',
-  '<hindsight_pages>',
-  '<hindsight_page_refresh>',
-  '<hindsight_knowledge',
-  'A skill is a reusable set of task-specific instructions',
-  'The following MCP servers are available',
-  'You are an AI agent powered by',
-]
-
-/** Anything longer than this is machine context, not a picture request. */
-const MAX_IMAGE_PROMPT_CHARS = 2000
-
-function stripInjectedBlocks(text: string): string {
-  return text
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
-    .replace(/<hindsight_page_refresh>[\s\S]*?<\/hindsight_page_refresh>/g, '')
-    .trim()
-}
-
-function looksLikeFramework(text: string): boolean {
-  const head = text.slice(0, 400)
-  if (head.startsWith('<')) return true
-  if (/^[<\[]/.test(head) && head.includes('>')) return true
-  return FRAMEWORK_MARKERS.some((marker) => head.includes(marker))
-}
-
-export function buildImagePrompt(
-  all: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
-  outgoing: ReadonlyArray<{ role?: string; content?: unknown; name?: string }>,
-): string {
-  const source = all.length > 0 ? all : outgoing
-  let fallback = ''
-  for (let i = source.length - 1; i >= 0; i -= 1) {
-    const message = source[i]
-    if (message === undefined) continue
-    if ((message.role ?? 'user') !== 'user') continue
-    const text = stripInjectedBlocks(flattenContent(message.content))
-    if (text === '' || looksLikeFramework(text)) continue
-    if (text.length <= MAX_IMAGE_PROMPT_CHARS) return text
-    if (fallback === '') fallback = text.slice(0, MAX_IMAGE_PROMPT_CHARS)
-  }
-  return fallback
-}
-
-type PromptMessage = {
-  role?: string
-  content?: unknown
-  name?: string
-  tool_calls?: TokenizableToolCall[]
-}
-
-/**
- * Render ONE message as the turn `buildPrompt` would append, or `undefined`
- * when it contributes nothing.
- *
- * Split out of `buildPrompt` so the byte fitter can score each turn once
- * instead of re-assembling the whole transcript per candidate. Both paths must
- * agree byte-for-byte, and the only way to keep that true is to share the
- * renderer rather than copy the rules.
- */
-function renderTurn(message: PromptMessage): string | undefined {
-  const text = flattenContent(message.content)
-  const role = message.role ?? 'user'
-  if (role === 'tool') {
-    return text ? toolResultAsText(message.name, text) : undefined
-  }
-  // Replay an assistant turn that carried tool calls back into the prompt as
-  // the same ```doubao-tool fence the model is asked to emit, so a continued
-  // conversation keeps the call/result pairing the emulation depends on. An
-  // assistant message can have empty content but non-empty tool_calls, so this
-  // branch must run BEFORE the empty-text skip below.
-  if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-    const fencedCalls = message.tool_calls
-      .map((tc) => {
-        const fnName = tc.function?.name ?? ''
-        const rawArgs = tc.function?.arguments
-        // arguments is typed `unknown` (OpenAI wire = JSON string, but a caller
-        // may hand us an already-parsed object). Only parse when it is a string.
-        let parsedArgs: unknown = rawArgs ?? {}
-        if (typeof rawArgs === 'string') {
-          try {
-            parsedArgs = JSON.parse(rawArgs)
-          } catch {
-            /* keep the raw string when it is not valid JSON */
-          }
-        }
-        return `\`\`\`doubao-tool\n${JSON.stringify({ name: fnName, arguments: parsedArgs })}\n\`\`\``
-      })
-      .join('\n\n')
-    const trimmed = text.trim()
-    const combined = trimmed ? `${trimmed}\n\n${fencedCalls}` : fencedCalls
-    return `[assistant] ${combined}`
-  }
-  if (!text) return undefined
-  return role === 'user' ? text : `[${role}] ${text}`
-}
-
-export function buildPrompt(messages: PromptMessage[] | undefined): string {
-  if (!Array.isArray(messages) || messages.length === 0) return ''
-  const turns: string[] = []
-  for (const message of messages) {
-    const turn = renderTurn(message)
-    if (turn !== undefined) turns.push(turn)
-  }
-  return turns.join('\n\n')
-}
-
-/**
- * Room left under the hard body ceiling for the JSON envelope, headers and the
- * fields the shim adds around the prompt (model keys, client_meta, ext).
- */
-const DOUBAO_BODY_SAFETY_BYTES = 8_192
-/** Conservative prompt target, below the measured 256 KiB rejection wall. */
-const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
-
-/** What {@link fitPromptToByteBudget} returns. */
-export interface PromptFit<T> {
-  messages: T[]
-  dropped: number
-  truncated: boolean
-  /**
-   * The assembled prompt, when the fitter had to render the turns anyway.
-   *
-   * The caller appends the tool contract to this string and posts it, so
-   * returning it here saves a second full assembly of a transcript that was
-   * just walked byte by byte.
-   */
-  prompt?: string
-}
-
-/**
- * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
- * turns first.
- *
- * This is the backstop the token-based compactor cannot provide. Compaction
- * reasons in TOKENS against the declared window, but the server rejects on the
- * UTF-8 BYTES of the finished request — and the finished request includes the
- * tool contract, which is appended after the transcript and is invisible to the
- * token meter (131 real DSH schemas measure ~139 KB on their own). So a session
- * can sit comfortably under the token threshold and still be rejected, which is
- * exactly the loop this ends.
- *
- * Keeps the newest turns and always keeps the final message, because that is
- * the turn being answered. Truncating an earlier turn is lossy; dropping the
- * question would be wrong.
- */
-export function fitPromptToByteBudget<T extends PromptMessage>(
-  messages: readonly T[],
-  contractText: string,
-): PromptFit<T> {
-  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
-  if (messages.length === 0) return { messages: [], dropped: 0, truncated: false, prompt: '' }
-
-  // Render each turn ONCE and keep its byte size. The previous implementation
-  // re-assembled the whole transcript for every candidate prefix it tried, which
-  // is O(n^2) string work and allocation on the request path: a 240-message
-  // session cost ~2.2 ms and ~50 MB of garbage per turn. A suffix sum makes
-  // "how many oldest turns can go" a binary search over numbers.
-  const turns: Array<{ index: number; text: string; bytes: number }> = []
-  for (let i = 0; i < messages.length; i += 1) {
-    const text = renderTurn(messages[i] as PromptMessage)
-    if (text === undefined) continue
-    turns.push({ index: i, text, bytes: Buffer.byteLength(text, 'utf8') })
-  }
-  if (turns.length === 0) {
-    return { messages: [...messages], dropped: 0, truncated: false, prompt: '' }
-  }
-
-  // Byte size of each suffix, separators included: turns.join('\n\n').
-  const suffix = new Array<number>(turns.length)
-  let total = 0
-  for (let k = turns.length - 1; k >= 0; k -= 1) {
-    total += turns[k]!.bytes + (k < turns.length - 1 ? 2 : 0)
-    suffix[k] = total
-  }
-  const assemble = (from: number): string =>
-    turns.slice(from).map((turn) => turn.text).join('\n\n')
-
-  if (suffix[0]! <= budget) {
-    return { messages: [...messages], dropped: 0, truncated: false, prompt: assemble(0) }
-  }
-
-  // Smallest start whose suffix fits. Suffix sizes strictly decrease as the
-  // start moves right, so this is a binary search, not a scan.
-  let lo = 0
-  let hi = turns.length - 1
-  let keepFrom = -1
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    if (suffix[mid]! <= budget) {
-      keepFrom = mid
-      hi = mid - 1
-    } else {
-      lo = mid + 1
-    }
-  }
-
-  if (keepFrom === -1) {
-    // A single message is still over budget. Cut its text, keeping the tail (the
-    // end of the last user message is what the turn is about).
-    const last = messages[messages.length - 1] as T
-    const text = typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
-    const overshoot = suffix[turns.length - 1]! - budget
-    const charsToCut = Math.min(text.length, Math.max(0, overshoot) + 1)
-    const clipped = { ...last, content: text.slice(charsToCut) } as T
-    return {
-      messages: [clipped],
-      dropped: messages.length - 1,
-      truncated: true,
-      prompt: renderTurn(clipped as PromptMessage) ?? '',
-    }
-  }
-
-  const firstKept = turns[keepFrom]!
-  return {
-    messages: messages.slice(firstKept.index),
-    dropped: firstKept.index,
-    truncated: false,
-    prompt: assemble(keepFrom),
-  }
-}
-
 export interface DoubaoShimOptions {
   /** Resolve credentials per request, so a re-login is picked up without a restart. */
   resolveCredentials?: () => DoubaoCredentials
@@ -1077,247 +576,6 @@ function revokeSession(): void {
 }
 
 /**
- * Per-request cancellation and liveness.
- *
- * Two failures share one root cause: nothing ever told the upstream turn to
- * stop. A client that hung up (Stop button, window closed, Harness shutting
- * down) left Doubao generating for minutes — spending quota on an answer nobody
- * would read — and a stream that went silent held the request open with no way
- * out. Both end in `signal` being aborted, which reaches the socket through
- * `fetch`, not just our side of it.
- *
- * `release` is wired to the response's own terminal events so every exit path
- * (finished, failed, client gone) tears the watchdog down without each branch
- * having to remember.
- */
-export function createRequestLifecycle(
-  res: ServerResponse,
-  options: { idleMs?: number } = {},
-): { signal: AbortSignal; onActivity: () => void; clientGone: () => boolean; release: () => void; abortUpstream: (reason?: Error) => void } {
-  const idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
-  const abort = new AbortController()
-  let gone = false
-  const onClose = (): void => {
-    // `close` also fires after a normal end; only a close before the response
-    // finished means the caller left.
-    if (res.writableEnded) return
-    gone = true
-    abort.abort()
-  }
-  res.on('close', onClose)
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const disarm = (): void => {
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
-  }
-  /** Reset the watchdog: an upstream delta is proof of life. */
-  const onActivity = (): void => {
-    disarm()
-    timer = setTimeout(() => {
-      abort.abort(new Error(
-        `豆包 ${Math.round(idleMs / 1000)} 秒内没有返回任何数据，已中止本次请求。`,
-      ))
-    }, idleMs)
-    timer.unref?.()
-  }
-  const release = (): void => {
-    disarm()
-    res.off('close', onClose)
-  }
-  res.once('finish', release)
-  res.once('close', release)
-  onActivity()
-  /**
-   * Hard-abandon the upstream fetch after a terminal failure.
-   *
-   * `reader.cancel()` only lets go of the body; aborting the signal closes the
-   * socket itself, which is the same reach `stop` has — without it a failed
-   * turn leaves Doubao generating into a connection nobody reads.
-   */
-  const abortUpstream = (reason?: Error): void => {
-    abort.abort(reason ?? new Error('豆包上游请求已中止。'))
-  }
-  return { signal: abort.signal, onActivity, clientGone: () => gone, release, abortUpstream }
-}
-
-/**
- * SSE response sink: bounded flow control plus a keep-alive comment.
- *
- * Both halves come from failures that are invisible until they are expensive.
- *
- * 1. `res.write()` returns `false` once the socket's buffer is full, and every
- *    call site here ignored it. A client reading slower than Doubao produces —
- *    a paused window, a debugger, a host doing its own work mid-stream —
- *    therefore made Node buffer the REST of the turn in memory, with no ceiling
- *    and no symptom until the process grew. The queue below is bounded; past
- *    the cap the turn is failed with a message the user can act on instead of
- *    quietly eating the host's heap.
- *
- * 2. A stream that sends nothing for minutes is indistinguishable from a dead
- *    one to every hop in between. A `:`-prefixed line is a legal SSE no-op that
- *    the OpenAI SDK's decoder drops outright (`line.startsWith(':') -> null`),
- *    but it is still bytes on the wire: the client's own idle watchdog is
- *    refreshed, and a proxy that reaps silent connections keeps ours.
- *
- * The heartbeat deliberately does NOT feed this plugin's idle watchdog — that
- * one must still fire when DOUBAO itself goes quiet. It only keeps the CLIENT
- * from timing out first, which used to produce two different error messages for
- * one identical stall.
- */
-export interface DoubaoStreamSink {
-  /** Queue-or-write one chunk, honouring backpressure, coalescing per tick. */
-  write(text: string): void
-  /** Emit one SSE comment line; skipped while the socket is backed up. */
-  beat(): void
-  /**
-   * Hand anything still queued to the socket RIGHT NOW.
-   *
-   * Required before `res.end()`: writes are coalesced into a microtask, and
-   * ending the response first would drop the last batch on the floor.
-   */
-  flush(): void
-  dispose(): void
-}
-
-/** A client this far behind is not coming back; fail the turn instead of buffering. */
-const SSE_MAX_QUEUED_BYTES = 4 * 1024 * 1024
-
-/** Silence after which the client gets a comment line to chew on. */
-const SSE_HEARTBEAT_MS = 15_000
-
-export function createStreamSink(
-  res: ServerResponse,
-  options: { heartbeatMs?: number; maxQueuedBytes?: number; onOverflow?: (error: Error) => void } = {},
-): DoubaoStreamSink {
-  const heartbeatMs = options.heartbeatMs ?? SSE_HEARTBEAT_MS
-  const maxQueuedBytes = options.maxQueuedBytes ?? SSE_MAX_QUEUED_BYTES
-
-  let blocked = false
-  /** Chunks not yet handed to the socket, each with its precomputed size. */
-  let queued: Array<{ text: string; bytes: number }> = []
-  let queuedBytes = 0
-  let flushScheduled = false
-  let disposed = false
-  let lastWriteAt = Date.now()
-
-  const usable = (): boolean => !disposed && !res.writableEnded && !res.destroyed
-
-  const clearQueue = (): void => {
-    queued = []
-    queuedBytes = 0
-  }
-
-  /**
-   * Hand the whole pending batch to the socket as ONE write.
-   *
-   * WHY. A read from Doubao routinely carries dozens of frames, and each of
-   * them used to be its own `res.write()`. Measured on a loopback socket: 5 000
-   * SSE chunks cost 36–54 ms written one by one and 2.6–3.3 ms written as a
-   * batch — every write pays a syscall plus a chunked-encoding frame, and the
-   * client receives the same bytes either way (SSE delimits with `data:` blocks,
-   * not with transport chunks).
-   *
-   * `res.write` returning false does NOT mean the bytes were lost: they are in
-   * Node's socket buffer, and the only consequence is that we must stop writing
-   * until `drain`.
-   */
-  const pumpNow = (force = false): void => {
-    if (queuedBytes === 0) return
-    if (disposed || !usable()) {
-      clearQueue()
-      return
-    }
-    // `force` exists for `flush()`: at the end of a turn the response is about
-    // to close, so handing the batch to Node (even though the socket is full)
-    // is the only way those bytes ever reach the client. `blocked` is advisory.
-    if (blocked && !force) return
-    const batch = queued
-    queued = []
-    queuedBytes = 0
-    lastWriteAt = Date.now()
-    if (!res.write(batch.map((entry) => entry.text).join(''))) blocked = true
-  }
-
-  /** Coalesce every write made in this tick into one socket write. */
-  const scheduleFlush = (): void => {
-    if (flushScheduled) return
-    flushScheduled = true
-    queueMicrotask(() => {
-      flushScheduled = false
-      pumpNow()
-    })
-  }
-
-  const flush = (): void => {
-    flushScheduled = false
-    pumpNow(true)
-  }
-
-  const write = (text: string): void => {
-    if (!usable()) return
-    const bytes = Buffer.byteLength(text)
-    lastWriteAt = Date.now()
-    // Fast path: nothing pending, so the first chunk of a burst goes out at
-    // once and interactive latency does not wait for the tick to end.
-    //
-    // The tick is then marked open: everything else that arrives before the
-    // microtask runs is collected and sent as ONE write. Without this marker a
-    // burst would take the fast path once per chunk (the queue never has
-    // anything in it), which is exactly the per-event write this exists to
-    // avoid.
-    if (!blocked && queuedBytes === 0 && !flushScheduled) {
-      if (!res.write(text)) blocked = true
-      scheduleFlush()
-      return
-    }
-    if (queuedBytes + bytes > maxQueuedBytes) {
-      clearQueue()
-      options.onOverflow?.(new Error(
-        `客户端读取过慢，已中止本轮：未发送的缓冲超过 ${Math.round(maxQueuedBytes / 1048576)} MB。`,
-      ))
-      return
-    }
-    queued.push({ text, bytes })
-    queuedBytes += bytes
-    if (!blocked) scheduleFlush()
-  }
-
-  const onDrain = (): void => {
-    blocked = false
-    pumpNow()
-  }
-  res.on('drain', onDrain)
-
-  const timer = setInterval(() => {
-    if (!usable() || blocked) return
-    if (Date.now() - lastWriteAt < heartbeatMs) return
-    // Skip the queue on purpose: a backed-up socket already has bytes to
-    // deliver, and a heartbeat is the first thing that may be dropped.
-    lastWriteAt = Date.now()
-    if (res.write(': keepalive\n\n')) return
-    blocked = true
-  }, Math.max(500, Math.floor(heartbeatMs / 2)))
-  timer.unref?.()
-
-  const dispose = (): void => {
-    if (disposed) return
-    disposed = true
-    clearInterval(timer)
-    res.off('drain', onDrain)
-    clearQueue()
-  }
-  res.once('finish', dispose)
-  res.once('close', dispose)
-
-  return {
-    write,
-    beat: () => { if (!blocked) write(': keepalive\n\n') },
-    flush,
-    dispose,
-  }
-}
-
-/**
  * How long a COLD quota read may hold up a turn.
  *
  * The quota summary endpoint is a convenience check, not a gate the upstream
@@ -1437,26 +695,25 @@ function switchAccountForRetry(
     accountCandidates?: AccountCandidate[]
   },
   error: unknown,
-  sawOutput: boolean,
-  turnAccepted: boolean,
-): AccountCandidate | undefined {
-  if (sawOutput || turnAccepted) return undefined
-  if (!(error instanceof DoubaoUpstreamError)) return undefined
+  attempt: number,
+  progress: { started?: boolean; output?: boolean } = {},
+): boolean {
+  if (progress.output || progress.started || !(error instanceof DoubaoUpstreamError)) return false
   const kind = classifyDoubaoFailure(error)
   const verdict = rotationFor(kind)
   // Record the failure even when no switch is taken, so the next turn prefers a
   // different account instead of walking into the same wall.
   if (accounting.accountId !== undefined) markAccountUnhealthy(accounting.accountId, kind)
-  if (!verdict.rotate) return undefined
+  if (!verdict.rotate || attempt + 1 >= MAX_ACCOUNT_ATTEMPTS) return false
   const next = nextAccountCandidate(accounting.accountCandidates ?? [], accounting.accountId)
-  if (next === undefined) return undefined
+  if (next === undefined) return false
   accounting.credentials = next.credentials
   accounting.accountId = next.id
   // A rate-limit verdict is about this moment, not about the user's choice of
   // default account: switching the persisted account there would silently move
   // them somewhere they never picked.
   if (verdict.persist) setActiveAccount(next.id, 'auto')
-  return next
+  return true
 }
 
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
@@ -1654,41 +911,33 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     return timingSafeEqual(a, b)
   }
 
-  /**
-   * Read a size-capped request body. Rejects over-limit and wrong content types.
-   *
-   * An over-limit body RESOLVES ONCE with `undefined` but does not destroy the
-   * socket: the caller still has to write the 413, and destroying the request
-   * first left it writing into a dead connection, so the client saw a bare
-   * `fetch failed` instead of a status it could report. Buffering stops at the
-   * ceiling and the rest of the body is drained, so an oversized upload costs
-   * no memory beyond the cap and still gets an answer.
-   */
-  function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
-    return new Promise((resolve) => {
-      const chunks: Buffer[] = []
-      let size = 0
-      let tooLarge = false
-      let settled = false
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        resolve(tooLarge ? undefined : Buffer.concat(chunks))
-      }
-      req.on('data', (chunk: Buffer) => {
+  /** Drain an oversized upload so the caller still receives the HTTP 413. */
+  async function readRequestJson(req: IncomingMessage, res: ServerResponse): Promise<{ value: unknown } | undefined> {
+    const chunks: Buffer[] = []
+    let size = 0
+    try {
+      for await (const incoming of req) {
+        if (size > MAX_BODY_BYTES) continue
+        const chunk = Buffer.isBuffer(incoming) ? incoming : Buffer.from(incoming as string)
         size += chunk.length
-        if (size > MAX_BODY_BYTES) {
-          // Over the cap: keep the socket for the 413, stop paying for bytes.
-          tooLarge = true
-          chunks.length = 0
-          return
-        }
-        if (!tooLarge) chunks.push(chunk)
-      })
-      req.on('end', finish)
-      req.on('error', finish)
-      req.on('close', finish)
-    })
+        if (size > MAX_BODY_BYTES) chunks.length = 0
+        else chunks.push(chunk)
+      }
+    } catch (error) {
+      if (req.destroyed || res.destroyed) return undefined
+      throw error
+    }
+    if (res.destroyed || !req.complete) return undefined
+    if (size > MAX_BODY_BYTES) {
+      writeOpenAIError(res, 413, 'payload_too_large', 'request body exceeds the size limit')
+      return undefined
+    }
+    try {
+      return { value: JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown }
+    } catch {
+      writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
+      return undefined
+    }
   }
 
   const server: Server = createServer((req, res) => {
@@ -1773,6 +1022,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
     if (res.writableEnded || res.destroyed) return
+    if (error instanceof DoubaoRequestTimeoutError && !res.headersSent) {
+      res.setHeader('x-should-retry', 'false')
+      writeOpenAIError(res, 504, 'timeout', error.message)
+      return
+    }
     const kind: DoubaoErrorKind = error instanceof DoubaoUpstreamError
       ? classifyDoubaoFailure(error)
       : 'network'
@@ -1820,9 +1074,8 @@ function freshTurnFor(parsed: InboundChatRequest, contractText: string): string 
   if (isImageModel(parsed.model)) return buildImagePrompt(messages, messages)
   // The byte fitter is the same one the first attempt used; rebuilding the
   // prompt raw would resend an oversized body that was already rejected.
-  const fit = fitPromptToByteBudget(messages, contractText)
-  const body = fit.prompt ?? buildPrompt(fit.messages)
-  return contractText === '' ? body : `${body}${contractText}`
+  const { prompt = '' } = fitPromptToByteBudget(messages, contractText)
+  return prompt === '' ? '' : `${prompt}${contractText}`
 }
 
 /**
@@ -1853,8 +1106,10 @@ function createTurnStopper(): {
     credentials: DoubaoCredentials,
   ) => void
   stop: (reason: string) => void
+  hasTurn: () => boolean
+  reset: () => void
 } {
-  const turnIds: { conversationId?: string; questionId?: string } = {}
+  let turnIds: { conversationId?: string; questionId?: string } = {}
   let turnCredentials: DoubaoCredentials | undefined
   let stoppedTurnKey: string | undefined
 
@@ -1863,6 +1118,11 @@ function createTurnStopper(): {
       if (ids.conversationId !== undefined) turnIds.conversationId = ids.conversationId
       if (ids.questionId !== undefined) turnIds.questionId = ids.questionId
       turnCredentials = credentials
+    },
+    hasTurn: () => turnIds.questionId !== undefined || turnIds.conversationId !== undefined,
+    reset(): void {
+      turnIds = {}
+      turnCredentials = undefined
     },
     stop(reason): void {
       const { conversationId, questionId } = turnIds
@@ -1892,10 +1152,8 @@ function createTurnStopper(): {
    * circuit valve that stops a retry loop from burning generation quota, the
    * per-turn stop request, the statistics) is reused rather than re-implemented.
    *
-   * WHAT `n` COSTS. Doubao draws one creation set per turn, so `n > 1` issues
-   * that many serial turns. Serial on purpose: the account's risk control
-   * responds to concurrent draws from one client, and a 403 mid-request would
-   * spend quota for pictures nobody received.
+   * Each upstream turn can return a set of images. Request another turn only
+   * when the caller still needs more images.
    *
    * WHAT `size` DOES. Nothing upstream — Doubao's skill takes no dimension
    * parameter, so the picture comes back at whatever size Seedream chose and the
@@ -1926,21 +1184,9 @@ function createTurnStopper(): {
       return
     }
 
-    const raw = await readBody(req)
-    if (raw === undefined) {
-      writeOpenAIError(res, 413, 'payload_too_large', 'request body exceeds the size limit')
-      return
-    }
-
-    let body: unknown
-    try {
-      body = JSON.parse(raw.toString('utf8')) as unknown
-    } catch {
-      writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
-      return
-    }
-
-    const parsed = parseImagesBody(body)
+    const body = await readRequestJson(req, res)
+    if (body === undefined) return
+    const parsed = parseImagesBody(body.value)
     if ('status' in parsed) {
       writeOpenAIError(res, parsed.status, parsed.code, parsed.message)
       return
@@ -1958,6 +1204,7 @@ function createTurnStopper(): {
 
     const accountSwitching = autoSwitchEnabled() && roster.length > 1
     const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
+    if (res.destroyed) return
     if (quota?.exhausted === true) {
       writeOpenAIError(res, 429, 'quota_exhausted',
         accountSwitching
@@ -1965,7 +1212,6 @@ function createTurnStopper(): {
           : '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
       return
     }
-    let credentials = picked.credentials
 
     /**
      * Circuit valve, keyed for this endpoint.
@@ -1987,19 +1233,21 @@ function createTurnStopper(): {
 
     const { signal, onActivity, clientGone, abortUpstream, release } = createRequestLifecycle(res)
     const startedAt = Date.now()
+    const accountState = {
+      credentials: picked.credentials,
+      accountId: picked.id,
+      accountCandidates: accountSwitching ? roster : [picked],
+    }
     const stopper = createTurnStopper()
     signal.addEventListener('abort', () => stopper.stop('abandoned-images'), { once: true })
 
     const data: ImagesDataItem[] = []
     try {
-      for (let draw = 0; draw < parsed.n; draw += 1) {
-        const accountState = {
-          credentials,
-          accountId: picked.id,
-          accountCandidates: accountSwitching ? roster : [picked],
-        }
+      while (data.length < parsed.n) {
+        onActivity()
         let result
         for (let attempt = 0; ; attempt += 1) {
+          signal.throwIfAborted()
           try {
             result = await chat(prompt, {
               modelKey: SKILL_CARRIER_MODEL_ID,
@@ -2008,91 +1256,55 @@ function createTurnStopper(): {
               credentials: accountState.credentials,
               signal,
               callbacks: {
-                // Every upstream delta proves the turn is alive: without this the
-                // idle watchdog could abort a long draw that is progressing fine.
-                onText: () => {
-                  onActivity()
-                },
-                onTurnIds: (ids) => {
-                  stopper.onTurnIds(ids, accountState.credentials)
-                },
+                onText: onActivity,
+                onTurnIds: (ids) => stopper.onTurnIds(ids, accountState.credentials),
               },
             })
             break
           } catch (error) {
-            // Read the client state BEFORE `abortUpstream`: aborting is what
-            // *we* do to a failing turn, and it sets `signal.aborted` too. Asking
-            // afterwards answers "every failure was a disconnect", which is the
-            // bug that made the first version of this route hang instead of
-            // reporting anything.
-            if (signal.aborted || clientGone()) {
-              abortUpstream(error instanceof Error ? error : undefined)
-              release()
-              return
-            }
-            const switched = switchAccountForRetry(accountState, error, false, false)
-            if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
-              stopper.stop('account-failover-images')
-              credentials = switched.credentials
-              continue
-            }
-            throw error
+            signal.throwIfAborted()
+            if (!switchAccountForRetry(accountState, error, attempt, { started: stopper.hasTurn() })) throw error
           }
         }
+        signal.throwIfAborted()
+        stopper.reset()
 
         if (result.images.length === 0) {
-          // Doubao answered with prose instead of a creation. The text is the
-          // only evidence of what it actually said, so it goes into the error.
-          const hint = typeof result.text === 'string' ? result.text.slice(0, 160) : ''
+          const hint = result.text.slice(0, 160)
           throw new Error(`豆包没有返回图片${hint === '' ? '' : `：${hint}`}`)
         }
-
         for (const image of result.images) {
           if (data.length >= parsed.n) break
           const { bytes, mimeType } = await downloadImageBytes(image.url, { signal })
+          signal.throwIfAborted()
           data.push(imageToDataItem(image, bytes, mimeType))
+          onActivity()
         }
       }
     } catch (error) {
-      // ORDER MATTERS. `clientGone()` is the honest source for "the caller left";
-      // `abortUpstream` below flips `signal.aborted` on purpose, so reading the
-      // signal after it would report every upstream failure as a disconnect and
-      // answer with nothing at all — the client would wait out its own timeout.
-      const clientLeft = clientGone() || signal.aborted
+      if (clientGone()) return
+      const failure = signal.aborted ? signal.reason : error
       statsTracker.recordFailure({
         model: DOUBAO_IMAGE_MODEL_ID,
         durationMs: Math.max(0, Date.now() - startedAt),
       })
-      abortUpstream(error instanceof Error ? error : undefined)
-      if (error instanceof DoubaoUpstreamError) bumpFailure(circuitKey)
-      if (clientLeft) {
-        release()
-        return
+      abortUpstream(failure instanceof Error ? failure : undefined)
+      if (failure instanceof DoubaoUpstreamError) bumpFailure(circuitKey)
+      if (failure instanceof ImagegenDownloadError) {
+        const status = failure.kindHint === 'timeout' ? 504 : 502
+        writeOpenAIError(res, status, failure.kindHint === 'timeout' ? 'timeout' : 'upstream_error', failure.message)
+      } else if (failure instanceof DoubaoUpstreamError || failure instanceof DoubaoRequestTimeoutError) {
+        writeFailure(res, failure)
+      } else {
+        writeOpenAIError(res, 502, 'upstream_error', failure instanceof Error ? failure.message : String(failure))
       }
-      if (error instanceof ImagegenDownloadError) {
-        const status = error.kindHint === 'timeout' ? 504 : 502
-        writeOpenAIError(res, status, error.kindHint === 'timeout' ? 'timeout' : 'upstream_error', error.message)
-        return
-      }
-      if (error instanceof DoubaoUpstreamError) {
-        writeFailure(res, error)
-        return
-      }
-      writeOpenAIError(res, 502, 'upstream_error', error instanceof Error ? error.message : String(error))
       return
-    }
-
-    if (data.length === 0) {
-      statsTracker.recordFailure({
-        model: DOUBAO_IMAGE_MODEL_ID,
-        durationMs: Math.max(0, Date.now() - startedAt),
-      })
-      writeOpenAIError(res, 502, 'upstream_error', '豆包生图没有返回可用的图片')
-      return
+    } finally {
+      release()
     }
 
     recentFailures.delete(circuitKey)
-    clearAccountCooldown(picked.id)
+    clearAccountCooldown(accountState.accountId)
     const completedAt = Date.now()
     const usage = resolveChatUsage({
       messages: [{ role: 'user', content: prompt }],
@@ -2115,7 +1327,6 @@ function createTurnStopper(): {
       model: parsed.model ?? DOUBAO_IMAGE_MODEL_ID,
       ...(parsed.size === undefined ? {} : { size: parsed.size, size_applied: false }),
     })
-    release()
   }
 
   async function streamCompletion(
@@ -2126,16 +1337,7 @@ function createTurnStopper(): {
     remember: (conversationId: string | undefined) => void,
     forget: () => void,
     emulate: boolean,
-    lifecycle: {
-      /** Aborted when the client went away or the stream went silent. */
-      signal: AbortSignal
-      /** Called on every upstream delta, to reset the idle watchdog. */
-      onActivity: () => void
-      /** True when the request's client disconnected before we finished. */
-      clientGone: () => boolean
-      /** Hard-abandon the upstream fetch after a terminal failure. */
-      abortUpstream: (reason?: Error) => void
-    },
+    lifecycle: Omit<DoubaoRequestLifecycle, 'release'>,
     accounting: {
       modelId: string
       sessionKey: string | undefined
@@ -2351,8 +1553,8 @@ function createTurnStopper(): {
         // Account failover is checked FIRST and only while the upstream has
         // produced nothing: once reasoning or prose went out, re-issuing the
         // same turn on another account would duplicate it in the client.
-        const switched = switchAccountForRetry(accounting, error, sawUpstreamOutput, turnAccepted)
-        if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
+        lifecycle.signal.throwIfAborted()
+        if (switchAccountForRetry(accounting, error, attempt, { started: turnAccepted, output: sawUpstreamOutput })) {
           // The thread belongs to the account that just failed. Resending its id
           // would either be rejected or continue a stranger's conversation, so
           // this attempt starts fresh from the full transcript.
@@ -2377,6 +1579,7 @@ function createTurnStopper(): {
         // symptom: the web session keeps thinking and burning credits after
         // 710020202) — stop it before re-issuing, while its ids are still here.
         stopActiveTurn('fallback-reissue')
+        stopper.reset()
         accounting.isContinuationTurn = false
         accounting.cachedPrefixMessages = 0
         if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
@@ -2388,8 +1591,7 @@ function createTurnStopper(): {
           // usually rejected BECAUSE it is over the 256 KiB wall, so the
           // retry resent the identical oversized body and failed the exact
           // same way — two wasted round trips instead of one recovery.
-          const reissue = fitPromptToByteBudget(parsed.messages ?? [], accounting.emulatedContractText)
-          result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + accounting.emulatedContractText, {
+          result = await chat(freshTurnFor(parsed, accounting.emulatedContractText), {
             // Preserve the attempt's images, project, task/tool declaration and
             // live callbacks. Rebuilding from requestOptions(parsed) dropped all
             // of them, so the recovery was not the same turn semantically.
@@ -2459,7 +1661,8 @@ function createTurnStopper(): {
       // Generated images have no place on the OpenAI assistant side, so they are
       // appended to the text as Markdown — which is both what the user sees and
       // what lets the Harness fetch the file afterwards.
-      const markdown = await imageMarkdownLocal(result.images)
+      const markdown = await imageMarkdownLocal(result.images, { signal: lifecycle.signal })
+      lifecycle.signal.throwIfAborted()
       if (markdown !== '') {
         markFirstToken()
         sendChunk({ choices: [{ index: 0, delta: { content: `\n\n${markdown}` }, finish_reason: null }] })
@@ -2643,23 +1846,17 @@ function createTurnStopper(): {
         writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
         return
       }
+      const body = await readRequestJson(req, res)
+      if (body === undefined) return
+      if (!isInboundChatRequest(body.value)) {
+        writeOpenAIError(res, 400, 'invalid_request', 'request body must contain valid chat messages and tools')
+        return
+      }
+      const parsed = body.value
       const accountSwitching = autoSwitchEnabled() && roster.length > 1
       const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
-      let credentials = picked.credentials
-
-      const raw = await readBody(req)
-      if (raw === undefined) {
-        writeOpenAIError(res, 413, 'payload_too_large', 'request body exceeds the size limit')
-        return
-      }
-
-      let parsed: InboundChatRequest
-      try {
-        parsed = JSON.parse(raw.toString('utf8')) as InboundChatRequest
-      } catch {
-        writeOpenAIError(res, 400, 'invalid_request', 'request body is not valid JSON')
-        return
-      }
+      if (res.destroyed) return
+      const credentials = picked.credentials
 
       const imageModel = isImageModel(parsed.model)
       const selectedOptions = requestOptions(parsed)
@@ -2736,7 +1933,7 @@ function createTurnStopper(): {
       // it here would re-walk (and re-allocate) the whole transcript for nothing.
       const promptBody = imageModel
         ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
-        : fitted.prompt ?? buildPrompt(fitted.messages)
+        : fitted.prompt ?? ''
       if (!promptBody) {
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
         return
@@ -2769,11 +1966,12 @@ function createTurnStopper(): {
         try {
           attachments = await uploadInboundImages(turnImages, { signal })
         } catch (error) {
-          if (signal.aborted) return
+          signal.throwIfAborted()
           writeOpenAIError(res, 502, 'upstream_error', `${IMAGE_UPLOAD_UNAVAILABLE} (${(error as Error).message})`)
           return
         }
       }
+      signal.throwIfAborted()
       // Diagnosis for "why did it answer something unrelated": the prompt is the
       // only thing we control, so being able to see exactly what went upstream is
       // the difference between debugging and guessing.
@@ -2842,6 +2040,7 @@ function createTurnStopper(): {
         const stopper = createTurnStopper()
         const stopActiveTurn = stopper.stop
         const turnCallbacks = {
+          onEvent: onActivity,
           onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }): void => {
             stopper.onTurnIds(ids, accountState.credentials)
           },
@@ -2861,10 +2060,8 @@ function createTurnStopper(): {
               })
               break
             } catch (error) {
-              const switched = switchAccountForRetry(accountState, error, false, false)
-              if (switched !== undefined && attempt + 1 < MAX_ACCOUNT_ATTEMPTS) {
-                stopActiveTurn('account-failover-nonstream')
-                credentials = switched.credentials
+              signal.throwIfAborted()
+              if (switchAccountForRetry(accountState, error, attempt, { started: stopper.hasTurn() })) {
                 // Same rule as the streaming path: a thread id and a delta
                 // prompt are both issued to one account and cannot travel.
                 attemptOptions = withoutThread(attemptOptions)
@@ -2878,6 +2075,7 @@ function createTurnStopper(): {
               // 710020202 stored nothing server-side, so re-issue this turn as a
               // fresh conversation instead of failing it.
               stopActiveTurn('fallback-reissue-nonstream')
+              stopper.reset()
               sessions.forget(sessionKey)
               isContinuationTurn = false
               cachedPrefixMessages = 0
@@ -2886,8 +2084,7 @@ function createTurnStopper(): {
               }
               // Same rule as the other re-issue path: fit before sending,
               // otherwise an oversized turn is rejected twice for one cause.
-              const reissue = fitPromptToByteBudget(parsed.messages ?? [], emulatedContractText)
-              result = await chat(reissue.prompt ?? buildPrompt(reissue.messages) + emulatedContractText, {
+              result = await chat(freshTurnFor(parsed, emulatedContractText), {
                 ...withoutThread(attemptOptions),
                 signal,
                 credentials: accountState.credentials,
@@ -2923,8 +2120,9 @@ function createTurnStopper(): {
           : { calls: [], text: result.text }
         const content = [
           emulated.text,
-          result.images.length > 0 ? await imageMarkdownLocal(result.images) : '',
+          await imageMarkdownLocal(result.images, { signal }),
         ].filter((part) => part !== '').join('\n\n')
+        signal.throwIfAborted()
         const usage = resolveChatUsage({
           messages: parsed.messages ?? [],
           ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
@@ -3016,6 +2214,22 @@ function createTurnStopper(): {
     return `http://127.0.0.1:${address.port}`
   }
 
+  let closing: Promise<void> | undefined
+  const close = (): Promise<void> => closing ??= (async () => {
+    sessions.flush()
+    await ready.catch(() => {})
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2_000)
+      timer.unref?.()
+      // Stop accepting new sockets before dropping active ones.
+      server.close(() => {
+        clearTimeout(timer)
+        resolve()
+      })
+      server.closeAllConnections()
+    })
+  })()
+
   return {
     baseUrl,
     baseUrlSync,
@@ -3026,24 +2240,6 @@ function createTurnStopper(): {
     },
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
-    async close() {
-      sessions.flush()
-      await ready.catch(() => {})
-      // `server.close()` only stops accepting; it waits for every live
-      // connection to end. An in-flight stream (or a keep-alive client between
-      // requests) therefore kept `dispose` pending for minutes, so the sockets
-      // are dropped explicitly.
-      server.closeAllConnections?.()
-      // `close()` still resolves only once the last connection is really gone,
-      // and a wedged socket must not hold plugin disposal hostage.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 2_000)
-        timer.unref?.()
-        server.close(() => {
-          clearTimeout(timer)
-          resolve()
-        })
-      })
-    },
+    close,
   }
 }

@@ -39,7 +39,7 @@ afterEach(async () => {
   shim = undefined
 })
 
-async function post(size: number): Promise<{ status: number; body: string }> {
+async function post(body: string | Buffer): Promise<{ status: number; body: string }> {
   const instance = createDoubaoShim({ resolveCredentials: () => credentials })
   shim = instance
   const base = await instance.baseUrl()
@@ -49,14 +49,14 @@ async function post(size: number): Promise<{ status: number; body: string }> {
       Authorization: 'Bearer ' + instance.token(),
       'content-type': 'application/json',
     },
-    body: Buffer.alloc(size, 0x78),
+    body,
   })
   return { status: response.status, body: await response.text() }
 }
 
 describe('inbound body cap', () => {
   it('answers 413 instead of dropping the connection', async () => {
-    const result = await post(MAX_INBOUND_BODY_BYTES + 1024 * 1024)
+    const result = await post(Buffer.alloc(MAX_INBOUND_BODY_BYTES + 1024 * 1024, 0x78))
     expect(result.status).toBe(413)
     expect(result.body).toContain('payload_too_large')
   })
@@ -65,10 +65,18 @@ describe('inbound body cap', () => {
     // The old cap was 4 MiB, which is smaller than a single declared image once
     // base64 is applied. Anything under the derived cap must reach the JSON
     // decoder, so the answer is 400 (not JSON) — never 413.
-    const result = await post(6 * 1024 * 1024)
+    const result = await post(Buffer.alloc(6 * 1024 * 1024, 0x78))
     expect(result.status).toBe(400)
     expect(result.body).toContain('not valid JSON')
   })
+
+  it.each(['null', '[]', '{"messages":[null]}', '{"tools":[null]}'])(
+    'rejects a malformed chat envelope %s as a request error', async body => {
+      const result = await post(body)
+      expect(result.status).toBe(400)
+      expect(result.body).toContain('invalid_request')
+    },
+  )
 
   it('derives the cap from the image contract', () => {
     expect(MAX_INBOUND_BODY_BYTES).toBe(

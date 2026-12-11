@@ -42,6 +42,8 @@ import {
   normalizeDoubaoModelId,
   recordObservedTriggerModel,
   refreshDoubaoCatalog,
+  reloadDoubaoCatalog,
+  useDoubaoCatalog,
   resetCatalogStoreForTests,
   resolveClientText,
   setDoubaoCatalogSnapshot,
@@ -155,11 +157,34 @@ describe('DoubaoCatalogStore helpers', () => {
 
     await Promise.all([refreshDoubaoCatalog(true), refreshDoubaoCatalog(true)])
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith(DOUBAO_CATALOG_PATH)
+    expect(fetchMock).toHaveBeenCalledWith(DOUBAO_CATALOG_PATH, expect.objectContaining({ signal: expect.any(AbortSignal) }))
 
     // Subsequent non-forced refresh within cooldown skips network.
     await refreshDoubaoCatalog(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('coalesces manual refreshes and discards a late polling response', async () => {
+    const old = Promise.withResolvers<Response>()
+    const refreshed = Promise.withResolvers<Response>()
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) =>
+      init?.method === 'POST' ? refreshed.promise : old.promise)
+    vi.stubGlobal('fetch', fetchMock)
+
+    const polling = refreshDoubaoCatalog(true)
+    await Promise.resolve()
+    const manual = Promise.all([reloadDoubaoCatalog(), reloadDoubaoCatalog()])
+    refreshed.resolve(Response.json(SAMPLE_CATALOG))
+    await manual
+    old.resolve(Response.json({ ok: true, models: [], error: null }))
+    await polling
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenLastCalledWith(DOUBAO_CATALOG_PATH, expect.objectContaining({
+      method: 'POST',
+      headers: { 'x-dsh-doubao-write': '1' },
+    }))
+    expect(useDoubaoCatalog()).toEqual(SAMPLE_CATALOG)
   })
 })
 

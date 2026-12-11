@@ -568,25 +568,15 @@ export function discoverModels(now = Date.now()): DoubaoModelInfo[] | undefined 
   // Cold, synchronous callers (picker open, adapter rebuild right after a
   // restart) get the persisted menu instead of the static 6, without waiting on
   // a round-trip. The periodic refresh replaces it when the TTL runs out.
-  if (httpEntries === undefined) {
-    const cached = readHttpCache(now)
-    if (cached !== undefined) {
-      httpEntries = cached.entries
-      httpFetchedAt = cached.fetchedAt
-    }
-  }
+  if (httpEntries === undefined) loadPersistedMenu(now)
   const all = discoverAllCachedModels()
   const unavailableIds = new Set(DOUBAO_UNAVAILABLE_MODELS.map((m) => m.id))
   const usable = all.filter(
     (entry) => !unavailableIds.has(entry.key) && entry.key !== DOUBAO_IMAGE_MODEL_ID,
   )
+  discoveredTaskIds.clear()
   if (usable.length === 0) return undefined
   const seenKeys = new Set(usable.map((e) => e.key))
-  // Remembered separately from `memo`: the shim's per-request lookup may run
-  // while `memo` is empty (before the first discovery, or during an
-  // invalidate), and a task-mode model absent from the static list would then
-  // silently lose its 工作任务 shape.
-  discoveredTaskIds.clear()
   const models: DoubaoModelInfo[] = usable
     // Stable order: numeric keys ascending, slugs after, so a rescan cannot
     // shuffle the picker between two identical states.
@@ -642,7 +632,16 @@ const discoveredTaskIds = new Set<string>()
 let memo: { at: number; models: DoubaoModelInfo[] } | undefined
 let httpEntries: DiscoveredEntry[] | undefined
 let httpFetchedAt = 0
-let inFlightRefresh: Promise<DoubaoModelInfo[]> | undefined
+let inFlightRefresh: { force: boolean; promise: Promise<DoubaoModelInfo[]> } | undefined
+
+function loadPersistedMenu(now: number): boolean {
+  const cached = readHttpCache(now)
+  if (cached === undefined) return false
+  httpEntries = cached.entries
+  httpFetchedAt = cached.fetchedAt
+  memo = undefined
+  return true
+}
 
 /**
  * The catalog to use right now: discovered models when the cache yields them,
@@ -697,13 +696,7 @@ export function isDiscoveredTaskModel(id: string): boolean {
 export function isMenuTaskModel(id: string | undefined): boolean {
   if (id === undefined || id === '') return false
   if (isTaskModel(id)) return true
-  if (httpEntries === undefined) {
-    const cached = readHttpCache()
-    if (cached !== undefined) {
-      httpEntries = cached.entries
-      httpFetchedAt = cached.fetchedAt
-    }
-  }
+  if (httpEntries === undefined) loadPersistedMenu(Date.now())
   const entry = httpEntries?.find((candidate) => candidate.key === id)
   return entry !== undefined && (entry.taskOnly || entry.mode === '3')
 }
@@ -717,27 +710,15 @@ export function isMenuTaskModel(id: string | undefined): boolean {
  */
 export async function refreshDiscovery(options: { force?: boolean; now?: number } = {}): Promise<DoubaoModelInfo[]> {
   const now = options.now ?? Date.now()
-  if (!options.force && httpEntries !== undefined && now - httpFetchedAt < DISCOVERY_TTL_MS) {
-    return liveModels(now)
-  }
-  if (!options.force && inFlightRefresh !== undefined) {
-    return inFlightRefresh
-  }
-  const run = (async (): Promise<DoubaoModelInfo[]> => {
-    // A menu fetched seconds ago in another process is just as good as one
-    // fetched here; only a forced refresh (the card's 刷新) skips the disk.
-    if (!options.force && httpEntries === undefined) {
-      const cached = readHttpCache(now)
-      if (cached !== undefined) {
-        httpEntries = cached.entries
-        httpFetchedAt = cached.fetchedAt
-        memo = undefined
-        return liveModels(now)
-      }
-    }
-    const credentials = loadDoubaoCredentials()
-    if (credentials.ok) {
-      try {
+  const force = options.force === true
+  if (!force && httpEntries !== undefined && now - httpFetchedAt < DISCOVERY_TTL_MS) return liveModels(now)
+  if (inFlightRefresh !== undefined && (inFlightRefresh.force || !force)) return inFlightRefresh.promise
+  if (!force && httpEntries === undefined && loadPersistedMenu(now)) return liveModels(now)
+
+  const promise = Promise.resolve().then(async (): Promise<DoubaoModelInfo[]> => {
+    try {
+      const credentials = loadDoubaoCredentials()
+      if (credentials.ok) {
         const response = await fetch(
           buildQueryUrl(ACTION_BAR_BRIEF_LIST_ENDPOINT, credentials.pairs.get('msToken')),
           {
@@ -748,31 +729,37 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
           },
         )
         if (response.ok) {
-          const parsed = parseBriefListResponse(await response.json())
-          if (parsed.length > 0) {
-            httpEntries = parsed
+          const entries = parseBriefListResponse(await response.json())
+          if (entries.length > 0 && inFlightRefresh?.promise === promise) {
+            httpEntries = entries
             httpFetchedAt = options.now ?? Date.now()
-            writeHttpCache(parsed, httpFetchedAt)
+            writeHttpCache(entries, httpFetchedAt)
             memo = undefined
           }
         }
-      } catch {
-        // Offline / auth failures degrade gracefully to local caches or static list.
       }
+    } catch {
+      // Keep the last usable menu during network or session failures.
     }
+    if (inFlightRefresh?.promise !== promise) {
+      return inFlightRefresh?.promise ?? memo?.models ?? staticModels()
+    }
+    if (force) memo = undefined
     return liveModels(options.now ?? Date.now())
-  })()
-  if (!options.force) inFlightRefresh = run
+  })
+  inFlightRefresh = { force, promise }
   try {
-    return await run
+    return await promise
   } finally {
-    if (inFlightRefresh === run) inFlightRefresh = undefined
+    if (inFlightRefresh?.promise === promise) inFlightRefresh = undefined
   }
 }
 
-/** Forget the memo — used by the card's refresh and by tests. */
+/** Forget the in-process discovery state and discard any outstanding result. */
 export function invalidateDiscovery(): void {
+  inFlightRefresh = undefined
   memo = undefined
   httpEntries = undefined
   httpFetchedAt = 0
+  discoveredTaskIds.clear()
 }
