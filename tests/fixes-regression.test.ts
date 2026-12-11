@@ -17,7 +17,8 @@ import {
 } from '../src/doubao-discovery.ts'
 import { setProfileOverride } from '../src/doubao-profile.ts'
 import { createDoubaoAdapter } from '../src/doubao-adapter.ts'
-import { registerDoubaoCatalogRoute, WRITE_HEADER } from '../src/doubao-status.ts'
+import { DOUBAO_IMAGEGEN_PATH, registerDoubaoCatalogRoute, WRITE_HEADER, type WebServerLike } from '../src/doubao-status.ts'
+import { apply, type DoubaoPluginContext } from '../src/index.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 // The HTTP-level tests must not depend on a local Doubao login: chat resolves
@@ -540,6 +541,72 @@ describe('model discovery and catalog completeness regressions', () => {
     const payload = JSON.parse(written) as { ok: boolean; models: Array<{ id: string }> }
     expect(payload.ok).toBe(true)
     expect(payload.models.map((m) => m.id)).toContain('extra-1')
+  })
+
+  it('rolls back partial web registration and releases routes when the web service reloads', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'doubao-route-lifecycle-'))
+    tempDirs.push(home)
+    vi.stubEnv('HOME', home)
+    vi.stubEnv('USERPROFILE', home)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ data: {} })))
+
+    type WebContext = { webServer: WebServerLike; effect: DoubaoPluginContext['effect'] }
+    let mountWeb: ((web: WebContext) => void) | undefined
+    const providerCleanups: Array<() => void> = []
+    const logError = vi.fn()
+    const ctx: DoubaoPluginContext = {
+      llm: {
+        registerAdapter: () => () => {},
+        registerConfigurableProviders: () => () => {},
+        registerModelDiscovery: () => () => {},
+      },
+      inject(names, mount) {
+        if (names[0] === 'webServer') mountWeb = mount as (web: WebContext) => void
+      },
+      on: () => {},
+      effect: (setup) => {
+        const cleanup = setup()
+        if (cleanup) providerCleanups.push(cleanup)
+      },
+      logger: { error: logError },
+    }
+    const paths = new Set<string>()
+    const webCleanups: Array<() => void> = []
+    let failRegistration = true
+    const web: WebContext = {
+      webServer: { register(route) {
+        if (failRegistration && route.path === DOUBAO_IMAGEGEN_PATH) throw new Error('registration failed')
+        if (paths.has(route.path)) throw new Error('duplicate route')
+        paths.add(route.path)
+        return () => { paths.delete(route.path) }
+      } },
+      effect: (setup) => {
+        const cleanup = setup()
+        if (cleanup) webCleanups.push(cleanup)
+      },
+    }
+    try {
+      apply(ctx)
+      expect(mountWeb).toBeDefined()
+      mountWeb!(web)
+      expect(logError).toHaveBeenCalledTimes(1)
+      expect(paths.size).toBe(0)
+
+      failRegistration = false
+      mountWeb!(web)
+      expect(paths.has(DOUBAO_IMAGEGEN_PATH)).toBe(true)
+      expect(webCleanups).toHaveLength(1)
+      webCleanups.pop()?.()
+      expect(paths.size).toBe(0)
+
+      mountWeb!(web)
+      expect(paths.has(DOUBAO_IMAGEGEN_PATH)).toBe(true)
+    } finally {
+      for (const cleanup of webCleanups) cleanup()
+      for (const cleanup of providerCleanups) cleanup()
+      await refreshDiscovery()
+      vi.unstubAllEnvs()
+    }
   })
 
   it('falls back gracefully in refreshDiscovery when offline without throwing', async () => {

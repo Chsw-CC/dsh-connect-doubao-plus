@@ -75,6 +75,25 @@ describe('saving a generated picture', () => {
     expect(readdirSync(dir)).toHaveLength(0)
   })
 
+  it('cancels a streaming download and clears its temporary file', async () => {
+    const cancel = vi.fn()
+    const controller = new AbortController()
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      start(body) { body.enqueue(new Uint8Array(1024)) },
+      cancel,
+    }))))
+
+    const saving = imageMarkdownLocal(images(1), { signal: controller.signal })
+    try {
+      await vi.waitFor(() => expect(readdirSync(dir).some(file => file.endsWith('.part'))).toBe(true))
+    } finally {
+      controller.abort()
+      await saving
+    }
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(readdirSync(dir)).toEqual([])
+  })
+
   it('saves at most eight pictures and links the rest by URL', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bodyResponse(64)))
     const markdown = await imageMarkdownLocal(images(10) as never)

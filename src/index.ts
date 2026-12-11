@@ -254,7 +254,25 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
   let discoveryRelease: (() => void) | undefined
+  let stopCheckin: (() => void) | undefined
   let disposed = false
+
+  const disposeProvider = (): void => {
+    if (disposed) return
+    disposed = true
+    const activeShim = shim
+    shim = undefined
+    for (const release of [stopCheckin, discoveryRelease, directoryRelease, adapterRelease]) {
+      try {
+        release?.()
+      } catch (error) {
+        ctx.logger.error('dsh-connect-doubao-plus: provider disposal failed', error)
+      }
+    }
+    void activeShim?.close().catch(error => {
+      ctx.logger.error('dsh-connect-doubao-plus: shim disposal failed', error)
+    })
+  }
 
   // The namespace the host serves, resolved once from the Loader entry.
   const settingsNs = settingsNamespaceOf(ctx)
@@ -373,15 +391,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       ? { stop: () => {}, runNow: async () => null }
       : startDoubaoAutoCheckin({ enabled: () => autoCheckinOf(current) })
 
-    ctx.effect(() => () => {
-      disposed = true
-      checkinTimer.stop()
-      adapterRelease?.()
-      directoryRelease?.()
-      discoveryRelease?.()
-      void shim?.close()
-      shim = undefined
-    })
+    stopCheckin = () => checkinTimer.stop()
+    ctx.effect(() => disposeProvider)
 
     // The shim's port is ephemeral and resolved per model read, so the first
     // snapshot after startup already points at the live port.
@@ -548,103 +559,66 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
         .on('loader/volatile-update', onSettingsChanged)
     } catch { /* the event does not exist on this host line */ }
 
-    // Read-only routes. `webServer` can mount after this row (and on Desktop may
-    // never mount), so wait reactively instead of sampling ctx.get() once.
     ctx.inject(['webServer'], (webCtx) => {
+      const routeCtx = webCtx as { webServer: WebServerLike; effect: DoubaoPluginContext['effect'] }
+      const routes: Array<() => void> = []
+      const disposeRoutes = (): void => {
+        for (const release of routes.splice(0).reverse()) {
+          try {
+            release()
+          } catch (error) {
+            ctx.logger.error('dsh-connect-doubao-plus: web route disposal failed', error)
+          }
+        }
+      }
+      const refreshModels = async (): Promise<void> => { await refreshDiscovery({ force: true }) }
+      const refreshAfterAccountChange = (): void => {
+        void refreshModels().then(notifyAdapters).catch(() => {})
+      }
+
       try {
-        const disposeQuota = registerDoubaoQuotaRoute(webCtx)
-        const disposeCatalog = registerDoubaoCatalogRoute(webCtx, {
+        routes.push(registerDoubaoQuotaRoute(routeCtx))
+        routes.push(registerDoubaoCatalogRoute(routeCtx, {
           modelsProvider: liveModels,
-          refreshModels: async () => { await refreshDiscovery({ force: true }) },
+          refreshModels,
           onRefreshed: notifyAdapters,
-        })
-        const disposeSave = registerDoubaoSaveRoute(
-          {
-            webServer: (webCtx as unknown as { webServer: WebServerLike }).webServer,
-          },
-          {
-            // The write goes to the plugin's OWN file. The host settings path is
-            // unusable for this plugin (fiber stuck at LOADING => no
-            // `runtime.Config` => `No configurable plugin entry`), so the file
-            // is the only place a save can land — see ./doubao-store.ts.
-            write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
-            read: () => readStoredSettings(),
-            diagnostics: () => ({ ...presentationDiag, pluginName: name }),
-            // Keep the live switch in sync with a write made through this route:
-            // the host's own change event is not guaranteed on every line, and a
-            // save that only lands on disk would otherwise take effect at restart.
-            onApplied: () => {
-              // The write already landed in the file; reload through the same
-              // path the host event uses so the two cannot drift apart.
-              onSettingsChanged()
-            },
-          },
-        )
-        const disposeAuth = registerDoubaoAuthRoute(webCtx, {
-          onSignedIn: () => {
-            void refreshDiscovery({ force: true }).then(() => {
-              notifyAdapters()
-            }).catch(() => {})
-          },
-        })
-        const disposeStats = registerDoubaoStatsRoute(webCtx, {
+        }))
+        routes.push(registerDoubaoSaveRoute(routeCtx, {
+          write: writeStoredSetting,
+          read: readStoredSettings,
+          diagnostics: () => ({ ...presentationDiag, pluginName: name }),
+          onApplied: onSettingsChanged,
+        }))
+        routes.push(registerDoubaoAuthRoute(routeCtx, { onSignedIn: refreshAfterAccountChange }))
+        routes.push(registerDoubaoStatsRoute(routeCtx, {
           read: () => shim?.stats() ?? stats.snapshot(0),
-          reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
-        })
-        const disposeAccounts = registerDoubaoAccountsRoute(webCtx, {
+          reset: () => stats.reset(),
+        }))
+        routes.push(registerDoubaoAccountsRoute(routeCtx, {
           onChanged: () => {
-            // The active account changed: every account-scoped reading (check-in
-            // panel, discovered project, quota header) is stale now.
             invalidateCheckinCache()
             invalidateQuotaCache()
-            void refreshDiscovery({ force: true }).then(() => {
-              notifyAdapters()
-            }).catch(() => {})
+            invalidateDiscovery()
+            refreshAfterAccountChange()
           },
-        })
-        const disposeActivity = registerDoubaoActivityRoute(webCtx)
-        // Reports the origin the images endpoint ACTUALLY bound: a preferred
-        // port that was busy fell back, so echoing the setting would be a lie
-        // the card then hands to an image client as a real address.
-        const disposeImagegen = registerDoubaoImagegenRoute(webCtx, {
+        }))
+        routes.push(registerDoubaoActivityRoute(routeCtx))
+        routes.push(registerDoubaoImagegenRoute(routeCtx, {
           status: () => ({
             enabled: shim?.imagesEnabled() === true,
             origin: shim?.baseUrlSync(),
           }),
-        })
-        const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
-          onClaimed: () => {
-            // A fresh +200 moves the quota bars; refresh them the way the card's
-            // own refresh button does, so a claim made by the SCHEDULER is
-            // visible without the user pressing anything.
-            invalidateQuotaCache()
-          },
-        })
-        ctx.effect(() => () => {
-          disposeQuota()
-          disposeCatalog()
-          disposeSave()
-          disposeAuth()
-          disposeStats()
-          disposeCheckin()
-          disposeAccounts()
-          disposeActivity()
-          disposeImagegen()
-        })
-      } catch (error: unknown) {
+        }))
+        routes.push(registerDoubaoCheckinRoute(routeCtx, { onClaimed: () => invalidateQuotaCache() }))
+        routeCtx.effect(() => disposeRoutes)
+      } catch (error) {
+        disposeRoutes()
         ctx.logger.error('dsh-connect-doubao-plus: web route registration failed', error)
       }
     })
   } catch (error: unknown) {
-    disposed = true
     ctx.logger.error('dsh-connect-doubao-plus: provider registration failed', error)
-    // Release whatever landed before the throw; a half-registered provider
-    // would be visible in the model picker and unroutable.
-    adapterRelease?.()
-    directoryRelease?.()
-    discoveryRelease?.()
-    void shim?.close()
-    shim = undefined
+    disposeProvider()
   }
 }
 

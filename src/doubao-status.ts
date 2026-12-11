@@ -446,18 +446,7 @@ export interface DoubaoCatalogView {
   error: string | null
 }
 
-/**
- * Register the read-only catalog route backing the card's model checklist.
- *
- * Same security posture as the quota route: an allow-list (the static catalog),
- * the same loopback-origin fence, no credential of any kind.
- *
- * `refresh=true` re-reads nothing on purpose — the Doubao catalog is STATIC and
- * cannot be asked upstream which models exist (see `doubao-catalog.ts`). The
- * card's Refresh button therefore re-reads this route, which is the honest
- * behaviour: it refreshes the VIEW, and the card's note tells the user that
- * selection controls picker entries rather than routing.
- */
+/** Register the shared catalog read and its explicit refresh action. */
 export function registerDoubaoCatalogRoute(
   ctx: { webServer: WebServerLike },
   deps: {
@@ -475,11 +464,9 @@ export function registerDoubaoCatalogRoute(
         return
       }
       if (!guard(req, res, { write: req.method === 'POST' })) return
-      // A POST drops the discovery memo and triggers a live refresh, so the card's
-      // 刷新 shows models fetched over HTTP or from updated client caches immediately.
       if (req.method === 'POST') {
-        invalidateDiscovery()
-        await deps.refreshModels?.()
+        if (deps.refreshModels === undefined) invalidateDiscovery()
+        else await deps.refreshModels()
         deps.onRefreshed?.()
       }
       const models = deps.modelsProvider === undefined ? undefined : deps.modelsProvider()

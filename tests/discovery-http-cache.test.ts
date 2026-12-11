@@ -7,7 +7,7 @@
  * process restart, stale ones do not, and a corrupt file degrades to "no cache"
  * instead of an empty model picker.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +15,8 @@ import { join } from 'node:path'
 import {
   DISCOVERY_TTL_MS,
   httpCachePath,
+  invalidateDiscovery,
+  refreshDiscovery,
   isMenuTaskModel,
   readHttpCache,
   writeHttpCache,
@@ -33,17 +35,65 @@ const ENTRIES: DiscoveredEntry[] = [
   },
 ]
 
+vi.mock('../src/doubao-auth.ts', async (importOriginal) => {
+  const auth = await importOriginal<typeof import('../src/doubao-auth.ts')>()
+  return { ...auth, loadDoubaoCredentials: () => ({ ok: true, header: 'sessionid=test', pairs: new Map() }) }
+})
+
 let home: string
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'doubao-menu-'))
-  process.env.HOME = home
-  delete process.env.USERPROFILE
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  invalidateDiscovery()
 })
 afterEach(() => {
+  invalidateDiscovery()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   rmSync(home, { recursive: true, force: true })
 })
 
+function menuResponse(key: string): Response {
+  return Response.json({ data: { entry_list: [{
+    active_switch_conf: { menu_conf: { item_list: [{ model_item_key: key, name: 'Test model' }] } },
+  }] } })
+}
+
 describe('http menu cache', () => {
+  it('coalesces forced reads and publishes only the newest menu', async () => {
+    const old = Promise.withResolvers<Response>()
+    const fresh = Promise.withResolvers<Response>()
+    const fetchMenu = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    vi.stubGlobal('fetch', fetchMenu)
+
+    const polling = refreshDiscovery()
+    await Promise.resolve()
+    const refreshed = Promise.all([refreshDiscovery({ force: true }), refreshDiscovery({ force: true })])
+    fresh.resolve(menuResponse('fresh-model'))
+    await refreshed
+    old.resolve(menuResponse('old-model'))
+
+    expect((await polling).map(model => model.id)).toContain('fresh-model')
+    expect(fetchMenu).toHaveBeenCalledTimes(2)
+    expect(readHttpCache()?.entries.map(entry => entry.key)).toEqual(['fresh-model'])
+  })
+
+  it('discards an outstanding result when the session invalidates discovery', async () => {
+    const old = Promise.withResolvers<Response>()
+    const fetchMenu = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce(menuResponse('current-model'))
+    vi.stubGlobal('fetch', fetchMenu)
+
+    const pending = refreshDiscovery({ force: true })
+    await Promise.resolve()
+    invalidateDiscovery()
+    await refreshDiscovery({ force: true })
+    old.resolve(menuResponse('removed-model'))
+    await pending
+
+    expect(readHttpCache()?.entries.map(entry => entry.key)).toEqual(['current-model'])
+  })
+
   it('round-trips the menu and its per-model metadata', () => {
     const now = Date.UTC(2026, 10, 29, 9, 0, 0)
     writeHttpCache(ENTRIES, now)

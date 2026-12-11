@@ -254,6 +254,28 @@ describe('image endpoint: a real turn', () => {
     await shim.close()
   })
 
+  it('stops requesting upstream turns once the first draw fills the batch', async () => {
+    const token = 'image-test-key'
+    const { shim, origin } = await startShim({ token })
+    chatMock.mockResolvedValue(chatResult({ images: [
+      { url: 'https://cdn.test/one.png', width: 1024, height: 1024 },
+      { url: 'https://cdn.test/two.png', width: 1024, height: 1024 },
+    ] }))
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (String(url).startsWith('https://cdn.test/')) return new Response(new Uint8Array(PNG_1PX))
+      return realFetch(url, init)
+    }))
+    try {
+      const { status, json } = await post(origin, { prompt: 'a cat', n: 2 }, { authorization: `Bearer ${token}` })
+      expect(status).toBe(200)
+      expect(json.data).toHaveLength(2)
+      expect(chatMock).toHaveBeenCalledTimes(1)
+    } finally {
+      await shim.close()
+    }
+  })
+
   it('reports prose-instead-of-a-picture as an upstream failure, not an empty success', async () => {
     const { shim, origin } = await startShim({ token: 'secret-token' })
     // Exactly what the plugin saw before the slim-prompt fix: Doubao answers in

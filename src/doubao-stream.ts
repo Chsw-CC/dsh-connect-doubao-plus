@@ -36,63 +36,61 @@ interface PendingFrame {
   data: string[]
 }
 
-/**
- * Parse frames out of a decoded text buffer.
- *
- * Returns the COMPLETE frames and the unconsumed tail. The caller appends more
- * decoded text to `rest` and calls again; nothing is re-scanned from the start,
- * so a slow stream stays linear rather than quadratic.
- *
- * Only the lines of one frame are ever held as substrings. An earlier revision
- * re-scanned the whole buffer for both terminators whenever one style was
- * absent, which is quadratic on a long turn.
- */
-export function parseFrames(buffer: string): { frames: StreamFrame[]; rest: string } {
-  const frames: StreamFrame[] = []
-  let frame: PendingFrame | undefined
-  let lineStart = 0
-  /** End offset of the last COMPLETE frame; the tail starts there. */
-  let consumed = 0
+/** Incrementally parse lines and retain only the unfinished line and frame. */
+class FrameParser {
+  private frame: PendingFrame | undefined
+  private lineParts: string[] = []
 
-  while (true) {
-    const newline = buffer.indexOf('\n', lineStart)
-    if (newline < 0) break
-    let line = buffer.slice(lineStart, newline)
-    lineStart = newline + 1
-    // A CRLF body leaves the carriage return on every line but the last.
-    if (line.endsWith('\r')) line = line.slice(0, -1)
+  push(chunk: string): { frames: StreamFrame[]; consumed: number } {
+    const frames: StreamFrame[] = []
+    let start = 0
+    let consumed = 0
 
-    if (line === '') {
-      // A blank line closes the frame. Frames with neither data nor event are
-      // keep-alive padding and are dropped rather than yielded as empty events.
-      if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
-        frames.push({
-          ...(frame.id !== undefined ? { id: frame.id } : {}),
-          ...(frame.event !== undefined ? { event: frame.event } : {}),
-          data: frame.data.length === 1 ? (frame.data[0] as string) : frame.data.join('\n'),
-        })
+    for (let newline = chunk.indexOf('\n'); newline !== -1; newline = chunk.indexOf('\n', start)) {
+      let line = chunk.slice(start, newline)
+      start = newline + 1
+      if (this.lineParts.length > 0) {
+        this.lineParts.push(line)
+        line = this.lineParts.join('')
+        this.lineParts = []
       }
-      frame = undefined
-      consumed = lineStart
-      continue
-    }
-    // A comment line (": keep-alive") is not part of any frame.
-    if (line.startsWith(':')) continue
+      if (line.endsWith('\r')) line = line.slice(0, -1)
 
-    const colon = line.indexOf(':')
-    const field = colon < 0 ? line : line.slice(0, colon)
-    let value = colon < 0 ? '' : line.slice(colon + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
+      if (line === '') {
+        consumed = start
+        const frame = this.frame
+        this.frame = undefined
+        if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
+          frames.push({
+            ...(frame.id !== undefined ? { id: frame.id } : {}),
+            ...(frame.event !== undefined ? { event: frame.event } : {}),
+            data: frame.data.join('\n'),
+          })
+        }
+        continue
+      }
+      if (line.startsWith(':')) continue
 
-    if (field === 'id' || field === 'event' || field === 'data') {
-      frame ??= { data: [] }
-      if (field === 'event') frame.event = value
-      else if (field === 'id') frame.id = value
-      else frame.data.push(value)
+      const colon = line.indexOf(':')
+      const field = colon < 0 ? line : line.slice(0, colon)
+      if (field !== 'id' && field !== 'event' && field !== 'data') continue
+      const valueStart = colon + (line[colon + 1] === ' ' ? 2 : 1)
+      const value = colon < 0 ? '' : line.slice(valueStart)
+      this.frame ??= { data: [] }
+      if (field === 'event') this.frame.event = value
+      else if (field === 'id') this.frame.id = value
+      else this.frame.data.push(value)
     }
+
+    if (start < chunk.length) this.lineParts.push(chunk.slice(start))
+    return { frames, consumed }
   }
+}
 
-  return { frames, rest: consumed === 0 ? buffer : buffer.slice(consumed) }
+/** Parse complete frames from one buffer and return their untouched tail. */
+export function parseFrames(buffer: string): { frames: StreamFrame[]; rest: string } {
+  const { frames, consumed } = new FrameParser().push(buffer)
+  return { frames, rest: buffer.slice(consumed) }
 }
 
 /**
@@ -135,7 +133,7 @@ export async function* readFrames(
   const firstEventMs = options.firstEventMs ?? 120_000
   const idleMs = options.idleMs ?? 240_000
   const decoder = new TextDecoder()
-  let buffer = ''
+  const parser = new FrameParser()
   let sawFrame = false
 
   type Chunk = Awaited<ReturnType<typeof reader.read>>
@@ -157,21 +155,11 @@ export async function* readFrames(
     while (true) {
       const { done, value } = await readChunk()
       if (done) {
-        // A socket can close mid-frame. The residual is still a real frame for
-        // any provider that omits the trailing blank line, so close it
-        // explicitly: appending the terminator makes parseFrames flush the
-        // pending frame instead of silently discarding the last event of the
-        // stream (which, on a short turn, is the end marker itself).
-        const tail = buffer + decoder.decode()
-        if (tail !== '') {
-          const { frames } = parseFrames(`${tail}\n\n`)
-          for (const frame of frames) yield frame
-        }
+        // Close a final frame even if the upstream omitted the blank line.
+        yield* parser.push(`${decoder.decode()}\n\n`).frames
         return
       }
-      buffer += decoder.decode(value, { stream: true })
-      const { frames, rest } = parseFrames(buffer)
-      buffer = rest
+      const { frames } = parser.push(decoder.decode(value, { stream: true }))
       if (frames.length > 0) sawFrame = true
       for (const frame of frames) yield frame
     }

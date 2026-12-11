@@ -111,6 +111,22 @@ describe('710020202 — a continuation the server rejects', () => {
     expect(fit.messages).toHaveLength(1)
   })
 
+  it('clips oversized multimodal text on a character boundary and keeps its newest usable turn', () => {
+    const turns = [
+      { role: 'user', content: 'old context' },
+      { role: 'user', content: [{ type: 'text', text: '🌊'.repeat(80_000) + '结尾' }] },
+      { role: 'assistant', content: '' },
+    ]
+    const fit = fitPromptToByteBudget(turns, '')
+    const budget = 220_000 - 8_192
+    expect(fit.truncated).toBe(true)
+    expect(fit.dropped).toBe(1)
+    expect(fit.prompt).toBe(buildPrompt(fit.messages))
+    expect(fit.prompt).toMatch(/^🌊+结尾$/u)
+    expect(Buffer.byteLength(fit.prompt ?? '')).toBeGreaterThan(budget - 4)
+    expect(Buffer.byteLength(fit.prompt ?? '')).toBeLessThanOrEqual(budget)
+  })
+
   it('keeps a thread far longer than the old 30 minutes', () => {
     // A dropped id costs a full transcript re-upload on the next turn, so
     // expiry only has to bound staleness — the shim re-issues a rejected id.

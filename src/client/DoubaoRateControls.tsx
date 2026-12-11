@@ -19,7 +19,7 @@ import {
   findCatalogModelEntry,
   isDoubaoProviderId,
   recordObservedTriggerModel,
-  refreshDoubaoCatalog,
+  reloadDoubaoCatalog,
   resolveClientText,
   useDoubaoCatalog,
   useObservedTriggerModel,
@@ -260,7 +260,7 @@ export function DoubaoComposerRateControl({
   const onRefresh = async () => {
     setRefreshing(true)
     try {
-      await refreshDoubaoCatalog(true)
+      await reloadDoubaoCatalog()
     } finally {
       setRefreshing(false)
     }

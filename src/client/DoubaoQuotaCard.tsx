@@ -25,7 +25,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import {
-  DOUBAO_CATALOG_PATH,
   DOUBAO_CHECKIN_PATH,
   DOUBAO_ENABLED_MODELS_FIELD,
   DOUBAO_QUOTA_PATH,
@@ -50,7 +49,6 @@ import {
 import type {
   DoubaoAccountState,
   DoubaoAuthView,
-  DoubaoCatalogView,
   DoubaoModelEntry,
   DoubaoQuotaView,
   DoubaoStatsView,
@@ -70,7 +68,9 @@ import type { DoubaoCardKey, Translate } from './locales.ts'
 const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
-import { setDoubaoCatalogSnapshot } from './DoubaoCatalogStore.ts'
+import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
+
+const EMPTY_MODELS: readonly DoubaoModelEntry[] = []
 
 /**
  * How often the quota is re-read while the card is on screen.
@@ -199,25 +199,6 @@ async function refreshQuota(signal?: AbortSignal): Promise<DoubaoQuotaView> {
     headers: { accept: 'application/json', ...WRITE_HEADERS },
   })
   return readQuotaResponse(response)
-}
-
-/**
- * Read the catalog for the checklist. Never throws.
- *
- * POST, not GET: the host drops its discovery memo on a write request, so the
- * list is re-read from the client's own caches instead of answered from a
- * memo up to ten minutes old. The refresh button therefore has to POST — a GET
- * would faithfully re-render a catalog it never re-read.
- */
-async function fetchCatalog(signal: AbortSignal): Promise<DoubaoCatalogView | undefined> {
-  const response = await fetch(DOUBAO_CATALOG_PATH, {
-    method: 'POST',
-    credentials: 'same-origin',
-    signal,
-    headers: { accept: 'application/json', ...WRITE_HEADERS },
-  })
-  if (!response.ok) return undefined
-  return (await response.json()) as DoubaoCatalogView
 }
 
 /** Read runtime session & token statistics. Never throws. */
@@ -379,7 +360,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const [busy, setBusy] = useState(false)
   const [stats, setStats] = useState<DoubaoStatsView | undefined>(undefined)
   const [statsBusy, setStatsBusy] = useState(false)
-  const [catalog, setCatalog] = useState<DoubaoCatalogView | undefined>(undefined)
+  const catalog = useDoubaoCatalog()
   const [catalogBusy, setCatalogBusy] = useState(false)
   /** Ticking `settingsScope` bumps this so the model block re-reads the snapshot. */
   const [settingsRevision, setSettingsRevision] = useState(0)
@@ -552,80 +533,46 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [])
 
-  // ---- catalog (the checklist's source) --------------------------------
   const loadCatalog = useCallback(async (): Promise<void> => {
     setCatalogBusy(true)
     try {
-      const nextCatalog = await fetchCatalog(new AbortController().signal)
-      setCatalog(nextCatalog)
-      setDoubaoCatalogSnapshot(nextCatalog)
-    } catch {
-      setCatalog(undefined)
+      await reloadDoubaoCatalog()
     } finally {
       setCatalogBusy(false)
     }
   }, [])
 
-  useEffect(() => { void loadCatalog() }, [loadCatalog])
-
-  /**
-   * The draft: which entries are ticked.
-   *
-   * `undefined` means "no draft yet" — the card derives one from the catalog
-   * (ticking everything, so a first-time user sees a usable picker) rather than
-   * rendering an empty list that reads as a failure.
-   */
-  const [draft, setDraft] = useState<Set<string> | undefined>(undefined)
-
-  useEffect(() => {
-    const models = catalog?.models
-    if (models === undefined || models.length === 0) {
-      setDraft(undefined)
-      return
-    }
-    const savedIds = enabledModelIdsOf(configured)
-    setDraft(new Set(savedIds ?? models.map(model => model.id)))
-  }, [catalog, configured])
-
-  const models: readonly DoubaoModelEntry[] = catalog?.models ?? []
-  const enabledCount = draft === undefined ? 0 : draft.size
-
-  /**
-   * Whether the draft differs from what is saved.
-   *
-   * Compared as SETS of ids, so reordering the catalog never marks the card
-   * dirty, and a saved value that the current catalog does not contain does not
-   * either. Only ids present in the catalog can be toggled, so an id that has
-   * since disappeared upstream is simply ignored.
-   */
+  const models = catalog?.models ?? EMPTY_MODELS
+  const savedSelection = useMemo(() => new Set(enabledModelIdsOf(configured) ?? models.map(model => model.id)), [configured, models])
+  const [pendingSelection, setPendingSelection] = useState<Set<string> | undefined>(undefined)
+  const draft = pendingSelection ?? (models.length === 0 ? undefined : savedSelection)
+  const enabledCount = draft?.size ?? 0
   const dirty = useMemo(() => {
-    if (draft === undefined) return false
-    const savedIds = enabledModelIdsOf(configured)
-    const base = new Set(savedIds ?? models.map(model => model.id))
-    if (base.size !== draft.size) return true
-    for (const id of base) if (!draft.has(id)) return true
+    if (pendingSelection === undefined) return false
+    if (savedSelection.size !== pendingSelection.size) return true
+    for (const id of pendingSelection) if (!savedSelection.has(id)) return true
     return false
-  }, [draft, configured, models])
+  }, [pendingSelection, savedSelection])
 
   const toggle = useCallback((id: string): void => {
-    setDraft(current => {
-      const next = new Set(current ?? [])
+    setPendingSelection(current => {
+      const next = new Set(current ?? savedSelection)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
     })
     setSaved(false)
     setSaveError(null)
-  }, [])
+  }, [savedSelection])
 
   const selectAll = useCallback((): void => {
-    setDraft(new Set(models.map(model => model.id)))
+    setPendingSelection(new Set(models.map(model => model.id)))
     setSaved(false)
     setSaveError(null)
   }, [models])
 
   const selectNone = useCallback((): void => {
-    setDraft(new Set())
+    setPendingSelection(new Set())
     setSaved(false)
     setSaveError(null)
   }, [])
@@ -694,6 +641,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         setSaveError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
         return
       }
+      setPendingSelection(current => current === draft ? undefined : current)
       setSaved(true)
     } catch (error: unknown) {
       setSaveError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
