@@ -320,6 +320,8 @@ export interface DoubaoUpstreamErrorMeta {
    * challenge, and recovery logic would try to "rescue" a turn that never ran.
    */
   local?: boolean
+  /** Milliseconds a caller should wait before retrying, when known. */
+  retryAfterMs?: number
 }
 
 export class DoubaoUpstreamError extends Error {
@@ -328,6 +330,7 @@ export class DoubaoUpstreamError extends Error {
   readonly truncated: boolean
   readonly kindHint: DoubaoErrorKind | undefined
   readonly local: boolean
+  readonly retryAfterMs: number | undefined
 
   constructor(
     message: string,
@@ -342,6 +345,7 @@ export class DoubaoUpstreamError extends Error {
     this.truncated = meta.truncated === true
     this.kindHint = meta.kind
     this.local = meta.local === true
+    this.retryAfterMs = meta.retryAfterMs
   }
 }
 
@@ -1702,7 +1706,11 @@ async function streamOnce(
     process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-doctor --fingerprint\n')
   }
   const url = buildQueryUrl(CHAT_ENDPOINT, msToken, identity)
-  const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, identity)
+  const headers = buildHeaders(credentials, {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    'cache-control': 'no-cache',
+  }, identity)
   const bodyObj = buildChatBody(prompt, options)
   const uniqueKey = bodyObj.option.unique_key
   const body = JSON.stringify(bodyObj)
@@ -1819,8 +1827,9 @@ async function streamOnce(
  */
 const DEFAULT_NODE_INTERVAL_MS = 2_000
 const DEFAULT_RISK_COOLDOWN_MS = 60 * 60 * 1000
-let nodeQueue: Promise<unknown> = Promise.resolve()
-let lastNodeAttemptAt = 0
+/** Pause account rotation briefly after a graded slider to avoid a burst across the pool. */
+const DEFAULT_RISK_RETRY_PAUSE_MS = 3_000
+let riskRetryPauseUntil = 0
 
 interface RiskCircuitState {
   until?: number
@@ -1965,23 +1974,23 @@ function enforceRiskCircuit(credentials?: DoubaoCredentials): void {
     `豆包风控冷却中，约 ${minutes} 分钟后再试。本次没有向上游发送请求。`,
     CODE_RATE_LIMITED,
     true,
-    { kind: 'rate_limited', local: true },
+    { kind: 'rate_limited', local: true, retryAfterMs: remaining },
   )
 }
 
 /** Cooldown ladder, in ms, indexed by consecutive strike count - 1. */
 const RISK_COOLDOWN_LADDER_MS: readonly number[] = [5 * 60_000, 15 * 60_000, 60 * 60_000, 6 * 60 * 60 * 1000]
 
-function openRiskCircuit(error: unknown, credentials?: DoubaoCredentials): void {
+function openRiskCircuit(error: unknown, credentials?: DoubaoCredentials): number | undefined {
   // Only a GRADED slider opens the breaker. A bare 710022004 is upstream
   // throttling, which usually clears in seconds -- halting for minutes over it
   // turned a small jitter into an outage.
-  if (!(error instanceof DoubaoUpstreamError) || !error.rateLimited) return
+  if (!(error instanceof DoubaoUpstreamError) || !error.rateLimited) return undefined
   const override = process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
   const overridden = override !== undefined && override.trim() !== ''
   // A cooldown of 0 is the documented breaker-off switch. Honour it without
   // counting a strike, so switching the breaker back on starts from rung one.
-  if (envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS) <= 0) return
+  if (envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS) <= 0) return undefined
   const key = accountCircuitKey(credentials)
   const root = (readRiskState() ?? {}) as ScopedRiskState
   const previous = riskStateFor(root, key)
@@ -1991,12 +2000,15 @@ function openRiskCircuit(error: unknown, credentials?: DoubaoCredentials): void 
     ? envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
     : RISK_COOLDOWN_LADDER_MS[rung] ?? DEFAULT_RISK_COOLDOWN_MS
   const until = Date.now() + cooldownMs
+  const retryPauseMs = envDuration('DSH_DOUBAO_RISK_RETRY_PAUSE_MS', DEFAULT_RISK_RETRY_PAUSE_MS)
+  if (retryPauseMs > 0) riskRetryPauseUntil = Math.max(riskRetryPauseUntil, Date.now() + retryPauseMs)
   // One account's challenge cooldowns THAT account only. Copying the other
   // entries also migrates a legacy global record on the first write.
   const accounts: Record<string, RiskCircuitState> = { ...(root.accounts ?? {}) }
   accounts[key] = { until, strikes }
   writeRiskState({ accounts, updatedAt: new Date().toISOString() })
   process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004 (strike ${String(strikes)})\n`)
+  return cooldownMs
 }
 
 /** Milliseconds left on the local risk cooldown (0 when it is not open). */
@@ -2017,6 +2029,9 @@ export function riskCircuitRemainingMs(): number {
  * followed by the next rung of a cooldown nobody can justify.
  */
 export function clearRiskCircuit(credentials?: DoubaoCredentials): void {
+  // A successful direct turn or official-page rescue proves the current path is usable.
+  // Keep other accounts' persisted breakers while releasing this short global pause.
+  riskRetryPauseUntil = 0
   const root = (readRiskState() ?? {}) as ScopedRiskState
   const key = accountCircuitKey(credentials)
   if (credentials === undefined) {
@@ -2053,35 +2068,59 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+const nodeQueues = new Map<string, Promise<unknown>>()
+const lastNodeAttemptAt = new Map<string, number>()
+
 async function runNodeCall<T>(
   call: () => Promise<T>,
   signal?: AbortSignal,
   credentials?: DoubaoCredentials,
 ): Promise<T> {
+  const queueKey = accountCircuitKey(credentials)
   const execute = async (): Promise<T> => {
-    // Account-scoped: a cooldown on A must not stop B from serving this turn.
+    // Serialize one account, while allowing a healthy pool member to proceed
+    // independently. A single global queue made the pool look like one account.
     enforceRiskCircuit(credentials)
     const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_NODE_INTERVAL_MS)
-    const waitMs = Math.max(0, lastNodeAttemptAt + interval - Date.now())
+    const lastAttempt = lastNodeAttemptAt.get(queueKey) ?? 0
+    const intervalWaitMs = Math.max(0, lastAttempt + interval - Date.now())
+    const riskWaitMs = Math.max(0, riskRetryPauseUntil - Date.now())
+    const waitMs = Math.max(intervalWaitMs, riskWaitMs)
     if (waitMs > 0) {
-      process.stderr.write(`[throttle] waiting ${waitMs}ms before the next Node request\n`)
+      const label = riskWaitMs > intervalWaitMs ? '风控缓冲' : '请求节流'
+      process.stderr.write(`[throttle] ${label}等待 ${waitMs}ms\n`)
       await delay(waitMs, signal)
     }
     enforceRiskCircuit(credentials)
-    lastNodeAttemptAt = Date.now()
+    lastNodeAttemptAt.set(queueKey, Date.now())
     try {
       const result = await call()
-      // Only THIS account is proven working; the others keep their cooldowns.
       clearRiskCircuit(credentials)
       return result
     } catch (error) {
-      openRiskCircuit(error, credentials)
+      const retryAfterMs = openRiskCircuit(error, credentials)
+      if (retryAfterMs !== undefined && error instanceof DoubaoUpstreamError && error.retryAfterMs === undefined) {
+        throw new DoubaoUpstreamError(error.message, error.code, error.rateLimited, {
+          ...(error.httpStatus === undefined ? {} : { httpStatus: error.httpStatus }),
+          transport: error.transport,
+          truncated: error.truncated,
+          ...(error.kindHint === undefined ? {} : { kind: error.kindHint }),
+          local: error.local,
+          retryAfterMs,
+        })
+      }
       throw error
     }
   }
-  const run = nodeQueue.then(execute, execute)
-  nodeQueue = run.catch(() => {})
-  return run
+  const previous = nodeQueues.get(queueKey) ?? Promise.resolve()
+  const run = previous.then(execute, execute)
+  const settled = run.then(() => undefined, () => undefined)
+  nodeQueues.set(queueKey, settled)
+  try {
+    return await run
+  } finally {
+    if (nodeQueues.get(queueKey) === settled) nodeQueues.delete(queueKey)
+  }
 }
 
 /**
@@ -2185,8 +2224,8 @@ export async function streamChat(
       if (plan.egress === 'page') {
         // The page answered, so the risk circuit that forced this detour is
         // stale: direct requests resume on the next turn.
-        clearRiskCircuit()
-        process.stderr.write('[risk] the official page answered; direct requests resume on the next turn\n')
+        clearRiskCircuit(options.credentials)
+        process.stderr.write('[risk] the official page answered; this account resumes direct requests on the next turn\n')
       }
       return result
     } catch (error) {

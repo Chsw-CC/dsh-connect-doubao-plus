@@ -34,7 +34,7 @@ import { join } from 'node:path'
  * @module dsh-connect-doubao-plus/shim
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   ConversationStore,
   SESSION_MAX_ENTRIES,
@@ -182,6 +182,13 @@ function isJsonContentType(req: IncomingMessage): boolean {
   return typeof type === 'string' && type.trim().toLowerCase().startsWith('application/json')
 }
 
+/** Server-side trace id returned on every shim response. */
+const responseRequestIds = new WeakMap<ServerResponse, string>()
+
+function requestIdOf(res: ServerResponse): string | undefined {
+  return responseRequestIds.get(res)
+}
+
 /** HTTP status each Doubao failure class surfaces as. */
 const KIND_STATUS: Readonly<Record<DoubaoErrorKind, number>> = {
   // 400: the request itself is malformed (too large), not the upstream.
@@ -205,16 +212,46 @@ const KIND_STATUS: Readonly<Record<DoubaoErrorKind, number>> = {
 
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
+  const requestId = requestIdOf(res)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
+    ...(requestId === undefined ? {} : { 'x-request-id': requestId }),
   })
   res.end(body)
 }
 
-/** OpenAI-shaped error envelope, which is what pi-ai parses. */
-function writeOpenAIError(res: ServerResponse, status: number, code: string, message: string): void {
-  writeJson(res, status, { error: { message, type: code, code } })
+interface OpenAIErrorOptions {
+  retryable?: boolean
+  retryAfterMs?: number
+}
+
+/** OpenAI-shaped error envelope with stable retry and trace metadata. */
+function writeOpenAIError(
+  res: ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+  options: OpenAIErrorOptions = {},
+): void {
+  const requestId = requestIdOf(res)
+  const retryable = options.retryable ?? (status >= 500 || status === 429)
+  const retryAfterMs = options.retryAfterMs !== undefined && options.retryAfterMs > 0
+    ? Math.ceil(options.retryAfterMs)
+    : undefined
+  if (retryAfterMs !== undefined) {
+    res.setHeader('retry-after', String(Math.max(1, Math.ceil(retryAfterMs / 1000))))
+  }
+  writeJson(res, status, {
+    error: {
+      message,
+      type: code,
+      code,
+      retryable,
+      ...(retryAfterMs === undefined ? {} : { retry_after_ms: retryAfterMs }),
+      ...(requestId === undefined ? {} : { request_id: requestId }),
+    },
+  })
 }
 
 export interface DoubaoShim {
@@ -1024,7 +1061,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     if (res.writableEnded || res.destroyed) return
     if (error instanceof DoubaoRequestTimeoutError && !res.headersSent) {
       res.setHeader('x-should-retry', 'false')
-      writeOpenAIError(res, 504, 'timeout', error.message)
+      writeOpenAIError(res, 504, 'timeout', error.message, { retryable: false })
       return
     }
     const kind: DoubaoErrorKind = error instanceof DoubaoUpstreamError
@@ -1038,8 +1075,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // code, otherwise a slider challenge would burn the whole retry budget
     // before failing, and an internal bug would look like a timeout.
     const retryable = isRetryableFailure(error)
+    const retryAfterMs = error instanceof DoubaoUpstreamError ? error.retryAfterMs : undefined
     if (!res.headersSent) res.setHeader('x-should-retry', retryable ? 'true' : 'false')
-    writeOpenAIError(res, status, errorCodeFor(kind, retryable), message)
+    writeOpenAIError(res, status, errorCodeFor(kind, retryable), message, { retryable, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) })
   }
 
   /** Stream a completion as OpenAI SSE chunks. */
@@ -1227,7 +1265,8 @@ function createTurnStopper(): {
     if (cooldown !== undefined && cooldown.count >= CIRCUIT_FAILURES && Date.now() < cooldown.until) {
       const waitSec = Math.ceil((cooldown.until - Date.now()) / 1000)
       writeOpenAIError(res, 429, 'RATE_LIMIT',
-        `豆包生图已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`)
+        `豆包生图已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`,
+        { retryable: true, retryAfterMs: waitSec * 1000 })
       return
     }
 
@@ -1755,10 +1794,16 @@ function createTurnStopper(): {
       if (lifecycle.clientGone()) return
       // The response has already begun, so the failure can only be reported
       // inside the stream. An error chunk is what pi-ai surfaces to the user.
+      const retryable = isRetryableFailure(error)
+      const retryAfterMs = error instanceof DoubaoUpstreamError ? error.retryAfterMs : undefined
       sendRaw({
         error: {
           message: (error as Error)?.message ?? 'Doubao upstream failed',
-          type: errorCodeFor(kind, isRetryableFailure(error)),
+          type: errorCodeFor(kind, retryable),
+          code: errorCodeFor(kind, retryable),
+          retryable,
+          ...(retryAfterMs === undefined ? {} : { retry_after_ms: retryAfterMs }),
+          ...(requestIdOf(res) === undefined ? {} : { request_id: requestIdOf(res) }),
         },
       })
       if (!res.writableEnded && !res.destroyed) {
@@ -1771,6 +1816,9 @@ function createTurnStopper(): {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const requestId = randomUUID()
+    responseRequestIds.set(res, requestId)
+    res.setHeader('x-request-id', requestId)
     try {
       if (!hostIsLoopback(req.headers.host)) {
         writeOpenAIError(res, 403, 'host_not_allowed', 'Host header must name the loopback interface')
@@ -1887,7 +1935,7 @@ function createTurnStopper(): {
       const cooldown = sessionKey !== undefined ? recentFailures.get(sessionKey) : undefined
       if (cooldown !== undefined && cooldown.count >= CIRCUIT_FAILURES && Date.now() < cooldown.until) {
         const waitSec = Math.ceil((cooldown.until - Date.now()) / 1000)
-        writeOpenAIError(res, 429, 'RATE_LIMIT', `豆包已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`)
+        writeOpenAIError(res, 429, 'RATE_LIMIT', `豆包已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`, { retryable: true, retryAfterMs: waitSec * 1000 })
         return
       }
       // Image turns run standalone under `imageGen`; reusing a prior text or task

@@ -48,6 +48,7 @@ afterEach(() => {
   delete process.env.DSH_DOUBAO_BROWSER_RELAY
   delete process.env.DSH_DOUBAO_RISK_STATE_PATH
   delete process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
+  delete process.env.DSH_DOUBAO_RISK_RETRY_PAUSE_MS
   delete process.env.DSH_DOUBAO_MIN_INTERVAL_MS
 })
 
@@ -69,6 +70,65 @@ describe('direct-Node request controls', () => {
     expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(15)
   })
 
+  it('does not serialize a healthy account behind another account in flight', async () => {
+    process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
+    const other: DoubaoCredentials = {
+      ok: true,
+      header: 'sessionid=other',
+      pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'other-value'])),
+    }
+    let releaseFirst!: () => void
+    const firstStarted = new Promise<void>(resolve => {
+      let signalled = false
+      releaseFirst = () => { if (!signalled) { signalled = true; resolve() } }
+    })
+    let fetchCalls = 0
+    let releaseFetch!: () => void
+    const fetchReady = new Promise<void>(resolve => { releaseFetch = resolve })
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      fetchCalls += 1
+      if (fetchCalls === 1) {
+        releaseFirst()
+        await fetchReady
+      }
+      return successResponse()
+    }))
+
+    const first = streamChat('first', { credentials })
+    await firstStarted
+    const second = streamChat('second', { credentials: other })
+    const secondResult = await Promise.race([
+      second.then(result => result.text),
+      new Promise<string>(resolve => setTimeout(() => resolve('timed out'), 120)),
+    ])
+    expect(secondResult).toBe('ok')
+    releaseFetch()
+    await expect(first).resolves.toMatchObject({ text: 'ok' })
+  })
+
+  it('pauses the next account briefly after a graded risk challenge', async () => {
+    process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '10000'
+    process.env.DSH_DOUBAO_RISK_RETRY_PAUSE_MS = '35'
+    const other: DoubaoCredentials = {
+      ok: true,
+      header: 'sessionid=other',
+      pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'other-value'])),
+    }
+    const times: number[] = []
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      times.push(Date.now())
+      calls += 1
+      return calls === 1
+        ? new Response(frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'rate limit', extra: { decision: { from: 'shark_admin', type: 'verify', subtype: 'slide' } } }), { status: 200 })
+        : successResponse()
+    }))
+    await expect(streamChat('first', { credentials })).rejects.toMatchObject({ code: 710022004 })
+    const result = await streamChat('second', { credentials: other })
+    expect(result.text).toBe('ok')
+    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(30)
+  })
+
   it('opens a persistent circuit after 710022004 and blocks the next upstream call', async () => {
     process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '10000'
     const fetchMock = vi.fn(async () => new Response(
@@ -80,10 +140,12 @@ describe('direct-Node request controls', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // The next request is rejected locally; it must not reach fetch again.
-    await expect(streamChat('second', { credentials })).rejects.toMatchObject({
+    const blocked = await streamChat('second', { credentials }).catch((error: unknown) => error)
+    expect(blocked).toMatchObject({
       code: 710022004,
       message: expect.stringContaining('没有向上游发送请求'),
     })
+    expect((blocked as { retryAfterMs?: number }).retryAfterMs).toBeGreaterThan(0)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Simulate expiry, then a healthy turn is allowed and clears the circuit.

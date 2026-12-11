@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.1.1-blue)](./CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-1.2.0-blue)](./CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -45,7 +45,8 @@
 - **工具模拟（默认开启）** —— OpenAI `tools` → `doubao-tool` 围栏 → `tool_calls`，让豆包驱动 DSH 本地工具；解析只接受本次请求真正声明的工具，工作区权限与实际执行仍在 Harness 一侧；`toolEmulation: false` 可关。
 - **网页身份随登录抓取** —— 扫码成功的同一个窗口里顺手记下 `User-Agent` / `Referer` / `sec-ch-ua` 与 query（`aid`、`device_id` …），写入 `~/.dsh/doubao-browser-fingerprint.json`；之后直连用同一套身份，避免「网页 cookie + 桌面端伪装」触发 `710022004`。老用户可 `doctor --fingerprint` 补一次。
 - **额度状态如实区分** —— `loading` / `signed_out` / `network` / `unreadable` 分开呈现；额度读取失败时保留上一次读数并显示真实原因，不再一律说「会话无法解密」。
-- **风控自动降级** —— 直连被 `710022004` 拒绝且本轮还没输出任何文字时，自动改由官方页面（真实浏览器签名）答完这一轮，成功后清掉本地熔断、下一轮恢复直连；两条路径都被要求验证时才提示人工过滑块。`DSH_DOUBAO_BROWSER_RELAY=0` 可禁用这条路径。
+- **风控自动降级** —— 直连被 `710022004` 拒绝且本轮还没输出任何文字时，自动改由官方页面（真实浏览器签名）答完这一轮，成功后只清掉当前账号的熔断、下一轮恢复直连；账号池下一次直连请求默认缓冲 3000 毫秒，避免连续撞击多个账号。`DSH_DOUBAO_RISK_RETRY_PAUSE_MS=0` 可关闭缓冲，`DSH_DOUBAO_BROWSER_RELAY=0` 可禁用页面降级。
+- **原生 API 传输语义** —— 外部 HTTP 请求返回 `x-request-id`，错误体保持 OpenAI 的 `{ error: { message, type, code } }` 结构，并补充 `retryable`、`retry_after_ms`；需要等待时同时返回标准 `Retry-After`。同一账号的直连请求串行，不同账号可以并行。
 - **内容审核单独归类** —— 豆包的审核提示归为 `content_blocked`（HTTP 400 / `CONTENT_BLOCKED`），不进入重试集合，并直接说明「换一种表达或拆小问题」；插件不绕过审核。
 - **本地闭环** —— 对话走只监听 `127.0.0.1` 的 shim，带每进程共享密钥，非本机请求一律 401；凭据用 DPAPI / AES-256-GCM 密封，进程内缓存 10 分钟。
 - **命令行体检** —— `doctor` 不消耗额度即可核对凭据、账号、shim、额度、模型、身份六项；`probe` 做一次真实对话冒烟。风控相关另有四条：`--fingerprint`（重取网页身份）、`--verify`（打开官方页面人工过验证）、`--resume`（清本地熔断）、`--relay on|off`（普通对话改由官方页面中转；任务模式与生图仍走插件通道）。
@@ -449,6 +450,8 @@ dsh-connect-doubao-doctor --fingerprint
 dsh-connect-doubao-doctor --verify     # 打开官方页面，人工过滑块/扫码
 dsh-connect-doubao-doctor --resume     # 人工验证完成后解除本地冷却
 dsh-connect-doubao-doctor --relay on   # 可选：对话改走真实浏览器（任务模式/生图仍走直连）
+
+风控缓冲默认 3000 毫秒。命中带 verify/slide 判定的 710022004 后，账号池下一次直连请求会短暂等待，避免连续撞击多个账号。可用环境变量 `DSH_DOUBAO_RISK_RETRY_PAUSE_MS=0` 关闭这段缓冲。
 
 # 冒烟探针（会消耗一次推理额度）
 dsh-connect-doubao-plus-probe --prompt "hi"

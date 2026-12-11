@@ -200,6 +200,19 @@ describe('failure classification', () => {
     expect(classifyDoubaoFailure(error as DoubaoUpstreamError)).toBe('session_dead')
   })
 
+  it('declares the native streaming response semantics on direct requests', async () => {
+    let init: RequestInit | undefined
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, requestInit?: RequestInit) => {
+      init = requestInit
+      return sseResponse([ACK, frame('STREAM_CHUNK', { content: { content_block: [textBlock('ok')] } }), END])
+    }))
+
+    await expect(streamChat('hi', { credentials })).resolves.toMatchObject({ text: 'ok' })
+    const headers = new Headers(init?.headers)
+    expect(headers.get('accept')).toBe('text/event-stream')
+    expect(headers.get('cache-control')).toBe('no-cache')
+  })
+
   it('wraps a refused connection as a retryable transport failure', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('fetch failed'))))
     const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
