@@ -129,6 +129,37 @@ describe('image endpoint: the closed-by-default rule', () => {
   })
 })
 
+describe('image endpoint: OpenAI model discovery', () => {
+  it('lists the image model for its bearer without accessing Doubao', async () => {
+    const { createDoubaoShim } = await import('../src/doubao-shim.ts')
+    const key = 'catalog-probe-key'
+    let token: string | undefined = key
+    const resolveCredentials = vi.fn(() => { throw new Error('model discovery should not resolve credentials') })
+    const shim = createDoubaoShim({ imagegenToken: () => token, resolveCredentials })
+    try {
+      const origin = await shim.baseUrl()
+      const modelsUrl = new URL('models', `${origin}/v1/`)
+      const headers = { authorization: `Bearer ${key}` }
+      const listing = await fetch(modelsUrl, { headers })
+      expect(listing.status).toBe(200)
+      expect(await listing.json()).toEqual({
+        object: 'list',
+        data: [{ id: 'image-gen', object: 'model', created: 0, owned_by: 'doubao' }],
+      })
+      expect((await fetch(modelsUrl)).status).toBe(401)
+      expect((await fetch(modelsUrl, { headers: { authorization: 'Bearer wrong' } })).status).toBe(401)
+      expect((await fetch(`${origin}/healthz`, { headers })).status).toBe(401)
+
+      token = undefined
+      expect((await fetch(modelsUrl, { headers })).status).toBe(404)
+      expect(resolveCredentials).not.toHaveBeenCalled()
+      expect(chatMock).not.toHaveBeenCalled()
+    } finally {
+      await shim.close()
+    }
+  })
+})
+
 describe('image endpoint: the bearer gate', () => {
   it('refuses a missing, wrong, or scheme-less authorization', async () => {
     const { shim, origin } = await startShim({ token: 'secret-token' })
