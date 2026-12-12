@@ -31,7 +31,7 @@ const MARKER = 'npm、GitHub Release、插件市场三件事必须同一次做�
 
 const NEW_STEP_6 = [
   '6. 发版（仅当本次确有新内容合入）—— npm、GitHub Release、插件市场三件事必须同一次做完：',
-  '   - CHANGELOG.md 增补条目；package.json version 按语义化版本递增（基于**已发布**版本而不是工作区的旧 version：纯同步为 patch，含 fork 自有功能/修复为 minor）。',
+  '   - 在 CHANGELOG-FORK.md 顶部增补本次版本，CHANGELOG.md 只跟随上游。package.json version 按语义化版本递增（基于**已发布**版本而不是工作区的旧 version：纯同步为 patch，含 fork 自有功能/修复为 minor）。',
   '     · 先取基线：`npm view dsh-connect-doubao-plus version`。包名已由 chsw 拥有，**必须发 npm**。',
   '     · 版本号必须写进 `package.json` **和** `package-lock.json`（含 `packages[""].version`）；只改前者会让 `npm ci` 装到旧版本。',
   '   - 一键脚本优先：`node scripts/release-and-market.mjs --market-dir <市场仓库路径>`。按序做完 闸门→改版本→commit→tag→push→npm publish→GitHub Release→改市场条目→开 PR，任一步失败即停，不会发出半套版本。',

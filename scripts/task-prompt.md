@@ -31,6 +31,8 @@
 
 #### 3.1 安全与合理性
 
+涉及对话请求时，对照[贡献指南](<../CONTRIBUTING.md>)核对改动范围、发送前回退、取消、会话隔离与凭据轮换。中英文说明要写清使用前提和失败后的恢复方式。
+
 - 逐文件看 diff。安全红线：凭据 / Cookie / DPAPI 密封数据是否外发；是否新增 doubao.com 与 github.com 之外的网络端点；是否引入子进程执行或下载执行；是否读写安装目录之外的敏感路径。
 - 合理性：是否破坏 Windows 主流程；是否与现有分层（shim / session / auth / upstream）严重冲突。
 - 结论只有「合并」或「不合并 + 理由」两种；拿不准就倾向不合并，并在报告里说明。
@@ -40,7 +42,7 @@
 若上游新提交包含本 fork **已具备**的功能（如跨平台密封、流中断即停、710020202 回退、月度窗口等）：
 
 - 逐项对比两侧实现的功能完整度与稳定性：覆盖的平台 / 边界、错误处理、测试覆盖、与现有分层的契合度。
-- 只有三种处置：① 保留 fork 版、跳过上游对应提交（报告写明保留理由）；② 采纳上游版、移除或禁用 fork 版等价物（须闸门全绿，并在 CHANGELOG 注明来源）；③ 两侧互补时手工融合，融合改动单独提交。
+- 只有三种处置：① 保留 fork 版、跳过上游对应提交（报告写明保留理由）；② 采纳上游版、移除或禁用 fork 版等价物（须闸门全绿，并在[Plus 更新记录](<../CHANGELOG-FORK.md>)注明来源）；③ 两侧互补时手工融合，融合改动单独提交。
 - **禁止**不做对比就两边都留（会出现重复路由 / 重复进度条 / id 冲突）；也禁止默认全盘采纳上游。
 
 #### 3.3 与 Jensen0925/dsh-doubao-dock 交叉优化（每轮必做）
@@ -56,13 +58,13 @@
   - 协议与思考：其 doubao/protocol、thinking-guard、image-input 对比本 fork 的思考档位与 Seedream 生图。
   - 项目与会话归属：其 doubao/project、project-adapter 对比本 fork 的新会话建在指定项目内。
   - 账号池：其 account-pool 与本 fork `src/doubao-accounts.ts` 同类。对比切换边界与失败处理，不重复实现。
-- 每条对比结论四选一：① 本 fork 已更好，报告记录差异即可；② 采纳对方做法（许可证兼容 + 改写而非照抄 + 提交信息与 CHANGELOG 注明来源）；③ 两边互补则手工融合，融合改动单独提交；④ 都不动，写明理由。
+- 每条对比结论四选一：① 本 fork 已更好，报告记录差异即可；② 采纳对方做法（许可证兼容 + 改写而非照抄 + 提交信息与[Plus 更新记录](<../CHANGELOG-FORK.md>)注明来源）；③ 两边互补则手工融合，融合改动单独提交；④ 都不动，写明理由。
 - 硬性边界：不引入新的网络端点；不改 OpenAI 兼容接口、设置 schema、持久化数据格式；不改凭据 / 密封的可观察行为。对方实现若越过这些边界则不采纳，只在报告里记录。
 - 本轮若无值得采纳之处，在报告里写「本轮无交叉优化项」并逐项给出理由，**不硬凑改动**。
 
 ### 4. 合并（在 .sync-clone 里）
 
-- 上游新提交：`git fetch upstream`，合入 main（merge 保留上游提交记录）。
+- 上游新提交：`git fetch upstream`，合入 main（merge 保留上游提交记录）。合并后用 `git diff --exit-code upstream/main -- CHANGELOG.md` 确认[上游更新记录](<../CHANGELOG.md>)与本次合入的上游一致。
 - 自有修复分支：`git merge fix/continuation-invalid-param-710020202`（若尚未包含）。
 - 审查通过的他人 PR：`git fetch upstream refs/pull/N/head:pr-N` 后合入，保留作者署名；不通过的跳过。
 - 冲突就手工解决；解决不了就停在报告里说明，不发版。
@@ -71,7 +73,7 @@
 
 逐项核对 `README.md` 与 `README.en.md` 的主页介绍（顶部引用块简介、徽章行、功能特性、已验证、安装与平台支持等读者最先看到的内容）与当前代码 / 实际行为是否一致：
 
-- 版本号、模型清单、支持平台、登录方式、功能开关默认值等硬事实，以 `package.json`、`src/` 源码与 CHANGELOG 为准。
+- 版本号、模型清单、支持平台、登录方式、功能开关默认值等硬事实，以 `package.json`、`src/` 源码与[Plus 更新记录](<../CHANGELOG-FORK.md>)为准。
 - 中英文两份 README 互相一致；不与上游刚合并进来的改动冲突（上游若改了介绍，保留上游事实，同时保留本 fork 的出处声明与致谢）。
 - 发现过时、夸大或与代码不符的表述就地改写，用平实措辞，不做营销化加工。
 - 校对改动与本次同步 / 合并一起提交（`docs: 校对主页介绍 …`）；若本次无其他改动则单独提交并推送，不跳过这一步。
@@ -83,7 +85,7 @@
 - 合并重复或近似重复的逻辑（错误处理、重试、常量、URL 构造等），删除死代码与废弃分支，收紧类型与边界检查，把放错层的代码归回现有分层（shim / session / auth / upstream）。
 - 只做小步、可审查的重构；不改 OpenAI 兼容接口、设置 schema、持久化数据格式与网络端点；不改变安全敏感逻辑（凭据 / DPAPI / 密封）的可观察行为。
 - 每次发版都要有产出：哪怕只是小的去重、命名或结构整理；确实无值得改之处时，在报告里写明「本轮无可整合项」及理由，不硬凑改动。
-- 会改变可观测行为的优化单独提交并在 CHANGELOG 注明，不与纯重构混在一起；提交信息用 `refactor:` / `chore:` 前缀。
+- 会改变可观测行为的优化单独提交并在[Plus 更新记录](<../CHANGELOG-FORK.md>)注明，不与纯重构混在一起；提交信息用 `refactor:` / `chore:` 前缀。
 
 ### 7. 闸门（全绿才能发版，缺一不可）
 
@@ -99,7 +101,7 @@
 
 npm、GitHub Release、插件市场三件事必须同一次做完；任一步失败就停，不发出半套版本。
 
-- CHANGELOG.md 增补条目；`package.json` version 按语义化版本递增（基于**已发布**版本，不是工作区的旧 version：纯同步为 patch，含 fork 自有功能 / 修复为 minor）。
+- 在[Plus 更新记录](<../CHANGELOG-FORK.md>)顶部增补本次版本。`package.json` version 按语义化版本递增（基于**已发布**版本，不是工作区的旧 version：纯同步为 patch，含 fork 自有功能 / 修复为 minor）。
   - 先取基线：`npm view dsh-connect-doubao-plus version`。
   - 版本号必须同时写进 `package.json` 与 `package-lock.json`（含 `packages[""].version`）；只改前者会让 `npm ci` 装到旧版本。
 - 一键脚本优先：`node scripts/release-and-market.mjs --market-dir <市场仓库路径>`。它按序做完 闸门 → 改版本 → commit → tag → push → npm publish → GitHub Release → 改市场条目 → 开 PR。
