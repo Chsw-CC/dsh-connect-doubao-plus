@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.3.3 — 2026-12-13
+
+- 拆分更新记录：Plus 自己的 43 个版本移到 `CHANGELOG-FORK.md`，`CHANGELOG.md` 与上游 `upstream/main` 逐字节一致，以后同步上游不再把两套版本号混在一起。
+- 新增 `CONTRIBUTING.md`：把请求边界、发送前失败回退、会话隔离与凭据轮换写成可执行的规矩，并给出对应的回归用例清单。
+- 中英文 README：版本徽章改读 npm `latest`，安装示例换成固定下载地址，补上长对话压缩的说明（DSH 压缩，无需 bili 代理）。
+- 手动发版脚本兼容 npm 12 的 `npm pack` 输出格式，旧版数组格式仍然可用；发布检查新增「npm 包内含两份更新记录与贡献指南」。
+
 ## 1.3.2 — 2026-12-12
 
 - GitHub Release 保留带版本号的安装包，同时提供[固定名附件](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases/latest/download/dsh-connect-doubao-plus.tgz)。使用该链接可以下载最新稳定版。插件市场显示的 npm 版本取决于索引刷新时间。
