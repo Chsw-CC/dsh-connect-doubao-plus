@@ -8,7 +8,7 @@
 > itself talks to Doubao over HTTPS with your session.
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.3.0-blue)](./CHANGELOG.md)
+[![npm](https://img.shields.io/npm/v/dsh-connect-doubao-plus)](<./CHANGELOG-FORK.md>)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -67,13 +67,13 @@
 
 ## Quick start (30 seconds)
 
-1. **Install** — use the release tarball, or link the source directory (details under [Installation](#installation)).
+1. **Install** — download the [latest stable package](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases/latest/download/dsh-connect-doubao-plus.tgz) or link the source directory (details under [Installation](#installation)).
 2. **Sign in** — Settings → Doubao → 「重新登录」, then scan the code in the Chromium window; the session is sealed locally right away.
 3. **Pick models** — tick the entries you want in the model picker and save.
 
 ```bash
 # install from the tarball (recommended)
-dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.3.0.tgz"
+dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus.tgz"
 ```
 
 > The release tarball is this fork's canonical distribution and matches the tag one-to-one; the same package is also on npm, published in step with the release by the release workflow through OIDC trusted publishing. `dsh plugin add <git url>` is still unsupported: `prepack` needs `npm`, while the runtime shipped with Harness only has `node`. Both the tarball and the source directory load the already-built `lib/` — no build step.
@@ -89,7 +89,9 @@ dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus-1.3.0.tgz"
 | Browser | A local Chromium-based browser (Chrome / Edge / Chromium); on Linux this covers deb/rpm, Flatpak (`/var/lib/flatpak`), Snap (`/snap/bin`) and AppImage or `/opt` layouts findable on PATH; `DSH_DOUBAO_CHROME` can point at any binary |
 | Account | One QR sign-in; free accounts connect but have a small quota |
 
-With no session the plugin fails loudly ("还没有浏览器登录态…") instead of silently.
+If you see “还没有浏览器登录态…”, open Doubao in Settings, select “重新登录” and scan the QR code.
+
+**Long conversations** use the compaction policy configured in DSH. No bili proxy is required. For direct chat, Plus checks the saved transcript prefix before continuing a Doubao thread. If compaction or editing changes that prefix, Plus starts a new thread with the current messages. If the prompt exceeds the byte budget, Plus trims the oldest history first.
 
 ## How far verification goes
 
@@ -109,6 +111,8 @@ Code-level evidence: `doctor` passes all five checks — 29 cookies read, 9/9 re
 
 | You want | Go to |
 | --- | --- |
+| Release history | [Plus releases](<./CHANGELOG-FORK.md>) · [Upstream releases](<./CHANGELOG.md>) |
+| How to contribute | [Contribution guide (Chinese)](<./CONTRIBUTING.md>) |
 | Where the model list comes from | [Model catalog](#model-catalog) |
 | Architecture and request shapes | [How it works](#how-it-works) |
 | Install or sign-in trouble | [Installation](#installation), [Command line](#command-line) |
@@ -206,7 +210,7 @@ DSH (pi-ai provider)
 
 ```bash
 # ① install the packaged tarball from the GitHub release (recommended)
-dsh plugin --profile desktop add "path\dsh-connect-doubao-plus-1.3.0.tgz"
+dsh plugin --profile desktop add "path\dsh-connect-doubao-plus.tgz"
 
 # ② local development (links the source directory)
 git clone https://github.com/Chsw-CC/dsh-connect-doubao-plus.git

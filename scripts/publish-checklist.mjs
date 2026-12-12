@@ -184,6 +184,15 @@ for (const rel of ['README.md', 'README.en.md', 'LICENSE']) {
   })
 }
 
+check('npm 包包含两份更新记录和贡献指南', () => {
+  const docs = ['CHANGELOG-FORK.md', 'CHANGELOG.md', 'CONTRIBUTING.md']
+  for (const file of docs) {
+    assert(pkg.files?.includes(file), 'files 缺少 ' + file)
+    assert(readFileSync(join(ROOT, file), 'utf8').trim(), file + ' 为空')
+  }
+  return docs.join(', ')
+})
+
 check('两份 README 都嵌了主图', () => {
   for (const rel of ['README.md', 'README.en.md']) {
     const text = readFileSync(join(ROOT, rel), 'utf8')

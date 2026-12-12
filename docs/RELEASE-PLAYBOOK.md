@@ -4,6 +4,8 @@
 
 ## 〇、现在的发版方式（2026-12 起，先读这一节）
 
+把本次版本、日期和用户可见的变化写在[Plus 更新记录](<../CHANGELOG-FORK.md>)顶部。[上游更新记录](<../CHANGELOG.md>)只随原项目同步。核对历史和请求改动的步骤见[贡献指南](<../CONTRIBUTING.md>)。
+
 **上面那段「不再发布 npm」已经过时，不要照做。** 插件现在三条渠道一起发：
 npm、GitHub Release、市场条目——`scripts/release-and-market.mjs` 一条命令全包。
 
@@ -167,7 +169,7 @@ node scripts/publish-checklist.mjs       # 18 项，要看到 READY TO SUBMIT
 
 | 文件 | 换行符 |
 | --- | --- |
-| `README.md` / `README.en.md` / `CHANGELOG.md` | LF |
+| `README.md` / `README.en.md` / `CHANGELOG-FORK.md` / `CHANGELOG.md` / `CONTRIBUTING.md` | LF |
 | `src/*.ts`（大部分） | LF |
 | `package.json` / `src/doubao-catalog.ts` | **CRLF** |
 

@@ -365,7 +365,8 @@ function githubRelease(version) {
   } else {
     try {
       const parsed = JSON.parse(packed)
-      filename = parsed?.[0]?.filename
+      // npm 12 keys pack results by package name. Older versions return an array.
+      filename = (parsed?.[PKG] ?? parsed?.[0])?.filename
     } catch {
       fail('npm pack did not report a filename')
     }

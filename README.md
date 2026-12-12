@@ -5,7 +5,7 @@
 > 会话只密封在本机（Windows DPAPI / 其它平台 AES-256-GCM）；Harness 到插件的流量只走 `127.0.0.1`，插件再以你的会话向豆包发起 HTTPS。
 
 [![release](https://img.shields.io/github/v/release/Chsw-CC/dsh-connect-doubao-plus)](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases)
-[![version](https://img.shields.io/badge/version-1.3.0-blue)](./CHANGELOG.md)
+[![npm](https://img.shields.io/npm/v/dsh-connect-doubao-plus)](<./CHANGELOG-FORK.md>)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
@@ -71,13 +71,13 @@
 
 ## 30 秒开始
 
-1. **装包** —— 用 Release 里的 tarball，或直接挂源码目录（二选一，详见 [安装](#安装)）。
+1. **装包** —— 下载[最新稳定版安装包](https://github.com/Chsw-CC/dsh-connect-doubao-plus/releases/latest/download/dsh-connect-doubao-plus.tgz)，或直接挂源码目录（二选一，详见 [安装](#安装)）。
 2. **登录** —— 设置 → 豆包 →「重新登录」，在弹出的 Chromium 窗口里扫码；会话随即密封到本机。
 3. **选模型** —— 在模型选择器勾选需要的条目，保存后即可对话。
 
 ```bash
-# 从 tarball 安装（推荐）
-dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-1.3.0.tgz"
+# 从 Release 下载压缩包后安装
+dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus.tgz"
 ```
 
 > Release 里的 tarball 是本 fork 的正式分发物，与 tag 一一对应；同名包也发在 npm 上，由 Release workflow 通过 OIDC 可信发布同步，两者版本一致。也不支持 `dsh plugin add <git 地址>`：`prepack` 需要 `npm`，而 Harness 自带运行时只有 `node`。tarball 与源码目录都由已构建的 `lib/` 直接加载，不需要构建步骤。
@@ -93,7 +93,9 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-1.3.0.tgz"
 | 浏览器 | 本机 Chromium 内核（Chrome / Edge / Chromium）；Linux 覆盖 deb/rpm、Flatpak（`/var/lib/flatpak`）、Snap（`/snap/bin`）与 PATH 里的 AppImage / `/opt` 布局；`DSH_DOUBAO_CHROME` 可指定任意二进制 |
 | 账号 | 扫码登录一次；免费账号也能连，但配额很小 |
 
-没有登录态时插件会明确报错（「还没有浏览器登录态……」），不会静默失败。
+没有登录态时插件会提示「还没有浏览器登录态……」。在设置中打开豆包，点击「重新登录」并扫码。
+
+**长对话**由 DSH 按配置压缩，无需安装 bili 代理。普通对话直连时，Plus 会核对已保存的历史前缀。若压缩或编辑改变了前缀，插件会放弃旧绑定，用当前消息重新开始。重发内容超过字节预算时，插件会优先裁掉最早的历史。
 
 ## 已验证范围与边界
 
@@ -113,6 +115,8 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus-1.3.0.tgz"
 
 | 想知道 | 去哪 |
 | --- | --- |
+| 每次发版改了什么 | [Plus 更新记录](<./CHANGELOG-FORK.md>) · [上游更新记录](<./CHANGELOG.md>) |
+| 如何参与开发 | [贡献指南](<./CONTRIBUTING.md>) |
 | 模型清单从哪来、怎么变 | [模型目录](#模型目录) |
 | 怎么发图片、哪些模型能读 | [读图（图片输入）](#读图图片输入) |
 | 生图怎么用、存哪 | [生图（技能轴，与模型轴正交）](#生图技能轴与模型轴正交) |
@@ -365,7 +369,7 @@ DSH (pi-ai provider)
 
 ```bash
 # ① 从 GitHub Release 下载打包好的 tarball，再按本地包安装（推荐）
-dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus-1.3.0.tgz"
+dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus.tgz"
 
 # ② 本地开发（不发布，直接挂源码目录）
 git clone https://github.com/Chsw-CC/dsh-connect-doubao-plus.git
