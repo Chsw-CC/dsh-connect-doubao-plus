@@ -46,6 +46,7 @@ vi.mock('react-dom', () => ({
 import {
   DOUBAO_AUTH_PATH,
   DOUBAO_CATALOG_PATH,
+  DOUBAO_IMAGEGEN_PATH,
   DOUBAO_QUOTA_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_STATS_PATH,
@@ -123,6 +124,75 @@ function jsonRes(body: unknown, status = 200): Response {
     headers: { 'content-type': 'application/json' },
   })
 }
+
+describe('DoubaoQuotaCard image setup', () => {
+  it('enables the API in one action and copies the bound URL and key separately', async () => {
+    const baseUrl = 'http://127.0.0.1:37908/v1'
+    const writeText = vi.fn(async (_value: string) => {})
+    const actions: unknown[] = []
+    let enabled = false
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      if (String(input) !== DOUBAO_IMAGEGEN_PATH) return jsonRes({ ok: false }, 503)
+      if (init?.method === 'POST') {
+        const action = JSON.parse(String(init.body)) as { action: string }
+        actions.push(action)
+        if (action.action === 'copy-key') return jsonRes({ ok: true, key: 'local-test-key' })
+        if (action.action === 'enable') enabled = true
+      }
+      return jsonRes({ ok: true, baseUrl, model: 'image-gen', port: 0, enabled, keyAvailable: enabled })
+    }))
+    const t = translator(zh)
+    const button = (label: string) => renderCard(t).elements.find(el => el.type === 'button' && el.props.children === label)
+    const click = (label: string) => {
+      const control = button(label)
+      expect(control).toBeDefined()
+      ;(control?.props.onClick as () => void)()
+    }
+    renderCard(t)
+    for (const effect of effectQueue.splice(0)) {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup as () => void)
+    }
+    await vi.waitFor(() => expect(button('启用生图接口')).toBeDefined())
+    expect(button('复制 API Key')).toBeUndefined()
+    click('启用生图接口')
+    await vi.waitFor(() => expect(button('复制 Base URL')).toBeDefined())
+    click('复制 Base URL')
+    click('复制 API Key')
+    await vi.waitFor(() => expect(writeText.mock.calls).toEqual([[baseUrl], ['local-test-key']]))
+    expect(actions).toEqual([{ action: 'enable' }, { action: 'copy-key' }])
+  })
+
+  it('lets the user retry after the image status request times out', async () => {
+    const timeout = new AbortController()
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal)
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 10_000 ? timeout.signal : nativeTimeout(ms))
+    let imageReads = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      if (String(input) !== DOUBAO_IMAGEGEN_PATH) return jsonRes({ ok: false }, 503)
+      if (++imageReads === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
+      return jsonRes({ ok: true, enabled: false, keyAvailable: false })
+    }))
+    const t = translator(zh)
+    renderCard(t)
+    for (const effect of effectQueue.splice(0)) {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup as () => void)
+    }
+    await vi.waitFor(() => expect(imageReads).toBe(1))
+    timeout.abort(new DOMException('image settings timed out', 'TimeoutError'))
+    const button = (label: string) => renderCard(t).elements.find(el => el.type === 'button' && el.props.children === label)
+    await vi.waitFor(() => expect(button('重试')).toBeDefined())
+    ;(button('重试')?.props.onClick as () => void)()
+    await vi.waitFor(() => expect(button('启用生图接口')).toBeDefined())
+    expect(imageReads).toBe(2)
+  })
+})
 
 describe('DoubaoQuotaCard honest loading/error presentation', () => {
   it('shows loading state (never DPAPI failure) while quota is pending, and shows real quota error without blaming DPAPI when signed in', async () => {

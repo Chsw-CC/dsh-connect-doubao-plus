@@ -42,8 +42,8 @@ import {
   enabledModelsOf,
   supportsImageInput,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, imagegenPortOf, imagegenTokenOf, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
-import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
+import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
+import { writeStoredImagegenSettings, writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
 import { fetchQuota, invalidateQuotaCache } from './doubao-quota.ts'
@@ -288,6 +288,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
    * saved a switch.
    */
   let current: DoubaoSettings = withStoredSettings(config)
+  const imagegenPortAtStart = current.imagegenPort
 
   // Point credential discovery at the user's choice before ANY caller runs.
   // `apply` is the only place that sees the stored settings this early, and the
@@ -333,15 +334,15 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       projectName: () => projectNameOf(current),
       // 固定端口只在构造时读一次：端口是一个 socket 绑定，中途挪位置会打断
       // 已经连上的每一路连接。改端口要重启宿主，这是这套设置里唯一的非即时项。
-      imagegenPort: () => imagegenPortOf(current),
+      imagegenPort: () => imagegenPortAtStart || undefined,
       // 生图端点的 token 每请求读，所以保存即生效。
-      imagegenToken: () => imagegenTokenOf(current),
+      imagegenToken: () => current.imagegenToken || undefined,
       stats,
     })
     // Tell the user the port the image endpoint actually landed on: the whole
     // point of `imagegenPort` is to name it once in the caller's settings, and a
     // preferred port that was busy silently fell back to a random one.
-    if (imagegenTokenOf(current) !== undefined) {
+    if (current.imagegenToken !== '') {
       void Promise.resolve(shim.baseUrl())
         .then((origin) => {
           process.stderr.write(
@@ -607,7 +608,19 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           status: () => ({
             enabled: shim?.imagesEnabled() === true,
             origin: shim?.baseUrlSync(),
+            port: current.imagegenPort,
+            restartRequired: current.imagegenPort !== imagegenPortAtStart,
           }),
+          settings: {
+            readKey: () => {
+              const token = (readStoredSettings().imagegenToken ?? config.imagegenToken)?.trim()
+              return token === current.imagegenToken && token !== '' ? token : undefined
+            },
+            write: (patch) => {
+              writeStoredImagegenSettings(patch)
+              current = withStoredSettings(config)
+            },
+          },
         }))
         routes.push(registerDoubaoCheckinRoute(routeCtx, { onClaimed: () => invalidateQuotaCache() }))
         routeCtx.effect(() => disposeRoutes)

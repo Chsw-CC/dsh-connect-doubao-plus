@@ -9,9 +9,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DOUBAO_AUTH_PATH, DOUBAO_SAVE_PATH, registerDoubaoAuthRoute, registerDoubaoSaveRoute } from '../src/doubao-status.ts'
-import { readStoredSettings, writeStoredSetting } from '../src/doubao-store.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DOUBAO_AUTH_PATH, DOUBAO_IMAGEGEN_PATH, DOUBAO_SAVE_PATH, registerDoubaoAuthRoute, registerDoubaoImagegenRoute, registerDoubaoSaveRoute, type WebServerLike } from '../src/doubao-status.ts'
+import { createDoubaoShim } from '../src/doubao-shim.ts'
+import { readStoredSettings, withStoredSettings, writeStoredImagegenSettings, writeStoredSetting } from '../src/doubao-store.ts'
 
 interface Captured {
   status: number
@@ -20,6 +21,10 @@ interface Captured {
 
 /** Build a fake webServer that captures the handler for direct invocation. */
 function harness(deps: Parameters<typeof registerDoubaoSaveRoute>[1]) {
+  return captureRoute(ctx => registerDoubaoSaveRoute(ctx, deps))
+}
+
+function captureRoute(register: (ctx: { webServer: WebServerLike }) => () => void) {
   let handler: ((req: IncomingMessage, res: ServerResponse) => void | Promise<void>) | undefined
   let path: string | undefined
   const ctx = {
@@ -31,12 +36,12 @@ function harness(deps: Parameters<typeof registerDoubaoSaveRoute>[1]) {
       },
     },
   }
-  registerDoubaoSaveRoute(ctx as never, deps)
+  register(ctx)
   const call = async (
     method: string,
     body?: unknown,
     headers: Record<string, string> = {},
-    options: { writeHeader?: boolean } = {},
+    options: { writeHeader?: boolean; remoteAddress?: string } = {},
   ): Promise<Captured> => {
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')]
     // A real browser always sends Host, and the guard now requires it to be
@@ -46,6 +51,7 @@ function harness(deps: Parameters<typeof registerDoubaoSaveRoute>[1]) {
     const req = {
       method,
       headers: { ...base, ...headers },
+      socket: { remoteAddress: options.remoteAddress ?? '127.0.0.1' },
       async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk },
     } as unknown as IncomingMessage
     const captured: Captured = { status: 0, body: {} }
@@ -65,9 +71,12 @@ let file: string
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'doubao-route-'))
   file = join(dir, 'settings.json')
+  vi.stubEnv('DSH_DOUBAO_IMAGEGEN_PORT', undefined)
+  vi.stubEnv('DSH_DOUBAO_IMAGEGEN_TOKEN', undefined)
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -83,6 +92,14 @@ describe('registerDoubaoSaveRoute', () => {
     const res = await h.call('GET')
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ ok: true, value: { toolEmulation: true } })
+  })
+
+  it('keeps the image key out of general settings readbacks', async () => {
+    writeStoredImagegenSettings({ token: 'local-test-key', port: 37907 }, file)
+    const h = harness({ write: (field, value) => writeStoredSetting(field, value, file), read: () => readStoredSettings(file) })
+    expect((await h.call('GET')).body.value).toEqual({ imagegenPort: 37907 })
+    const saved = await h.call('POST', { field: 'toolEmulation', value: false })
+    expect(saved.body.value).toEqual({ imagegenPort: 37907, toolEmulation: false })
   })
 
   it('writes on POST and echoes the new file state', async () => {
@@ -206,6 +223,76 @@ describe('registerDoubaoSaveRoute', () => {
     expect(res.status).toBe(500)
     expect(res.body.errorName).toBe('TypeError')
     expect(String(res.body.error)).toContain('disk on fire')
+  })
+})
+
+describe('registerDoubaoImagegenRoute', () => {
+  it('enables the live endpoint once, copies its key on request and disables it', async () => {
+    let current = withStoredSettings({ imagegenToken: '' }, file)
+    const shim = createDoubaoShim({ imagegenToken: () => current.imagegenToken || undefined })
+    const origin = await shim.baseUrl()
+    const h = captureRoute(ctx => registerDoubaoImagegenRoute(ctx, {
+      status: () => ({
+        enabled: shim.imagesEnabled(),
+        origin: shim.baseUrlSync(),
+        port: current.imagegenPort,
+        restartRequired: current.imagegenPort !== 0,
+      }),
+      settings: {
+        readKey: () => readStoredSettings(file).imagegenToken || undefined,
+        write: (patch) => {
+          writeStoredImagegenSettings(patch, file)
+          current = withStoredSettings({ imagegenToken: '' }, file)
+        },
+      },
+    }))
+    const imageRequest = (key: string) => fetch(origin + '/v1/images/generations', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'text/plain' },
+    })
+    try {
+      expect(h.pathOf()).toBe(DOUBAO_IMAGEGEN_PATH)
+      expect((await h.call('GET')).body).toMatchObject({ enabled: false, keyAvailable: false })
+      expect((await h.call('POST', { action: 'enable' }, {}, { writeHeader: false })).status).toBe(403)
+      expect((await h.call('POST', { action: 'enable' }, { origin: 'http://127.0.0.1:1234' })).status).toBe(403)
+      expect(readStoredSettings(file)).toEqual({})
+
+      const enabled = await h.call('POST', { action: 'enable' }, { origin: 'http://127.0.0.1:63052' })
+      expect(enabled.body).toMatchObject({ enabled: true, baseUrl: origin + '/v1', model: 'image-gen', keyAvailable: true })
+      expect(enabled.body).not.toHaveProperty('key')
+      expect((await h.call('GET')).body).not.toHaveProperty('key')
+      const forbidden = await h.call('POST', { action: 'copy-key' }, { 'sec-fetch-site': 'same-site' })
+      expect(forbidden.status).toBe(403)
+      expect(forbidden.body).not.toHaveProperty('key')
+      const remote = await h.call('POST', { action: 'copy-key' }, {}, { remoteAddress: '192.0.2.1' })
+      expect(remote.status).toBe(403)
+      expect(remote.body).not.toHaveProperty('key')
+      const { key } = (await h.call('POST', { action: 'copy-key' }, {
+        'sec-fetch-site': 'same-origin',
+        origin: 'http://127.0.0.1:63052',
+      })).body as { key: string }
+      expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/)
+      await h.call('POST', { action: 'enable' })
+      expect(readStoredSettings(file).imagegenToken).toBe(key)
+      expect((await imageRequest(key)).status).toBe(415)
+
+      const invalid = await h.call('POST', { action: 'configure', port: 37907, token: 'invalid key' })
+      expect(invalid.status).toBe(400)
+      expect(readStoredSettings(file)).toEqual({ imagegenToken: key })
+      const saved = await h.call('POST', { action: 'configure', port: 37907, token: 'new-local-key' })
+      expect(saved.body).toMatchObject({ baseUrl: origin + '/v1', port: 37907, restartRequired: true })
+      expect(readStoredSettings(file)).toEqual({ imagegenToken: 'new-local-key', imagegenPort: 37907 })
+      expect((await imageRequest(key)).status).toBe(401)
+
+      expect((await h.call('POST', { action: 'disable' })).body).toMatchObject({ enabled: false, keyAvailable: false })
+      expect((await imageRequest('new-local-key')).status).toBe(404)
+      expect((await h.call('POST', { action: 'copy-key' })).status).toBe(409)
+      await h.call('POST', { action: 'enable' })
+      expect(readStoredSettings(file).imagegenToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
+      expect((await imageRequest('new-local-key')).status).toBe(401)
+    } finally {
+      await shim.close()
+    }
   })
 })
 
