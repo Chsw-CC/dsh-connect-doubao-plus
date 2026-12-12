@@ -113,6 +113,7 @@ import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } fr
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 import {
   IMAGEGEN_ALT_PATH,
+  IMAGEGEN_MODELS_PATH,
   IMAGEGEN_PATH,
   ImagegenDownloadError,
   downloadImageBytes,
@@ -1200,16 +1201,6 @@ function createTurnStopper(): {
    * client-side resize.
    */
   async function imagesCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const token = options.imagegenToken?.()
-    if (token === undefined || token === '') {
-      writeOpenAIError(res, 404, 'not_found',
-        '豆包生图端点未开启：请在插件设置里填写 imagegenToken（任意非空字符串）')
-      return
-    }
-    if (!imagegenTokenOk(req.headers.authorization, token)) {
-      writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
-      return
-    }
     if (!isJsonContentType(req)) {
       writeOpenAIError(res, 415, 'unsupported_media_type', 'image requests must be application/json')
       return
@@ -1829,20 +1820,28 @@ function createTurnStopper(): {
         return
       }
       const url = req.url ?? '/'
-      /**
-       * `POST /v1/images/generations` — the OpenAI image endpoint, served by the
-       * same Doubao session, account pool and quota gate as chat.
-       *
-       * Dispatched BEFORE `bearerOk` on purpose. That check compares against the
-       * per-process `SHARED_SECRET`, a value that exists only inside this process
-       * and is handed to pi-ai as its OpenAI apiKey. An EXTERNAL image client
-       * cannot know it, so routing here first is what makes the endpoint usable
-       * at all — the first version of this route put the check ahead of it and
-       * every request came back 401. The endpoint carries its own gate instead:
-       * a configured bearer (`imagegenToken`) or nothing at all.
-       */
-      if (req.method === 'POST' && (url === IMAGEGEN_PATH || url === IMAGEGEN_ALT_PATH)) {
-        await imagesCompletion(req, res)
+      const imageModels = req.method === 'GET' && url === IMAGEGEN_MODELS_PATH
+      const imageGeneration = req.method === 'POST' && (url === IMAGEGEN_PATH || url === IMAGEGEN_ALT_PATH)
+      // The configured image key grants access only to these image routes.
+      if (imageModels || imageGeneration) {
+        res.setHeader('cache-control', 'no-store')
+        const token = options.imagegenToken?.()
+        if (token === undefined || token === '') {
+          writeOpenAIError(res, 404, 'not_found', '豆包生图端点未开启，请在插件设置中启用生图接口')
+          return
+        }
+        if (!imagegenTokenOk(req.headers.authorization, token)) {
+          writeOpenAIError(res, 401, 'unauthorized', 'missing or invalid Authorization bearer')
+          return
+        }
+        if (imageModels) {
+          writeJson(res, 200, {
+            object: 'list',
+            data: [{ id: DOUBAO_IMAGE_MODEL_ID, object: 'model', created: 0, owned_by: 'doubao' }],
+          })
+        } else {
+          await imagesCompletion(req, res)
+        }
         return
       }
       if (!bearerOk(req)) {

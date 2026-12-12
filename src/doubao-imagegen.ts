@@ -36,6 +36,9 @@ import { timingSafeEqual } from 'node:crypto'
 /** The OpenAI image-generation route the shim answers. */
 export const IMAGEGEN_PATH = '/v1/images/generations'
 
+/** Model discovery and credential checks for OpenAI-compatible image clients. */
+export const IMAGEGEN_MODELS_PATH = '/v1/models'
+
 /** Chat-completion-shaped alias: some image clients post here with a bare prompt. */
 export const IMAGEGEN_ALT_PATH = '/v1/images'
 
