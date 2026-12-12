@@ -113,9 +113,13 @@ jobs:
         run: |
           version="$(node -p "require('./package.json').version")"
           npm pack
-          gh release create "v$version" "dsh-connect-doubao-plus-$version.tgz" \
+          # Every release carries BOTH names: the versioned one is a durable record a
+          # market entry can pin, and the stable one powers releases/latest/download so
+          # a consumer follows the newest release without editing the entry per bump.
+          cp "dsh-connect-doubao-plus-$version.tgz" "dsh-connect-doubao-plus.tgz"
+          gh release create "v$version" "dsh-connect-doubao-plus-$version.tgz" "dsh-connect-doubao-plus.tgz" \
             --repo "${{ github.repository }}" \
             --title "v$version" \
             --notes "Published to npm as dsh-connect-doubao-plus@$version through trusted publishing." \
-            || gh release upload "v$version" "dsh-connect-doubao-plus-$version.tgz" \
+            || gh release upload "v$version" "dsh-connect-doubao-plus-$version.tgz" "dsh-connect-doubao-plus.tgz" \
                  --repo "${{ github.repository }}" --clobber
