@@ -9,12 +9,13 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectiveIds } from '../src/doubao-config.ts'
 import {
   readStoredSettings,
   settingsFilePath,
   withStoredSettings,
+  writeStoredImagegenSettings,
   writeStoredSetting,
 } from '../src/doubao-store.ts'
 
@@ -24,9 +25,12 @@ let file: string
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'doubao-store-'))
   file = join(dir, 'settings.json')
+  vi.stubEnv('DSH_DOUBAO_IMAGEGEN_PORT', undefined)
+  vi.stubEnv('DSH_DOUBAO_IMAGEGEN_TOKEN', undefined)
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -181,6 +185,21 @@ describe('withStoredSettings', () => {
     const merged = withStoredSettings({}, file)
     expect(merged.imagegenToken).toBe('my-imagegen-token')
     expect(merged.imagegenPort).toBe(37907)
+  })
+
+  it('honors image presets until the card explicitly overrides them', () => {
+    vi.stubEnv('DSH_DOUBAO_IMAGEGEN_PORT', '37907')
+    vi.stubEnv('DSH_DOUBAO_IMAGEGEN_TOKEN', 'environment-image-key')
+    try {
+      const config = { imagegenPort: 0, imagegenToken: '' }
+      expect(withStoredSettings(config, file)).toMatchObject({ imagegenPort: 37907, imagegenToken: 'environment-image-key' })
+      expect(withStoredSettings({ imagegenPort: 37909, imagegenToken: 'host-image-key' }, file))
+        .toMatchObject({ imagegenPort: 37909, imagegenToken: 'host-image-key' })
+      writeStoredImagegenSettings({ port: 0, token: '' }, file)
+      expect(withStoredSettings(config, file)).toMatchObject({ imagegenPort: 0, imagegenToken: '' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it('keeps a stored empty list as a deliberate "ticked none"', () => {

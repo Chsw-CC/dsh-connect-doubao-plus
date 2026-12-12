@@ -136,12 +136,18 @@ export const IMAGEGEN_TOKEN_FIELD = 'imagegenToken'
 const IMAGEGEN_PORT_MIN = 1024
 const IMAGEGEN_PORT_MAX = 65535
 
+export function isImagegenPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value)
+    && (value === 0 || (value >= IMAGEGEN_PORT_MIN && value <= IMAGEGEN_PORT_MAX))
+}
+
 /**
  * The port the shim should try first, or `undefined` for "ephemeral".
  *
  * `DSH_DOUBAO_IMAGEGEN_PORT` is an equal source so a probe or script can point
  * an image client at a known port without touching the settings file. A value
- * outside the port range is read as "not configured" rather than guessed at.
+ * of 0 in the host config is its default. An explicitly saved 0 takes
+ * precedence when the settings store merges the local override.
  */
 export function imagegenPortOf(config: unknown): number | undefined {
   const fromConfig = (config as { imagegenPort?: unknown } | undefined)?.imagegenPort
@@ -155,9 +161,7 @@ export function imagegenPortOf(config: unknown): number | undefined {
       : typeof candidate === 'string' && candidate.trim() !== ''
         ? Number(candidate)
         : undefined
-    if (value === undefined || !Number.isInteger(value)) continue
-    if (value === 0) return undefined
-    if (value >= IMAGEGEN_PORT_MIN && value <= IMAGEGEN_PORT_MAX) return value
+    if (isImagegenPort(value) && value !== 0) return value
   }
   return undefined
 }
@@ -268,7 +272,7 @@ export const Config: z<DoubaoSettings & { enabledModelIds: string[] }> = z.objec
   projectName: asVolatile(z.string().default(''))
     .description('豆包「项目」名称（如 dsh-connect-doubao-plus）。只填名字时，插件会在账号里按名字查找，找不到就新建，然后把新会话直接建进去；projectId 同时存在时以 id 为准。'),
   imagegenPort: asVolatile(z.number().default(0))
-    .description('把本插件的 OpenAI 兼容端点固定在这个 127.0.0.1 端口（1024–65535），让 dsh-image-gen 等外部生图客户端能在自己的设置里写死地址。默认 0 = 随机端口，只有本进程内的 pi-ai 用得上。端口被占用会自动顺延下一个空闲端口，不会因此启动失败。'),
+    .description('生图接口的首选本地端口，支持 1024–65535。0 表示自动分配。若端口已被占用，请复制生图设置卡显示的实际地址。'),
   imagegenToken: asVolatile(z.string().default(''))
     .description('开启 POST /v1/images/generations（文生图，豆包「生图」Seedream）并规定调用方必须带的 Bearer（任意非空字符串）。留空 = 该端点完全不开启。这个 token 不会发给豆包（豆包只认桌面客户端的 cookie），它的作用是拦住网络上的页面调用本机这个会消耗你豆包积分的接口。也可用环境变量 DSH_DOUBAO_IMAGEGEN_TOKEN 指定。'),
 })

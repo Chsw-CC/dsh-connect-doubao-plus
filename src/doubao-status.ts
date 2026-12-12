@@ -12,6 +12,7 @@
  *
  * @module dsh-connect-doubao-plus/status
  */
+import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, peekQuota, remainingTotal, type QuotaWindow } from './doubao-quota.ts'
 import {
@@ -21,7 +22,10 @@ import {
   saveBrowserCredentials,
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
-import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
+import { DOUBAO_IMAGE_MODEL_ID, doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
+import { IMAGEGEN_TOKEN_FIELD, isImagegenPort } from './doubao-config.ts'
+import { IMAGEGEN_PATH } from './doubao-imagegen.ts'
+import type { ImagegenSettingsPatch } from './doubao-store.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
@@ -70,6 +74,8 @@ export const DOUBAO_ACTIVITY_PATH = '/plugins/dsh-connect-doubao-plus/activity'
  * is correct rather than plausible.
  */
 export const DOUBAO_IMAGEGEN_PATH = '/plugins/dsh-connect-doubao-plus/imagegen'
+
+const IMAGEGEN_MANAGEMENT_PEERS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -308,6 +314,13 @@ export interface SettingsLike {
  */
 const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
 
+function publicSettings(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || !Object.hasOwn(value, IMAGEGEN_TOKEN_FIELD)) return value
+  const settings = { ...value } as Record<string, unknown>
+  delete settings[IMAGEGEN_TOKEN_FIELD]
+  return settings
+}
+
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
   const chunks: Buffer[] = []
@@ -368,7 +381,7 @@ export function registerDoubaoSaveRoute(
       // no matter what was saved.
       if (req.method === 'GET') {
         try {
-          json(res, 200, { ok: true, value: deps.read() })
+          json(res, 200, { ok: true, value: publicSettings(deps.read()) })
         } catch (error: unknown) {
           json(res, 500, { ok: false, error: safeMessage(error) })
         }
@@ -395,7 +408,7 @@ export function registerDoubaoSaveRoute(
         deps.onApplied?.(field, value)
         json(res, 200, {
           ok: true,
-          value: deps.read(),
+          value: publicSettings(deps.read()),
           ...(deps.diagnostics === undefined ? {} : { diagnostics: deps.diagnostics() }),
         })
       } catch (error: unknown) {
@@ -742,37 +755,105 @@ export function registerDoubaoAuthRoute(
  * and last-turn telemetry (including upstream `context_window_usage` when
  * reported). POST `{"action":"reset"}` clears accumulated counters.
  */
-/**
- * `GET /plugins/dsh-connect-doubao-plus/imagegen` — read-only status of the
- * OpenAI-shaped image endpoint this plugin can serve.
- *
- * Reports the ACTUAL bound origin (a configured port may have fallen back), and
- * whether the route is open at all. Never echoes the token: the card already
- * knows what it saved, and a status route that returns a secret is a route that
- * leaks it to anything that can read the response.
- */
+/** Image setup uses the existing status route. Only an explicit copy action returns a key. */
 export function registerDoubaoImagegenRoute(
   ctx: { webServer: WebServerLike },
   deps: {
-    status: () => { enabled: boolean; origin: string | undefined }
+    status: () => {
+      enabled: boolean
+      origin: string | undefined
+      port?: number
+      restartRequired?: boolean
+    }
+    settings?: {
+      readKey: () => string | undefined
+      write: (patch: ImagegenSettingsPatch) => void
+    }
   },
 ): () => void {
+  const settings = deps.settings
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_IMAGEGEN_PATH,
     handler: async (req, res) => {
-      if (req.method !== 'GET') {
+      const write = req.method === 'POST' && settings !== undefined
+      if (req.method !== 'GET' && !write) {
         json(res, 405, { error: 'method not allowed' })
         return
       }
-      if (!guard(req, res)) return
+      if (!guard(req, res, { write })) return
       try {
-        const view = deps.status()
+        if (write) {
+          const peer = req.socket.remoteAddress
+          if (peer === undefined || !IMAGEGEN_MANAGEMENT_PEERS.has(peer)) {
+            json(res, 403, { error: 'connection-not-loopback' })
+            return
+          }
+          // Same-site browser tabs can still come from another loopback port.
+          const site = req.headers['sec-fetch-site']
+          const header = req.headers.origin?.trim()
+          const origin = header ? new URL(header) : undefined
+          if ((site !== undefined && site !== 'same-origin') || (
+            origin !== undefined && origin.host !== new URL(`${origin.protocol}//${req.headers.host}`).host
+          )) {
+            json(res, 403, { error: 'origin-not-trusted' })
+            return
+          }
+          const body = await readJsonBody(req).catch(() => undefined) as {
+            action?: unknown
+            port?: unknown
+            token?: unknown
+          } | undefined
+          const enabled = deps.status().enabled
+          switch (body?.action) {
+            case 'enable':
+              if (!enabled) settings.write({ token: randomBytes(32).toString('base64url') })
+              break
+            case 'disable':
+              if (enabled) settings.write({ token: '' })
+              break
+            case 'configure': {
+              if (!enabled) {
+                json(res, 409, { error: 'image endpoint is disabled' })
+                return
+              }
+              const { port, token } = body
+              if (!isImagegenPort(port)) {
+                json(res, 400, { error: 'port must be 0 or an integer from 1024 to 65535' })
+                return
+              }
+              if (token !== undefined && (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token.trim()))) {
+                json(res, 400, { error: 'API key must contain visible ASCII characters without spaces' })
+                return
+              }
+              settings.write({ port, ...(typeof token === 'string' ? { token: token.trim() } : {}) })
+              break
+            }
+            case 'copy-key': {
+              const key = enabled ? settings.readKey() : undefined
+              if (key === undefined) {
+                json(res, 409, { error: 'API key is unavailable from plugin settings' })
+                return
+              }
+              json(res, 200, { ok: true, key })
+              return
+            }
+            default:
+              json(res, 400, { error: 'invalid image setup action' })
+              return
+          }
+        }
+        const { enabled, origin, port = 0, restartRequired = false } = deps.status()
         json(res, 200, {
           ok: true,
-          enabled: view.enabled,
-          origin: view.origin ?? null,
-          path: '/v1/images/generations',
+          enabled,
+          origin: origin ?? null,
+          path: IMAGEGEN_PATH,
+          baseUrl: origin === undefined ? null : `${origin}/v1`,
+          model: DOUBAO_IMAGE_MODEL_ID,
+          port,
+          restartRequired,
+          keyAvailable: enabled && settings?.readKey() !== undefined,
         })
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })

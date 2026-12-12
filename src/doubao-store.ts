@@ -43,6 +43,9 @@ import {
   PROJECT_NAME_FIELD,
   TOOL_EMULATION_FIELD,
   enabledIdsOf,
+  imagegenPortOf,
+  imagegenTokenOf,
+  isImagegenPort,
   profileDirOf,
   type DoubaoSettings,
 } from './doubao-config.ts'
@@ -68,7 +71,7 @@ function normalise(raw: unknown): Partial<DoubaoSettings> {
   const projectName = (raw as { projectName?: unknown } | undefined)?.projectName
   if (typeof projectName === 'string') out.projectName = projectName
   const port = (raw as { imagegenPort?: unknown } | undefined)?.imagegenPort
-  if (typeof port === 'number') out.imagegenPort = port
+  if (isImagegenPort(port)) out.imagegenPort = port
   const token = (raw as { imagegenToken?: unknown } | undefined)?.imagegenToken
   if (typeof token === 'string') out.imagegenToken = token
   return out
@@ -124,10 +127,8 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     projectName: typeof (config as { projectName?: unknown } | undefined)?.projectName === 'string'
       ? (config as { projectName: string }).projectName.trim()
       : '',
-    // A non-integer or out-of-range port is read as "not configured" (ephemeral),
-    // never guessed at; see imagegenPortOf.
-    imagegenPort: 0,
-    imagegenToken: '',
+    imagegenPort: imagegenPortOf(config) ?? 0,
+    imagegenToken: imagegenTokenOf(config) ?? '',
   }
   const stored = readStoredSettings(path)
   return {
@@ -140,7 +141,7 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     projectId: stored.projectId ?? base.projectId,
     projectName: stored.projectName ?? base.projectName,
     imagegenPort: stored.imagegenPort ?? base.imagegenPort,
-    imagegenToken: stored.imagegenToken ?? base.imagegenToken,
+    imagegenToken: stored.imagegenToken?.trim() ?? base.imagegenToken,
   }
 }
 
@@ -191,7 +192,7 @@ export function writeStoredSetting(
     if (typeof value !== 'number' || !Number.isInteger(value)) {
       throw new Error(`invalid value for ${field}`)
     }
-    if (value !== 0 && (value < 1024 || value > 65535)) {
+    if (!isImagegenPort(value)) {
       throw new Error(`${field} must be 0 or between 1024 and 65535`)
     }
     if (value === 0) delete next.imagegenPort
@@ -218,10 +219,30 @@ export function writeStoredSetting(
     if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
     next.profileDir = value
   }
+  writeSettings(next, path)
+}
+
+export interface ImagegenSettingsPatch {
+  port?: number
+  token?: string
+}
+
+/** Save the port and key together. Explicit 0 and empty key override preset values. */
+export function writeStoredImagegenSettings(
+  patch: ImagegenSettingsPatch,
+  path: string = settingsFilePath(),
+): void {
+  const next = readStoredSettings(path)
+  if (patch.port !== undefined) next.imagegenPort = patch.port
+  if (patch.token !== undefined) next.imagegenToken = patch.token
+  writeSettings(next, path)
+}
+
+function writeSettings(next: Partial<DoubaoSettings>, path: string): void {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid.toString()}.tmp`
   try {
-    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, path)
     // 设置里有 profileDir（本机路径）与项目 id：和凭据缓存同级的 0600，别用
     // rename 继承来的默认 0644。Windows 上 POSIX 位无意义，失败就算了。
