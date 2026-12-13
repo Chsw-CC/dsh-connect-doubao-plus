@@ -23,7 +23,8 @@ import type { Api, AuthContext, CredentialStore, Model, Provider, ProviderStream
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
-import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
+import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
+import { MAX_IMAGES_PER_TURN, MAX_IMAGE_BYTES } from './doubao-image-input.ts'
 import type { DoubaoShim } from './doubao-shim.ts'
 import { DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-http-response.ts'
 import {
@@ -67,27 +68,15 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/**
- * Image-request budgets.
- *
- * Still zero, and that is now a decision rather than a limitation: DSH uses
- * these caps for the images a request CARRIES, and this route carries none —
- * the picture is uploaded out of band and referenced by uri, so the request
- * body stays text. Raising them would let DSH inline megabytes into a prompt
- * that has no channel for them.
- */
+// The local OpenAI request carries base64 to the shim. Only the uploaded
+// resource reference goes to Doubao. Round each image separately for padding.
 const REQUEST_IMAGE_BUDGETS = {
-  maxRequestImageBytes: 0,
-  requestImagePixelBudget: 0,
-  requestImageMaxBytes: 0,
-  // The count bounds are index bounds, not budgets: `dsh-llm-pi-ai` 0.3.0 added
-  // them to the resolved profile and requires positive integers, while the zero
-  // byte budget above is what actually refuses an inline image. One retained
-  // occurrence is the smallest legal count; the seam's default divisor keeps
-  // per-image allocation identical to every other route.
-  maxRequestImages: 1,
+  maxRequestImageBytes: MAX_IMAGES_PER_TURN * 4 * Math.ceil(MAX_IMAGE_BYTES / 3),
+  maxRequestImages: MAX_IMAGES_PER_TURN,
   imageOffloadCountQuantum: 1,
-  requestImageBudgetCount: 20,
+  requestImageBudgetCount: MAX_IMAGES_PER_TURN,
+  requestImagePixelBudget: 4_194_304,
+  maxImageBytes: MAX_IMAGE_BYTES,
 } as const
 
 /**
@@ -194,6 +183,7 @@ export interface DoubaoAdapter {
 }
 
 export interface DoubaoAdapterOptions {
+  resolveAttachments?: PiAiAdapterOptions['resolveAttachments']
   shim: DoubaoShim
   /** Initial ticked ids, or undefined for "never configured". */
   enabledModelIds?: string[] | undefined
@@ -244,19 +234,10 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     }).catch(() => {})
   }
 
-  /**
-   * One-entry memo for the published model list.
-   *
-   * `getModels()` is called on every picker read and on every dispatch, and each
-   * call used to rebuild a dozen `Model` objects. The inputs are cheap to
-   * compare by identity: the address is a string, the selection is a string
-   * join, and the catalog is the SAME array instance for as long as the
-   * discovery memo holds (a new array means a refresh happened, which is exactly
-   * when the list must rebuild).
-   */
+  // The selection is reset by setEnabledModelIds. Discovery replaces the
+  // catalog array on refresh, and the address changes once the shim binds.
   let modelCache: {
     address: string
-    enabledKey: string
     catalog: readonly DoubaoModelInfo[]
     models: Model<Api>[]
   } | undefined
@@ -273,17 +254,15 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     // discovered one when the client cache yields it). A model Doubao adds shows
     // up here on the next rebuild rather than after a plugin release.
     const catalog = (options.modelsProvider ?? (() => DOUBAO_MODELS))()
-    const enabledKey = enabledIds === undefined ? '' : enabledIds.join('\u0000')
     const cached = modelCache
     if (cached !== undefined
       && cached.address === address
-      && cached.enabledKey === enabledKey
       && cached.catalog === catalog) {
       return cached.models
     }
     const models = enabledModelsOf(enabledIds, catalog)
       .map(info => toPiModel(info, baseUrl, providerId))
-    modelCache = { address, enabledKey, catalog, models }
+    modelCache = { address, catalog, models }
     return models
   }
 
@@ -307,15 +286,15 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     api: openAICompletionsApi() as ProviderStreams,
   })
 
-  // `getModels` is delegated to a live read so stream dispatch still runs
-  // through the constructed provider while the catalog answer can be rebuilt.
-  const provider: Provider = { ...base, getModels: () => buildModels() }
+  // pi-ai 1.x can use either view. Both must see the bound port and current checklist.
+  const provider: Provider = { ...base, getModels: buildModels, getAllModels: buildModels }
 
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
     displayName: providerName,
     streamIdleTimeoutMs: DOUBAO_STREAM_IDLE_TIMEOUT_MS,
-    retryPolicy: resolveRetryPolicy(undefined, 'dsh-connect-doubao-plus retryPolicy'),
+    // A failed turn may already have consumed quota or produced tool calls.
+    retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-connect-doubao-plus retryPolicy'),
     configuredMaxTokens: new Map(),
     // The catalog is static, so no model is known-bad up front. The route must
     // not pre-condemn a model that the shim would serve fine.
@@ -330,6 +309,7 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   const adapter = new PiAiAdapter({
     profiles: () => profiles,
     auth: INERT_AUTH,
+    ...(options.resolveAttachments && { resolveAttachments: options.resolveAttachments }),
     // The shim's per-process shared secret becomes the OpenAI apiKey, which
     // pi-ai sends as `Authorization: Bearer`. The shim validates it and never
     // forwards it upstream.
@@ -345,6 +325,7 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     },
     setEnabledModelIds: (ids) => {
       enabledIds = ids
+      modelCache = undefined
       syncBaseUrl ??= shim.baseUrlSync()
       profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
     },

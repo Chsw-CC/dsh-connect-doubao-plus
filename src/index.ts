@@ -17,6 +17,7 @@
  * @module dsh-connect-doubao-plus
  */
 import { createDoubaoAdapter } from './doubao-adapter.ts'
+import type { PiAiAdapterOptions } from '@deepseek-ai/dsh-llm-pi-ai'
 import { createDoubaoShim, pruneImageCache } from './doubao-shim.ts'
 import {
   registerDoubaoQuotaRoute,
@@ -42,7 +43,7 @@ import {
   enabledModelsOf,
   supportsImageInput,
 } from './doubao-catalog.ts'
-import { Config, ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
+import { Config, ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, loaderValue, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredImagegenSettings, writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
@@ -196,10 +197,10 @@ export interface DoubaoPluginContext {
     ): () => void
   }
   inject(names: string[], apply: (webCtx: never) => void): void
-  on(name: string, listener: (config?: DoubaoSettings) => void): unknown
+  on(name: 'loader/volatile-update', listener: () => void): unknown
   effect(fn: () => (() => void) | void): void
   logger: { error(message: string, error?: unknown): void; warn?(message: string, error?: unknown): void }
-  get?(name: string): unknown
+  get?(name: 'attachments'): ReturnType<NonNullable<PiAiAdapterOptions['resolveAttachments']>>
 }
 
 /**
@@ -249,7 +250,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false, projectId: '', projectName: '', imagegenPort: 0, imagegenToken: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config> | Partial<DoubaoSettings> = {}): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -276,17 +277,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
 
   // The namespace the host serves, resolved once from the Loader entry.
   const settingsNs = settingsNamespaceOf(ctx)
-  /**
-   * Live config, replaced on every settings write.
-   *
-   * Seeded from the plugin's OWN file, which wins over the Loader config: on
-   * this host line the fiber never reaches ACTIVE, so the Loader can neither
-   * expose nor accept a settings write for this plugin (`No configurable plugin
-   * entry "dsh-connect-doubao-plus"`, measured 2026-11-02). The file is the only
-   * place a save can land, which is why it takes precedence — trusting the
-   * Loader value would resurrect the silent-revert bug for any user who ever
-   * saved a switch.
-   */
+  // Merge a fresh host snapshot with the settings card’s saved overrides.
   let current: DoubaoSettings = withStoredSettings(config)
   const imagegenPortAtStart = current.imagegenPort
 
@@ -366,6 +357,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       shim,
       enabledModelIds: effectiveIds(current),
       modelsProvider: liveModels,
+      resolveAttachments: () => ctx.get?.('attachments'),
       onBaseUrlReady: notifyAdapters,
     })
     invalidateAdapter = invalidate
@@ -537,27 +529,17 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
 
     // Re-filter the picker whenever a settings write lands.
     //
-    // The event is only a signal that something changed; the value it carries is
-    // not usable here (see the body). The save route's `onApplied` calls the same
-    // function, so a write through our own HTTP path refreshes identically.
+    // The loader event only names changed paths. Read current values from
+    // the original references and keep saved card settings authoritative.
     const onSettingsChanged = (): void => {
-      // Always re-read OUR file; never trust the event payload.
-      //
-      // The host fires `loader/volatile-update` with the LOADER's copy of this
-      // namespace's config — and on this host line that copy is permanently
-      // empty (fiber stuck at LOADING, describe() omits the namespace; see
-      // ./doubao-store.ts). Adopting that payload reset `current` to
-      // `enabledModelIds: []`, which `effectiveIds` reads as "never configured",
-      // and the model picker then offered the WHOLE catalog while the card's
-      // checkboxes (read from the file) showed a narrowed selection. The file is
-      // the only place a save can land, so it is also the only truth to reload.
+      const previousProfile = profileDirOf(current)
       current = withStoredSettings(config)
+      if (profileDirOf(current) !== previousProfile) setProfileOverride(profileDirOf(current))
       setEnabledModelIds(effectiveIds(current))
       notifyAdapters()
     }
     try {
-      ;(ctx as unknown as { on(name: string, listener: () => void): unknown })
-        .on('loader/volatile-update', onSettingsChanged)
+      ctx.on('loader/volatile-update', onSettingsChanged)
     } catch { /* the event does not exist on this host line */ }
 
     ctx.inject(['webServer'], (webCtx) => {
@@ -613,7 +595,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           }),
           settings: {
             readKey: () => {
-              const token = (readStoredSettings().imagegenToken ?? config.imagegenToken)?.trim()
+              const raw = readStoredSettings().imagegenToken ?? loaderValue(config.imagegenToken)
+              const token = typeof raw === 'string' ? raw.trim() : undefined
               return token === current.imagegenToken && token !== '' ? token : undefined
             },
             write: (patch) => {
