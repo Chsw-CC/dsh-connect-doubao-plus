@@ -380,14 +380,23 @@ export function DoubaoComposerAccountChip({ t }: { t: Translate }) {
 
   useEffect(() => { ensureDoubaoStyles() }, [])
 
-  const loadQuota = async (): Promise<void> => {
+  const quotaRequest = useRef<AbortController | undefined>(undefined)
+  const loadQuota = async (replace = false): Promise<void> => {
+    if (quotaRequest.current && !replace) return
+    quotaRequest.current?.abort()
+    const controller = new AbortController()
+    quotaRequest.current = controller
     try {
-      const response = await fetch(DOUBAO_QUOTA_PATH)
+      const response = await fetch(DOUBAO_QUOTA_PATH, { signal: controller.signal })
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-      setQuota(await response.json() as DoubaoQuotaView)
+      const next = await response.json() as DoubaoQuotaView
+      if (controller.signal.aborted) return
+      setQuota(next)
       setError(null)
     } catch (cause: unknown) {
-      setError((cause as Error).message)
+      if (!controller.signal.aborted) setError((cause as Error).message)
+    } finally {
+      if (quotaRequest.current === controller) quotaRequest.current = undefined
     }
   }
 
@@ -402,9 +411,18 @@ export function DoubaoComposerAccountChip({ t }: { t: Translate }) {
   }
 
   useEffect(() => {
-    void loadQuota()
-    const timer = setInterval(() => { void loadQuota() }, 60_000)
-    return () => clearInterval(timer)
+    const poll = () => {
+      if (typeof document === 'undefined' || !document.hidden) void loadQuota()
+    }
+    poll()
+    const timer = setInterval(poll, 60_000)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', poll)
+    return () => {
+      clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', poll)
+      quotaRequest.current?.abort()
+      quotaRequest.current = undefined
+    }
   }, [])
 
   useLayoutEffect(() => {
@@ -454,7 +472,7 @@ export function DoubaoComposerAccountChip({ t }: { t: Translate }) {
         throw new Error(typeof body.error === 'string' ? body.error : `HTTP ${String(response.status)}`)
       }
       setAccounts(await response.json() as DoubaoAccountsView)
-      await loadQuota()
+      await loadQuota(true)
     } catch (cause: unknown) {
       setError((cause as Error).message)
     } finally {

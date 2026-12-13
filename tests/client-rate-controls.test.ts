@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const effects: (() => void | (() => void))[] = []
 const stateHooks: Array<{ value: unknown; setter: (next: unknown) => void }> = []
 let stateCursor = 0
 let lastSetState: ((next: unknown) => void) | undefined
@@ -24,7 +25,7 @@ vi.mock('react', async () => {
       lastSetState = stateHooks[idx]!.setter
       return [stateHooks[idx]!.value, stateHooks[idx]!.setter]
     },
-    useEffect: () => {},
+    useEffect: (fn: () => void | (() => void)) => { effects.push(fn) },
     useLayoutEffect: () => {},
     useRef: (initial: unknown) => ({ current: initial }),
     useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
@@ -49,6 +50,7 @@ import {
   setDoubaoCatalogSnapshot,
 } from '../src/client/DoubaoCatalogStore.ts'
 import {
+  DoubaoComposerAccountChip,
   DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
   type ModelSelectionProjection,
@@ -120,6 +122,7 @@ function inspectTree(node: unknown): {
 }
 
 function resetHookState(): void {
+  effects.length = 0
   stateHooks.length = 0
   stateCursor = 0
   lastSetState = undefined
@@ -273,6 +276,33 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
 })
 
 describe('DoubaoComposerRateControl (conversation.input.right)', () => {
+  it('pauses hidden composer quota reads, shares a pending poll and aborts on unmount', () => {
+    vi.useFakeTimers()
+    const doc = Object.assign(new EventTarget(), { hidden: true })
+    const request = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', request)
+    vi.stubGlobal('document', doc)
+    let cleanup: void | (() => void)
+    try {
+      DoubaoComposerAccountChip({ t: tZh })
+      // The second effect owns the quota interval. Leave style and popover effects idle.
+      cleanup = effects[1]!()
+      vi.advanceTimersByTime(60_000)
+      expect(request).not.toHaveBeenCalled()
+      doc.hidden = false
+      doc.dispatchEvent(new Event('visibilitychange'))
+      vi.advanceTimersByTime(60_000)
+      expect(request).toHaveBeenCalledOnce()
+      expect(request.mock.calls[0]![1].signal.aborted).toBe(false)
+    } finally {
+      cleanup?.()
+      vi.useRealTimers()
+    }
+    expect(request.mock.calls[0]![1].signal.aborted).toBe(true)
+    doc.dispatchEvent(new Event('visibilitychange'))
+    expect(request).toHaveBeenCalledOnce()
+  })
+
   it('stays hidden when the active session provider is not Doubao', () => {
     setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
     const tree = inspectTree(
