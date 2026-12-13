@@ -53,6 +53,49 @@ afterEach(() => {
 })
 
 describe('direct-Node request controls', () => {
+  it('never repeats a task turn after the server has acknowledged it', async () => {
+    const chat = vi.fn(() => new Response(ACK + frame('STREAM_ERROR', { error_code: 710010702 })))
+    vi.stubGlobal('fetch', (url: string) => String(url).includes('/chat/completion') ? chat() : new Response('{}', { status: 400 }))
+    await expect(streamChat('acknowledged', { credentials, taskMode: true })).rejects.toMatchObject({ code: 710010702 })
+    expect(chat).toHaveBeenCalledOnce()
+  })
+
+  it('tries a rejected task as plain chat only once', async () => {
+    const chat = vi.fn(() => new Response(frame('STREAM_ERROR', { error_code: 710010702 })))
+    vi.stubGlobal('fetch', (url: string) => String(url).includes('/chat/completion') ? chat() : new Response('{}', { status: 400 }))
+    await expect(streamChat('no runtime', { credentials, taskMode: true })).rejects.toMatchObject({ code: 710010702 })
+    expect(chat).toHaveBeenCalledTimes(2)
+  })
+
+  it('never dispatches an aborted request, even when the queue has no delay', async () => {
+    const fetcher = vi.fn(successResponse)
+    vi.stubGlobal('fetch', fetcher)
+    await expect(streamChat('cancelled', { credentials, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('treats an ungraded throttle as a temporary per-account pause', async () => {
+    const limited = { ...credentials, pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'bare-code'])) }
+    const fetcher = vi.fn(() => new Response(frame('STREAM_ERROR', { error_code: 710022004 })))
+    vi.stubGlobal('fetch', fetcher)
+    await expect(streamChat('once', { credentials: limited })).rejects.toMatchObject({ kindHint: 'throttled', retryAfterMs: 60_000 })
+    await expect(streamChat('twice', { credentials: limited })).rejects.toMatchObject({ kindHint: 'throttled', local: true })
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it('honors HTTP Retry-After only on the affected account without exposing the response body', async () => {
+    const account = { ...credentials, pairs: new Map(REQUIRED_COOKIE_NAMES.map(name => [name, 'limited'])), header: 'sessionid=limited' }
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response('private-body', { status: 429, headers: { 'retry-after': '120' } }))
+      .mockImplementation(successResponse)
+    vi.stubGlobal('fetch', fetcher)
+    const err = await streamChat('first', { credentials: account }).catch(error => error)
+    expect(err).toMatchObject({ httpStatus: 429, retryAfterMs: 120_000 })
+    expect(err.message).not.toContain('private-body')
+    await expect(streamChat('again', { credentials: account })).rejects.toMatchObject({ local: true, kindHint: 'throttled' })
+    await expect(streamChat('another account', { credentials })).resolves.toMatchObject({ text: 'ok' })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('serializes calls and waits a conservative interval between them', async () => {
     process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '25'
     const times: number[] = []

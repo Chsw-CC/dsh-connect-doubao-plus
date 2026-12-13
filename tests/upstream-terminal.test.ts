@@ -156,9 +156,9 @@ describe('failure classification', () => {
     expect(isRetryableFailure(error)).toBe(false)
   })
 
-  it('treats a 429 as exhausted quota', () => {
+  it('treats a 429 as throttling without inferring exhausted quota', () => {
     const error = new DoubaoUpstreamError('slow down', undefined, false, { httpStatus: 429 })
-    expect(classifyDoubaoFailure(error)).toBe('quota_exhausted')
+    expect(classifyDoubaoFailure(error)).toBe('throttled')
     expect(isRetryableFailure(error)).toBe(false)
   })
 
