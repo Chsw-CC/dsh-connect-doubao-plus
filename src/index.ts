@@ -42,7 +42,7 @@ import {
   enabledModelsOf,
   supportsImageInput,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
+import { Config, ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, profileDirOf, projectIdOf, projectNameOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredImagegenSettings, writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
@@ -635,4 +635,12 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   }
 }
 
-export default { name, inject, apply }
+/**
+ * The same four fields the entry exports by name.
+ *
+ * DSH 0.3 resolves a plugin from the module's default export when one exists,
+ * and reads the settings schema from `runtime.Config`. A default export that
+ * omits `Config` therefore made the plugin look schema-less: the model settings
+ * row vanished even though `settings.configure()` had succeeded.
+ */
+export default { name, inject, apply, Config }
