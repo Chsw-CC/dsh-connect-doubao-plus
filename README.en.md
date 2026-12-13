@@ -82,7 +82,7 @@ dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus.tgz"
 
 | Item | Requirement |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0` (measured `0.2.0-rc.2`) |
+| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0` (measured `0.3.0-rc.1`) |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host measured `0.87.1`) |
 | Operating system | Windows / macOS / Linux — differences under [Platform support](#platform-support) |
@@ -231,7 +231,7 @@ dsh plugin --profile desktop add "path\dsh-connect-doubao-plus"
 
 | Component | Version |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0` (verified on `0.2.0-rc.2`) |
+| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0` (verified on `0.3.0-rc.1`) |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host runs `0.87.1`) |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
