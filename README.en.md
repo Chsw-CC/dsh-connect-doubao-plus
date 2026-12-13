@@ -47,7 +47,9 @@
 - **Tool emulation (on by default)** — OpenAI `tools` → `doubao-tool` fence → `tool_calls`, so Doubao can drive DSH's local tools. Parsing only accepts tools the request actually declared; workspace permissions and execution stay on the Harness side. Disable with `toolEmulation: false`.
 - **Web identity captured at sign-in** — the same browser window records `User-Agent` / `Referer` / `sec-ch-ua` plus the query string (`aid`, `device_id`, …) into `~/.dsh/doubao-browser-fingerprint.json`, so direct requests present the page's own identity instead of a web-cookie-plus-desktop-disguise mix that trips `710022004`. Existing installs can backfill once with `doctor --fingerprint`.
 - **Honest quota states** — `loading` / `signed_out` / `network` / `unreadable` are shown separately; a failed read keeps the last reading visible and names the real cause instead of blaming DPAPI decryption.
-- **Automatic risk fallback** — when the direct path is refused with `710022004` and nothing has been streamed yet, the turn is finished through the official page (real browser signing), only that account's circuit is cleared and the next turn goes direct again; the next direct request waits briefly by default to avoid bursting into another account. Set `DSH_DOUBAO_RISK_RETRY_PAUSE_MS=0` to disable that short buffer. Only when both paths demand a challenge does it tell you to clear the slider by hand. Disable with `DSH_DOUBAO_BROWSER_RELAY=0`.
+- **Duplicate request prevention** — automatic host retries are disabled. Acknowledgement, streamed output or cancellation prevents transport or task fallback. A task rejected before acknowledgement can fall back to plain chat once. For a stale thread explicitly rejected with `710020202` before visible output, the plugin requests a stop before starting a fresh thread.
+- **Per-account throttling** — an HTTP 429 or `710022004` without a verification challenge pauses direct requests for that account for at least 60 seconds. A longer `Retry-After` takes precedence. These responses do not trigger an account switch or a CAPTCHA prompt.
+- **Verification** — challenges with a verification decision retain the existing flow. Set `DSH_DOUBAO_BROWSER_RELAY=0` to disable page fallback.
 - **Native API transport semantics** — external HTTP responses include `x-request-id`; errors keep the OpenAI `{ error: { message, type, code } }` shape and add `retryable` plus `retry_after_ms`, with standard `Retry-After` when waiting is required. Direct requests serialize per account while different accounts can proceed independently.
 - **Content moderation as its own class** — a policy refusal is reported as `content_blocked` (HTTP 400 / `CONTENT_BLOCKED`), stays out of the retry set, and says to reword or split the question; the plugin does not and cannot bypass moderation.
 - **Local-only loop** — chat goes through a shim bound to `127.0.0.1` with a per-process shared secret; any non-local request gets 401. Credentials are sealed with DPAPI / AES-256-GCM and cached in-process for 10 minutes.
@@ -82,9 +84,9 @@ dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus.tgz"
 
 | Item | Requirement |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0` (measured `0.3.0-rc.1`) |
+| DeepSeek Harness | From `0.1.7-rc.1` through stable `0.3.x`, including `rc.1` and later RCs of `0.2.0`, `0.2.1`, `0.2.2` and `0.3.0` |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host measured `0.87.1`) |
+| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.1.0 <2.0.0` |
 | Operating system | Windows / macOS / Linux — differences under [Platform support](#platform-support) |
 | Browser | A local Chromium-based browser (Chrome / Edge / Chromium); on Linux this covers deb/rpm, Flatpak (`/var/lib/flatpak`), Snap (`/snap/bin`) and AppImage or `/opt` layouts findable on PATH; `DSH_DOUBAO_CHROME` can point at any binary |
 | Account | One QR sign-in; free accounts connect but have a small quota |
@@ -97,6 +99,8 @@ If you see “还没有浏览器登录态…”, open Doubao in Settings, select
 
 | Environment | Verified up to |
 | --- | --- |
+| Windows x64 · DSH `0.3.0-rc.1` | Settings card visible. Offline tests exercise live settings, model selection, call preparation and simulated image upload. No live account chat was tested for this release. |
+| Windows x64 · DSH SDK `0.2.0-rc.2` / `0.2.1-rc.5` / `0.2.2-rc.5` | Tested the packaged 1.4.0 provider with pi-ai `0.87.1` / `1.1.0` / `1.3.0` respectively, including registration, model changes, call preparation and disposal. |
 | Windows x64 · Doubao 2.31.4 · DSH 0.2.0-rc.2 | sign-in, auth, quota, model discovery, a real chat, card rendering (screenshots) |
 | macOS arm64 | sign-in, auth, activity-grant read, one real `/chat/completion`, `cli-probe --json` all green |
 | Linux | same AES-256-GCM path; builds and tests pass, sign-in chain not exercised on real hardware |
@@ -231,8 +235,8 @@ dsh plugin --profile desktop add "path\dsh-connect-doubao-plus"
 
 | Component | Version |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0` (verified on `0.3.0-rc.1`) |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0` (host runs `0.87.1`) |
+| DeepSeek Harness | From `0.1.7-rc.1` through stable `0.3.x`, including `rc.1` and later RCs of `0.2.0`, `0.2.1`, `0.2.2` and `0.3.0` |
+| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.1.0 <2.0.0` |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
 All official `@deepseek-ai/*` dependencies are declared as **`peerDependencies`**

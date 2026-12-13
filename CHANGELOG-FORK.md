@@ -2,16 +2,16 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
-## 1.4.0 — 2026-12-13
+## 1.4.0 — 2026-12-14
 
-适配 DeepSeek Harness `0.3.0-rc.1`，同时保留 `0.2.x` 支持。
+合并 [PR #10](https://github.com/Chsw-CC/dsh-connect-doubao-plus/pull/10)，支持 DeepSeek Harness `0.3.0-rc.1`，保留 0.2 系列的兼容范围。
 
-- 版本范围：`engines.dsh` 之外的 `@deepseek-ai/dsh-*` peer 依赖增加 `>=0.3.0-rc.1 <0.4.0-0`，`dsh plugin add` 在 0.3 上不再以「与 dsh 不兼容」拒绝安装。
-- 修复设置卡在 0.3 消失：0.3 从模块的 **default export** 解析插件，并从 `runtime.Config` 读取配置 schema。入口的 default 只导出了 `name/inject/apply`，宿主因此认为本插件没有 schema，`settings.configure()` 成功但设置行不出现。default 中补上 `Config` 后恢复。
-- 适配 `@deepseek-ai/dsh-llm-pi-ai` 0.3 的 `ResolvedPiAiProviderProfile` 新字段：`maxRequestImages`、`imageOffloadCountQuantum`、`requestImageBudgetCount`。字节预算仍为 0，行内图片照旧在进入上游前被拒绝。
-- 移除 0.3 已删除的 `@deepseek-ai/dsh-client-ui-settings-plugins`：去掉仅用于类型增强的 import，以及 `dsh.client.inject` 与打包 externals 中的对应条目。
-- 依赖基线抬到 `0.3.0-rc.1`：`@earendil-works/pi-ai` 1.9、React 19、类型定义 19。两侧 `tsc` 零错误，640 个单测通过。
-- 顺带删除 `piProvider` 的类型逃逸（`as unknown as`）：开发依赖与宿主现在同为 pi-ai 1.x，类型自然一致。
+- 修复 0.3 设置卡消失。默认导出包含 `Config`，客户端去掉宿主已移除的设置模块。读取动态配置时保留显式关闭的选项和已清空的模型列表，保存后刷新模型缓存。
+- 修复视觉模型在准备调用时报 `INVALID_CONFIG` 的问题。对接宿主附件服务，按每轮最多 6 张、每张最多 10 MiB 设置图片预算，并计入 Base64 开销。
+- 关闭宿主自动重发。任务被拒绝时最多回退到普通聊天一次。收到回执、已有内容输出或用户取消后，停止通道切换和任务降级。排队期间取消的请求不再发送。保留 `710020202` 旧会话失效时先请求停止再重建的恢复流程。
+- 直连收到 HTTP 429 或不带验证判定的 `710022004` 时，仅暂停该账号的直连请求至少 60 秒，保留更长的 `Retry-After`。不再向客户端返回上游 HTTP 错误正文。
+- 页面隐藏时暂停输入框的额度轮询，避免请求重叠和切换账号后的过期响应。
+- 明确声明各条 0.2 预发布版本范围，修复 npm 默认安装时的依赖冲突。在 DSH `0.2.0-rc.2`、`0.2.1-rc.5` 和 `0.2.2-rc.5` 验证安装、注册、模型切换、调用准备和卸载，分别使用 pi-ai `0.87.1`、`1.1.0`、`1.3.0`。0.3 的调用、读图与流式响应使用离线测试，未验证真实账号对话。
 
 ## 1.3.3 — 2026-12-13
 
