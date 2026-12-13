@@ -46,6 +46,7 @@ import {
   imagegenPortOf,
   imagegenTokenOf,
   isImagegenPort,
+  loaderValue,
   profileDirOf,
   type DoubaoSettings,
 } from './doubao-config.ts'
@@ -113,20 +114,18 @@ export function readStoredSettings(path: string = settingsFilePath()): Partial<D
  * while an empty value coming from the config fallback becomes `undefined`
  * (= "not yet configured" → serve the whole catalog).
  */
-export function withStoredSettings(config: unknown, path: string = settingsFilePath()): DoubaoSettings {
+export function withStoredSettings(loader: unknown, path: string = settingsFilePath()): DoubaoSettings {
+  const fields = loader && typeof loader === 'object' ? loader as Record<string, unknown> : {}
+  const config = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, loaderValue(value)]))
   const fromConfig = enabledIdsOf(config)
   const base: DoubaoSettings = {
-    // `[]` from the Loader is the schema default, not a user choice.
-    enabledModelIds: fromConfig === undefined || fromConfig.length === 0 ? undefined : fromConfig,
-    toolEmulation: (config as { toolEmulation?: unknown } | undefined)?.toolEmulation !== false,
+    // Only the saved file can distinguish a deliberate empty list from the schema default.
+    enabledModelIds: fromConfig?.length ? fromConfig : undefined,
+    toolEmulation: config.toolEmulation !== false,
     profileDir: profileDirOf(config) ?? '',
-    autoCheckin: (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true,
-    projectId: typeof (config as { projectId?: unknown } | undefined)?.projectId === 'string'
-      ? (config as { projectId: string }).projectId.trim()
-      : '',
-    projectName: typeof (config as { projectName?: unknown } | undefined)?.projectName === 'string'
-      ? (config as { projectName: string }).projectName.trim()
-      : '',
+    autoCheckin: config.autoCheckin === true,
+    projectId: typeof config.projectId === 'string' ? config.projectId.trim() : '',
+    projectName: typeof config.projectName === 'string' ? config.projectName.trim() : '',
     imagegenPort: imagegenPortOf(config) ?? 0,
     imagegenToken: imagegenTokenOf(config) ?? '',
   }

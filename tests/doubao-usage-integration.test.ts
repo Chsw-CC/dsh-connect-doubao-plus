@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import * as browser from '../src/doubao-browser-relay.ts'
 import { DOUBAO_PROVIDER } from '../src/doubao-catalog.ts'
 import { createDoubaoAdapter } from '../src/doubao-adapter.ts'
 import { REQUIRED_COOKIE_NAMES, type DoubaoCredentials } from '../src/doubao-auth.ts'
@@ -59,6 +60,7 @@ function parseOpenAiSse(raw: string): Array<Record<string, any>> {
 let shims: DoubaoShim[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   for (const shim of shims.splice(0)) {
     await shim.close()
@@ -94,6 +96,37 @@ function stubUpstreamFetch(
 }
 
 describe('Doubao session stats and token usage end-to-end integration', () => {
+  it('sends a host attachment through pi-ai and the real shim as one uploaded reference', async () => {
+    const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+    const attachment = { attachmentId: 'fixture', mediaType: 'image/png', width: 1, height: 1, bytes: bytes.length }
+    const readImageRequest = vi.fn(async () => ({ ...attachment, attachment, data: bytes }))
+    vi.spyOn(browser, 'browserRelayAvailable').mockReturnValue(true)
+    const upload = vi.spyOn(browser, 'uploadImagesViaPage').mockResolvedValue([{ uri: 'fixture/image.png' }])
+    const shim = createDoubaoShim({ resolveCredentials: () => credentials })
+    shims.push(shim)
+    await shim.baseUrl()
+    let sent: string | undefined
+    stubUpstreamFetch((_url, init) => {
+      sent = String(init?.body)
+      return sseResponse([
+        frame('SSE_ACK', { ack_client_meta: { conversation_id: 'fixture' } }),
+        frame('STREAM_CHUNK', { content: { content_block: [{ block_type: 10000, content: { text_block: { text: 'ok' } } }] } }),
+        frame('SSE_REPLY_END', {}),
+      ])
+    })
+    const { adapter } = createDoubaoAdapter({ shim, resolveAttachments: () => ({ readImageRequest }) })
+    const chunks = await Array.fromAsync(adapter.stream({
+      provider: DOUBAO_PROVIDER, model: '0',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Read image' }, { type: 'image', attachment }] }],
+    }))
+    expect(readImageRequest).toHaveBeenCalledOnce()
+    expect(upload).toHaveBeenCalledOnce()
+    expect(Buffer.from(upload.mock.calls[0]![0][0]!.bytes)).toEqual(bytes)
+    expect(sent).toContain('fixture/image.png')
+    expect(sent).not.toContain(bytes.toString('base64'))
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', text: 'ok' }))
+  })
+
   it('streams reasoning, text, and native DSH TokenUsage through createDoubaoAdapter (PiAiAdapter) -> DoubaoShim', async () => {
     const stats = new DoubaoStatsTracker()
     const shim = createDoubaoShim({

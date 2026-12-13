@@ -1,9 +1,8 @@
 /**
  * Persisted settings for the Doubao plugin.
  *
- * ONE field on purpose. Doubao takes no credentials, no region, no pool and no
- * multipliers — the only thing a user can meaningfully configure is which catalog
- * entries appear in DSH's model picker.
+ * The Loader supplies plain fields on older hosts and live references on 0.3.
+ * Convert them to a single snapshot per settings update.
  *
  * IMPORTANT: the schema lives in its own module so the browser half can mirror
  * the field name without importing anything Node-side. The Loader reads `Config`
@@ -13,7 +12,7 @@
  */
 import z from '@deepseek-ai/schemastery'
 
-/** The single settings field. Mirrored by the card as `enabledModelIds`. */
+/** Name of the model checklist in the settings card. */
 export const ENABLED_MODEL_IDS_FIELD = 'enabledModelIds'
 
 /** Shape of this plugin's settings. */
@@ -246,21 +245,27 @@ export function isConfigured(config: unknown): boolean {
  * "the scope's `set()` still resolves — so the card would look like it saved
  * and silently revert", which is precisely the symptom that started this hunt.
  *
- * `volatile()` ships in schemastery 3.18.3+ and the peer range requires
- * >=3.18.4, so the function probe is a safety net rather than the normal path;
- * it degrades to the bare schema on an older resolution instead of throwing.
+ * Older hosts can supply a schema without volatile(). Keep the plain field
+ * in that case and let the settings merger read either representation.
  */
-function asVolatile<T>(schema: T): T {
-  const candidate = schema as unknown as { volatile?: () => T }
-  return typeof candidate.volatile === 'function' ? candidate.volatile() : schema
+function asVolatile<S, R>(schema: S & { volatile(): R }) {
+  return typeof schema.volatile === 'function' ? schema.volatile() : schema
+}
+
+/** Read a host reference without a runtime dependency on one version of cosmokit. */
+export function loaderValue(field: unknown): unknown {
+  if (field !== null && typeof field === 'object' && 'get' in field && typeof field.get === 'function') {
+    return field.get()
+  }
+  return field
 }
 
 // The schema's `enabledModelIds` default is `[]` (a plain array), while
 // `DoubaoSettings` allows `undefined` for "never saved"; `withStoredSettings` is
 // what folds the placeholder into that third state.
-export const Config: z<DoubaoSettings & { enabledModelIds: string[] }> = z.object({
+export const Config = z.object({
   enabledModelIds: asVolatile(z.array(z.string()).default([]))
-    .description('Catalog ids enabled in the DSH model picker. Doubao routes upstream by content, so this selects which entries are offered, never which model answers. Empty means "not yet configured" and serves the whole catalog.'),
+    .description('Catalog ids offered in the DSH model picker. A new installation starts with the whole catalog.'),
   toolEmulation: asVolatile(z.boolean().default(true))
     .description('使用提示词模拟工具调用（OpenAI tools → doubao-tool 围栏 → tool_calls），让豆包及客户端接入的第三方模型能驱动 Harness 的本地工具。默认开启。'),
   autoCheckin: asVolatile(z.boolean().default(false))
@@ -289,20 +294,7 @@ export function enabledIdsOf(config: unknown): string[] | undefined {
   return value.filter((entry): entry is string => typeof entry === 'string')
 }
 
-/**
- * The ids the adapter should filter by, or `undefined` for "serve everything".
- *
- * Normalises the schemastery default (`[]`, meaning not-yet-configured) into
- * the `undefined` that `enabledModelsOf` reads as "serve the whole catalog".
- * Without this the default would read as a user who ticked nothing, and a
- * first-run install would show an empty model picker.
- */
+/** Keep an explicit empty checklist. Only withStoredSettings handles the schema default. */
 export function effectiveIds(config: unknown): string[] | undefined {
-  // A pure pass-through: `undefined` stays `undefined` (never configured → whole
-  // catalog) and a saved empty list stays empty (the user ticked nothing → serve
-  // nothing). The schema's `[]` placeholder is folded to `undefined` exactly
-  // once, inside `withStoredSettings`, where "the Host's default" and "the
-  // user's saved value" can still be told apart. Folding again here erased a
-  // deliberate "ticked none".
   return enabledIdsOf(config)
 }
