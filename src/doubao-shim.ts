@@ -195,6 +195,7 @@ const KIND_STATUS: Readonly<Record<DoubaoErrorKind, number>> = {
   // 400: the request itself is malformed (too large), not the upstream.
   context_overflow: 400,
   rate_limited: 429,
+  throttled: 429,
   quota_exhausted: 429,
   session_dead: 401,
   network: 502,
@@ -579,7 +580,7 @@ export function errorCodeFor(kind: DoubaoErrorKind, retryable: boolean): string 
   // RATE_LIMIT up to five times by default, which both cannot clear the challenge
   // and makes it stricter. A provider-specific code keeps it out of that retry set.
   if (kind === 'rate_limited') return 'RISK_CHALLENGE'
-  if (kind === 'quota_exhausted') return 'RATE_LIMIT'
+  if (kind === 'quota_exhausted' || kind === 'throttled') return 'RATE_LIMIT'
   // A policy refusal is neither a transient fault nor a rate limit; naming it
   // keeps it out of the host's retry set and tells the user what to change.
   if (kind === 'content_blocked') return 'CONTENT_BLOCKED'

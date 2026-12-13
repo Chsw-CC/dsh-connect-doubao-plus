@@ -20,7 +20,7 @@ describe('project refusal surfaces as its own class', () => {
     // of those would move every later conversation out of a healthy project.
     // A bare 710022004 is the umbrella code with no graded slider evidence, so it
     // must NOT read as a challenge: that is what sent users to a nonexistent slider.
-    expect(classifyDoubaoFailure(new DoubaoUpstreamError('风控', CODE_RATE_LIMITED))).toBe('upstream')
+    expect(classifyDoubaoFailure(new DoubaoUpstreamError('限流', CODE_RATE_LIMITED))).toBe('throttled')
     const graded = new DoubaoUpstreamError('滑块', CODE_RATE_LIMITED, true)
     expect(classifyDoubaoFailure(graded)).toBe('rate_limited')
   })

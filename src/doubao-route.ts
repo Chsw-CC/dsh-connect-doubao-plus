@@ -103,6 +103,8 @@ export interface RouteFailure {
    * point would replay content the user already saw, so it is never planned.
    */
   emittedText: boolean
+  /** An acknowledged turn can be billed before the first text delta. */
+  acknowledged?: boolean
 }
 
 /**
@@ -124,19 +126,20 @@ export function planAttempts(
   facts: RouteFacts,
   failure: RouteFailure,
 ): PlannedAttempt[] {
+  if (failure.acknowledged || failure.emittedText) return []
   const attempts: PlannedAttempt[] = []
 
   // A task turn that never reached its runtime may retry as plain chat only
   // while the client is still blank. Once prose OR reasoning escaped, a replay
   // would show two attempts at the same turn; a clean error is the safer result.
-  if (facts.taskMode && failure.taskRuntimeMissing && !failure.emittedText) {
+  if (facts.taskMode && failure.taskRuntimeMissing) {
     attempts.push({ egress: 'direct', dropsTaskMode: true, reason: 'task-fallback' })
   }
 
   // Risk rescue through the page: only when nothing was shown, and only when the
   // page can actually answer. Planning it after a partial answer is the bug this
   // function exists to make impossible.
-  if (failure.riskChallenge && !failure.emittedText) {
+  if (failure.riskChallenge) {
     const rescueFacts: RouteFacts = { ...facts, forcedPage: true }
     if (pageEligible(rescueFacts)) {
       attempts.push({ egress: 'page', dropsTaskMode: facts.taskMode, reason: 'risk-rescue' })

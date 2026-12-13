@@ -23,7 +23,7 @@ describe('710022004 is split by graded evidence', () => {
   it('treats a bare code as upstream throttling, not a challenge', () => {
     const throttled = new DoubaoUpstreamError('限流', CODE_RATE_LIMITED)
     expect(isRiskChallengeFailure(throttled)).toBe(false)
-    expect(classifyDoubaoFailure(throttled)).toBe('upstream')
+    expect(classifyDoubaoFailure(throttled)).toBe('throttled')
   })
 
   it('never lets the local cooldown read as a challenge', () => {

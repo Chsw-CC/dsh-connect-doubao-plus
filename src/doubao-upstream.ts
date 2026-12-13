@@ -1755,12 +1755,13 @@ async function streamOnce(
     )
   }
   if (!response.ok) {
-    const detail = await response.text().catch(() => '')
+    // The upstream body can include account details, request text or HTML.
+    await response.body?.cancel().catch(() => {})
+    const httpStatus = response.status
+    const wait = httpStatus === 429 ? retryDelayMs(response.headers.get('retry-after')) : undefined
     throw new DoubaoUpstreamError(
-      `Doubao chat request failed with HTTP ${response.status}. ${detail.slice(0, 200)}`,
-      undefined,
-      false,
-      { httpStatus: response.status },
+      `Doubao chat request failed with HTTP ${httpStatus}.`, undefined, false,
+      { httpStatus, ...(wait === undefined ? {} : { retryAfterMs: wait }) },
     )
   }
 
@@ -2068,6 +2069,29 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+// A 429 can be temporary throttling even with quota left. Respect server guidance
+// without retrying the turn, changing the active account, or labelling it a CAPTCHA.
+const THROTTLE_MS = 60_000
+const throttleUntil = new Map<string, number>()
+
+function retryDelayMs(header: string | null): number {
+  const value = header?.trim() ?? ''
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now()
+  return Number.isSafeInteger(delay) ? Math.max(THROTTLE_MS, delay) : THROTTLE_MS
+}
+
+function enforceThrottle(key: string): void {
+  const until = throttleUntil.get(key)
+  if (until === undefined) return
+  const remaining = until - Date.now()
+  if (remaining <= 0) {
+    throttleUntil.delete(key)
+    return
+  }
+  throw new DoubaoUpstreamError(`该账号请求过于频繁，请在 ${Math.ceil(remaining / 1000)} 秒后重试。`,
+    undefined, false, { kind: 'throttled', local: true, retryAfterMs: remaining })
+}
+
 const nodeQueues = new Map<string, Promise<unknown>>()
 const lastNodeAttemptAt = new Map<string, number>()
 
@@ -2080,6 +2104,8 @@ async function runNodeCall<T>(
   const execute = async (): Promise<T> => {
     // Serialize one account, while allowing a healthy pool member to proceed
     // independently. A single global queue made the pool look like one account.
+    signal?.throwIfAborted()
+    enforceThrottle(queueKey)
     enforceRiskCircuit(credentials)
     const interval = envDuration('DSH_DOUBAO_MIN_INTERVAL_MS', DEFAULT_NODE_INTERVAL_MS)
     const lastAttempt = lastNodeAttemptAt.get(queueKey) ?? 0
@@ -2091,6 +2117,7 @@ async function runNodeCall<T>(
       process.stderr.write(`[throttle] ${label}等待 ${waitMs}ms\n`)
       await delay(waitMs, signal)
     }
+    signal?.throwIfAborted()
     enforceRiskCircuit(credentials)
     lastNodeAttemptAt.set(queueKey, Date.now())
     try {
@@ -2098,6 +2125,11 @@ async function runNodeCall<T>(
       clearRiskCircuit(credentials)
       return result
     } catch (error) {
+      if (error instanceof DoubaoUpstreamError && classifyDoubaoFailure(error) === 'throttled') {
+        const now = Date.now()
+        for (const [key, deadline] of throttleUntil) if (deadline <= now) throttleUntil.delete(key)
+        throttleUntil.set(queueKey, now + (error.retryAfterMs ?? THROTTLE_MS))
+      }
       const retryAfterMs = openRiskCircuit(error, credentials)
       if (retryAfterMs !== undefined && error instanceof DoubaoUpstreamError && error.retryAfterMs === undefined) {
         throw new DoubaoUpstreamError(error.message, error.code, error.rateLimited, {
@@ -2148,6 +2180,7 @@ export async function streamChat(
   } = {},
 ): Promise<DoubaoChatResult> {
   let emittedText = false
+  let acknowledged = false
   const wrapped: StreamCallbacks = {
     onText: (delta, source) => {
       if (delta) emittedText = true
@@ -2162,7 +2195,10 @@ export async function streamChat(
     onEvent: (event) => options.callbacks?.onEvent?.(event),
     // Forwarded like onThinking: without it the ids die in this wrapper and
     // the shim can never address a stop at the active turn.
-    onTurnIds: (ids) => options.callbacks?.onTurnIds?.(ids),
+    onTurnIds: (ids) => {
+      acknowledged = true
+      options.callbacks?.onTurnIds?.(ids)
+    },
   }
   /**
    * ROUTING IS ONE DECISION, MADE ONCE.
@@ -2214,11 +2250,14 @@ export async function streamChat(
     taskRuntimeMissing: error instanceof DoubaoUpstreamError
       && (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message)),
     emittedText,
+    acknowledged,
   })
 
   let lastError: unknown
   let plan: PlannedAttempt = { egress: primaryEgress(facts), dropsTaskMode: false, reason: 'primary' }
-  for (let step = 0; step < 3; step += 1) {
+  // Each plan may run only once. A rejected fallback is terminal.
+  for (;;) {
+    options.signal?.throwIfAborted()
     try {
       const result = await attempt(plan)
       if (plan.egress === 'page') {
@@ -2229,7 +2268,9 @@ export async function streamChat(
       }
       return result
     } catch (error) {
+      options.signal?.throwIfAborted()
       lastError = error
+      if (plan.reason !== 'primary') break
       const next = planAttempts(facts, failureOf(error))[0]
       if (next === undefined) break
       if (next.reason === 'risk-rescue') {
@@ -2240,7 +2281,7 @@ export async function streamChat(
   }
   // Both egresses asked for a challenge: no local action can clear that, so the
   // message must send the user to the one place that can.
-  if (isRiskChallengeFailure(lastError) && facts.forcedPage) {
+  if (isRiskChallengeFailure(lastError) && plan.reason === 'risk-rescue') {
     throw new DoubaoUpstreamError(
       '豆包风控在两条路径上都要求验证（插件直连与官方页面都被要求过滑块），这是账号级风控，只能由人完成验证。'
       + '运行 dsh-connect-doubao-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
@@ -2933,11 +2974,8 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // never asked for one, so completing a challenge cannot help.
       if (code === CODE_RATE_LIMITED) {
         throw new DoubaoUpstreamError(
-          '豆包在这个账号上限制了本轮请求（710022004，服务端未给出滑块判定，属于上游限流）。'
-          + '常见原因是额度接近用尽或请求过于频繁，去过滑块并不会改善。'
-          + '请稍等几分钟再试，或换用账号池里的其他账号。',
-          code,
-          false,
+          '豆包暂时限制了该账号的请求（710022004），请稍后再试。',
+          code, false, { kind: 'throttled', retryAfterMs: THROTTLE_MS },
         )
       }
       throw new DoubaoUpstreamError(`Doubao stream error ${code ?? '?'}: ${message}`, code, false)
@@ -3205,6 +3243,7 @@ export async function chat(
  *                    bandwidth limit and NOT transient: the user must clear it
  *                    once in the Doubao client. Retrying in place makes the
  *                    challenge stricter, so this never enters the retry set.
+ *   throttled        HTTP 429 or ungraded 710022004. Pause only this account.
  *   quota_exhausted  the account's quota windows (monthly / grant) are spent.
  *   session_dead     credentials unreadable, or the server answers with its
  *                    "session expired" business code. Fix: sign in again.
@@ -3213,6 +3252,7 @@ export async function chat(
  */
 export type DoubaoErrorKind =
   | 'rate_limited'
+  | 'throttled'
   | 'quota_exhausted'
   | 'session_dead'
   | 'network'
@@ -3347,7 +3387,7 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
   // one thing that helps (clear the challenge in the Doubao client), where a
   // bare `upstream` reads as "豆包崩了" and invites a retry that cannot work.
   if (error.httpStatus === 403) return 'rate_limited'
-  if (error.httpStatus === 429) return 'quota_exhausted'
+  if (error.httpStatus === 429 || error.code === CODE_RATE_LIMITED) return 'throttled'
   if (error.transport) return 'network'
   return 'upstream'
 }
@@ -3376,6 +3416,7 @@ export function isRetryableFailure(error: unknown): boolean {
  * from the Harness will never clear it.
  */
 export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
+  throttled: '上游限流，请等待冷却结束后再试。',
   rate_limited:
     '豆包返回了滑块人机验证判定（710022004 + extra.decision 的 verify/slide）—— 插件不会也无法绕过。'
     + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-doctor --fingerprint，'
@@ -3389,11 +3430,7 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
     '连接豆包失败（网络或超时）。请检查网络后重试。',
   task_runtime_unavailable:
     '豆包把这个账号路由到了「工作任务」代理，而该任务的执行运行时只存在于豆包客户端进程里，外部客户端接不上。请打开豆包客户端，把输入框上方的开关切回「对话」，然后重试；需要多步执行的话，交给 DSH 自己的工具来做。',
-  upstream:
-    '豆包返回了错误响应（不是网络问题，重试通常无效）。'
-    // 710022004 without a decision block lands here, and saying "slider" for it
-    // sent users to a challenge the server never asked for.
-    + '如果错误里带 710022004 但服务端没有给出滑块判定（extra.decision 缺失），那更可能是上游限流：换一个模型或等几分钟再试，不必去过滑块。',
+  upstream: '豆包返回了错误响应，请检查请求参数或稍后再试。',
   project_rejected:
     '豆包拒绝了配置里的「项目」（712017004）：这个 projectId 属于另一个账号，或该项目已被删除。'
     + '事后无法把会话移进项目，所以本轮也不会自动重试。'
@@ -3445,6 +3482,7 @@ export function describeDoubaoFailure(error: unknown): string {
     // The cooldown is OURS, not the server's. Saying "被风控" for a turn that was
     // never sent sends the user to the Doubao web page for a challenge that does
     // not exist; the only useful next step is the local reset.
+    if (error.local && error.kindHint === 'throttled') return error.message
     if (error.local) {
       return `${error.message}（如果已经在官方页面完成过人机验证，运行 dsh-connect-doubao-doctor --resume 立即解除本地冷却。）`
     }
