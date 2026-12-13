@@ -45,7 +45,9 @@
 - **工具模拟（默认开启）** —— OpenAI `tools` → `doubao-tool` 围栏 → `tool_calls`，让豆包驱动 DSH 本地工具；解析只接受本次请求真正声明的工具，工作区权限与实际执行仍在 Harness 一侧；`toolEmulation: false` 可关。
 - **网页身份随登录抓取** —— 扫码成功的同一个窗口里顺手记下 `User-Agent` / `Referer` / `sec-ch-ua` 与 query（`aid`、`device_id` …），写入 `~/.dsh/doubao-browser-fingerprint.json`；之后直连用同一套身份，避免「网页 cookie + 桌面端伪装」触发 `710022004`。老用户可 `doctor --fingerprint` 补一次。
 - **额度状态如实区分** —— `loading` / `signed_out` / `network` / `unreadable` 分开呈现；额度读取失败时保留上一次读数并显示真实原因，不再一律说「会话无法解密」。
-- **风控自动降级** —— 直连被 `710022004` 拒绝且本轮还没输出任何文字时，自动改由官方页面（真实浏览器签名）答完这一轮，成功后只清掉当前账号的熔断、下一轮恢复直连；账号池下一次直连请求默认缓冲 3000 毫秒，避免连续撞击多个账号。`DSH_DOUBAO_RISK_RETRY_PAUSE_MS=0` 可关闭缓冲，`DSH_DOUBAO_BROWSER_RELAY=0` 可禁用页面降级。
+- **防止重复发送** —— 宿主不会自动重试失败的对话。收到服务端确认、已有文字或思考输出，或用户已取消时，不再切换通道或降级任务。任务运行环境不可用时，确认前最多回退到普通聊天一次。旧会话被明确拒绝（`710020202`）且未显示回答时，插件会先请求停止旧任务，再新建会话。
+- **按账号限流** —— 直连收到 HTTP 429 或不带验证判定的 `710022004` 时，仅暂停该账号的后续直连请求至少 60 秒。服务端指定的 `Retry-After` 更长时，按该时间等待。这类响应不会触发换号或提示过滑块。
+- **验证提示** —— 带验证判定的 `710022004` 仍走原有验证流程。可用 `DSH_DOUBAO_BROWSER_RELAY=0` 关闭页面回退。
 - **原生 API 传输语义** —— 外部 HTTP 请求返回 `x-request-id`，错误体保持 OpenAI 的 `{ error: { message, type, code } }` 结构，并补充 `retryable`、`retry_after_ms`；需要等待时同时返回标准 `Retry-After`。同一账号的直连请求串行，不同账号可以并行。
 - **内容审核单独归类** —— 豆包的审核提示归为 `content_blocked`（HTTP 400 / `CONTENT_BLOCKED`），不进入重试集合，并直接说明「换一种表达或拆小问题」；插件不绕过审核。
 - **本地闭环** —— 对话走只监听 `127.0.0.1` 的 shim，带每进程共享密钥，非本机请求一律 401；凭据用 DPAPI / AES-256-GCM 密封，进程内缓存 10 分钟。
@@ -86,9 +88,9 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus.tgz"
 
 | 项 | 要求 |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
+| DeepSeek Harness | `0.1.7-rc.1` 起，含 `0.2.0`、`0.2.1`、`0.2.2` 与 `0.3.0` 的 RC（从 `rc.1` 起），稳定版支持至 `0.3.x` |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测 `0.87.1`） |
+| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.1.0 <2.0.0` |
 | 操作系统 | Windows / macOS / Linux，差异见 [平台支持](#平台支持) |
 | 浏览器 | 本机 Chromium 内核（Chrome / Edge / Chromium）；Linux 覆盖 deb/rpm、Flatpak（`/var/lib/flatpak`）、Snap（`/snap/bin`）与 PATH 里的 AppImage / `/opt` 布局；`DSH_DOUBAO_CHROME` 可指定任意二进制 |
 | 账号 | 扫码登录一次；免费账号也能连，但配额很小 |
@@ -101,6 +103,8 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus.tgz"
 
 | 环境 | 验证到哪一步 |
 | --- | --- |
+| Windows x64 · DSH `0.3.0-rc.1` | 已验证设置卡显示。离线测试覆盖配置热更新、模型选择、调用准备和模拟图片上传。此版本未用真实账号验证对话。 |
+| Windows x64 · DSH SDK `0.2.0-rc.2` / `0.2.1-rc.5` / `0.2.2-rc.5` | 用 1.4.0 安装包验证注册、模型切换、调用准备和卸载，分别使用 pi-ai `0.87.1` / `1.1.0` / `1.3.0`。 |
 | Windows x64 · 豆包 2.31.4 · DSH 0.2.0-rc.2 | 扫码、鉴权、额度、模型发现、真实对话、卡片渲染（含实拍截图） |
 | macOS arm64 | 扫码、鉴权、赠送额度读取、一次真实 `/chat/completion`，`cli-probe --json` 全绿 |
 | Linux | 同一套 AES-256-GCM 路径；构建与测试通过，未在真机走登录链路 |
@@ -388,8 +392,8 @@ dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus"
 
 | 项目 | 版本 |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0`（实测：`0.3.0-rc.1`） |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测：`0.87.1`） |
+| DeepSeek Harness | `0.1.7-rc.1` 起，含 `0.2.0`、`0.2.1`、`0.2.2` 与 `0.3.0` 的 RC（从 `rc.1` 起），稳定版支持至 `0.3.x` |
+| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.1.0 <2.0.0` |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
 官方 `@deepseek-ai/*` 依赖全部声明为 **`peerDependencies`**（不打包，由宿主提供），
