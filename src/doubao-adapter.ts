@@ -80,6 +80,14 @@ const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 0,
   requestImagePixelBudget: 0,
   requestImageMaxBytes: 0,
+  // The count bounds are index bounds, not budgets: `dsh-llm-pi-ai` 0.3.0 added
+  // them to the resolved profile and requires positive integers, while the zero
+  // byte budget above is what actually refuses an inline image. One retained
+  // occurrence is the smallest legal count; the seam's default divisor keeps
+  // per-image allocation identical to every other route.
+  maxRequestImages: 1,
+  imageOffloadCountQuantum: 1,
+  requestImageBudgetCount: 20,
 } as const
 
 /**
@@ -313,25 +321,7 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     // not pre-condemn a model that the shim would serve fine.
     modelErrors: new Map(),
     ...REQUEST_IMAGE_BUDGETS,
-    // TYPE ESCAPE, deliberately narrow and documented.
-    //
-    // `dsh-llm-pi-ai` declares `piProvider` with the pi-ai types from ITS OWN
-    // dependency tree, while this module imports pi-ai directly. npm can
-    // therefore install two different copies (the dev pin is `^0.85.1`, the host
-    // runs 0.87.1) and TypeScript then refuses to relate the two `Provider`
-    // types — even though at RUNTIME both are the same package and the host
-    // supplies exactly one. The two copies even declare a private field of the
-    // same name, so nothing but the package identity makes them distinct.
-    //
-    // The difference is confined to API surface this plugin never uses: the only
-    // API it builds is `openAICompletionsApi()`. Casting through `unknown` at
-    // this single boundary therefore discards a difference that cannot occur on
-    // this code path, rather than papering over a real one.
-    //
-    // This is a DEVELOPMENT-TREE artifact only. The published bundle keeps pi-ai
-    // external (see tsdown.config.ts `neverBundle`), so the host's single copy is
-    // what actually loads.
-    piProvider: provider as unknown as NonNullable<ResolvedPiAiProviderProfile['piProvider']>,
+    piProvider: provider,
   }
 
   // Replacing (not mutating) the map forces the next profiles read to rebuild.
