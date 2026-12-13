@@ -86,7 +86,7 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus.tgz"
 
 | 项 | 要求 |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0`（实测 `0.2.0-rc.2`） |
+| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0`（实测 `0.3.0-rc.1`） |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测 `0.87.1`） |
 | 操作系统 | Windows / macOS / Linux，差异见 [平台支持](#平台支持) |
@@ -388,7 +388,7 @@ dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus"
 
 | 项目 | 版本 |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0`（实测：`0.2.0-rc.2`） |
+| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0`（实测：`0.3.0-rc.1`） |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测：`0.87.1`） |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 

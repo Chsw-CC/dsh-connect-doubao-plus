@@ -2,6 +2,17 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.4.0 — 2026-12-13
+
+适配 DeepSeek Harness `0.3.0-rc.1`，同时保留 `0.2.x` 支持。
+
+- 版本范围：`engines.dsh` 之外的 `@deepseek-ai/dsh-*` peer 依赖增加 `>=0.3.0-rc.1 <0.4.0-0`，`dsh plugin add` 在 0.3 上不再以「与 dsh 不兼容」拒绝安装。
+- 修复设置卡在 0.3 消失：0.3 从模块的 **default export** 解析插件，并从 `runtime.Config` 读取配置 schema。入口的 default 只导出了 `name/inject/apply`，宿主因此认为本插件没有 schema，`settings.configure()` 成功但设置行不出现。default 中补上 `Config` 后恢复。
+- 适配 `@deepseek-ai/dsh-llm-pi-ai` 0.3 的 `ResolvedPiAiProviderProfile` 新字段：`maxRequestImages`、`imageOffloadCountQuantum`、`requestImageBudgetCount`。字节预算仍为 0，行内图片照旧在进入上游前被拒绝。
+- 移除 0.3 已删除的 `@deepseek-ai/dsh-client-ui-settings-plugins`：去掉仅用于类型增强的 import，以及 `dsh.client.inject` 与打包 externals 中的对应条目。
+- 依赖基线抬到 `0.3.0-rc.1`：`@earendil-works/pi-ai` 1.9、React 19、类型定义 19。两侧 `tsc` 零错误，640 个单测通过。
+- 顺带删除 `piProvider` 的类型逃逸（`as unknown as`）：开发依赖与宿主现在同为 pi-ai 1.x，类型自然一致。
+
 ## 1.3.3 — 2026-12-13
 
 - 拆分更新记录：Plus 自己的 43 个版本移到 `CHANGELOG-FORK.md`，`CHANGELOG.md` 与上游 `upstream/main` 逐字节一致，以后同步上游不再把两套版本号混在一起。
