@@ -7,7 +7,7 @@
  * rotated on spent quota.
  */
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -394,5 +394,88 @@ describe('risk cooldown scope', () => {
     expect(seen).toEqual(['b'])
     expect(body).toContain('from-b')
     expect(body).not.toContain('RISK_CHALLENGE')
+  })
+})
+
+describe('conversation account affinity', () => {
+  async function registerDistinctPool(): Promise<{ first: string; second: string }> {
+    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const cookie = String((init?.headers as Record<string, string> | undefined)?.cookie ?? '')
+      const a = cookie.includes('a-session')
+      return {
+        ok: true,
+        json: async () => ({ data: { name: a ? 'Alice' : 'Bob', user_id_str: a ? 'uid-a' : 'uid-b' } }),
+      } as Response
+    }))
+    const first = await registerLoggedInAccount(SESSION_A)
+    const second = await registerLoggedInAccount(SESSION_B)
+    vi.unstubAllGlobals()
+    expect(setAccountPool({ ids: [first.id ?? '', second.id ?? ''], autoSwitch: true }).ok).toBe(true)
+    return { first: first.id ?? '', second: second.id ?? '' }
+  }
+
+  it('keeps a continuing conversation on the account that served it last', async () => {
+    const pool = await registerDistinctPool()
+    expect(setActiveAccount(pool.first).ok).toBe(true)
+    const seen: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/quota/')) {
+        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), { status: 200 })
+      }
+      seen.push(accountOf(init))
+      return answer('from-' + accountOf(init))
+    }))
+
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const token = shim.token()
+    const ask = (messages: unknown[]) => realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: '3', stream: true, messages }),
+    })
+    const first = [{ role: 'user', content: 'hello' }]
+    expect(await (await ask(first)).text()).toContain('from-a')
+    // The user moves the active account to another pool member: the next turn
+    // of this same conversation must still return to the account that holds
+    // its conversation id, not start over where the roster head points.
+    expect(setActiveAccount(pool.second).ok).toBe(true)
+    const grown = [...first, { role: 'assistant', content: 'from-a' }, { role: 'user', content: 'hello again' }]
+    expect(await (await ask(grown)).text()).toContain('from-a')
+    expect(seen).toEqual(['a', 'a'])
+  })
+
+  it('remembers the account that actually served after a mid-turn switch', async () => {
+    const pool = await registerDistinctPool()
+    expect(setActiveAccount(pool.first).ok).toBe(true)
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/quota/')) {
+        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), { status: 200 })
+      }
+      if (accountOf(init) === 'a') {
+        return new Response(
+          'id: 1\nevent: STREAM_ERROR\ndata: ' + JSON.stringify({
+            error_code: 710022004,
+            error_msg: 'verify required',
+            extra: { decision: { type: 'verify', subtype: 'slide' } },
+          }) + '\n\n',
+          { status: 200 },
+        )
+      }
+      return answer('from-b')
+    }))
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    expect(await res.text()).toContain('from-b')
+
+    await shim.close()
+    const file = JSON.parse(readFileSync(join(home, '.dsh', 'doubao-conversation-bindings.json'), 'utf8')) as {
+      bindings: Array<{ accountId?: string }>
+    }
+    expect(file.bindings).toHaveLength(1)
+    expect(file.bindings[0]?.accountId).toBe(pool.second)
   })
 })

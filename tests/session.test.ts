@@ -283,6 +283,17 @@ describe('persisted bindings', () => {
     expect(readFileSync(file, 'utf8')).not.toContain('turn-0')
   })
 
+  it('persists the account that last served the thread', () => {
+    const file = bindingsFile()
+    const before = messages(2)
+    const first = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    first.remember('e'.repeat(32), 'conv-e', before.length + 1, Date.now(), before, 'acct-b')
+    first.flush()
+
+    const reopened = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    expect(reopened.get('e'.repeat(32), Date.now(), messages(4))?.accountId).toBe('acct-b')
+  })
+
   it('drops a binding whose transcript prefix differs, even with the same opening', () => {
     const file = bindingsFile()
     const first = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)

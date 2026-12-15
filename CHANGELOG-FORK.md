@@ -2,6 +2,10 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 未发布
+
+- 账号池新增对话粘性路由：已绑定 conversation id 的会话优先回到上次服务的账号，避免换号后旧 id 被 710020202 拒绝而整段重传；轮内换号后记录实际服务的账号。改写自 DerekNazh/dsh-connect-doubao-plus c10f3d5（MIT）。
+
 ## 1.4.0 — 2026-12-14
 
 合并 [PR #10](https://github.com/Chsw-CC/dsh-connect-doubao-plus/pull/10)，支持 DeepSeek Harness `0.3.0-rc.1`，保留 0.2 系列的兼容范围。
