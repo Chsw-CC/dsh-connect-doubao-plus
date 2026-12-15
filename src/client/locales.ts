@@ -123,7 +123,7 @@ export const zh = {
 
   'accounts.title': '账号与账号池',
   'accounts.count': '{count} 个账号',
-  'accounts.note': '每个账号独立密封保存；自动切换只在额度耗尽且本轮尚无输出时发生。',
+  'accounts.note': '每个账号独立密封保存。续聊优先使用原账号，不改变新对话的默认账号。',
   'accounts.loading': '正在读取账号…',
   'accounts.empty': '还没有账号。点下方「重新登录」新增第一个。',
   'accounts.active': '当前',
@@ -138,7 +138,7 @@ export const zh = {
   'accounts.cancel': '取消',
   'accounts.removeConfirm': '移除账号「{label}」？本机保存的登录态也会删除。',
   'accounts.inPool': '加入自动切换池',
-  'accounts.autoSwitch': '额度耗尽时自动切换账号',
+  'accounts.autoSwitch': '启用账号池自动切换',
   'accounts.refreshAll': '刷新全部额度',
   'accounts.refreshing': '刷新中…',
   'accounts.export': '导出',
@@ -149,7 +149,7 @@ export const zh = {
   'accounts.exportSkipped': '已导出；{count} 个未登录账号被跳过',
   'accounts.importResult': '导入完成：新增 {added}，更新 {updated}，失败 {failed}',
   'accounts.needPool': '自动切换至少需要勾选一个已登录账号',
-  'accounts.autoNote': '只在额度耗尽、且本轮尚未输出任何内容时换号；登录失效、风控和网络错误都不会换号。',
+  'accounts.autoNote': '额度耗尽、登录失效或账号限流时，可在请求受理和输出前换号。换号后按新会话发送历史。',
   'accounts.current': '当前使用：{label}',
 
   'activity.title': '活动记录',
@@ -330,7 +330,7 @@ export const en: Record<DoubaoCardKey, string> = {
 
   'accounts.title': 'Accounts & pool',
   'accounts.count': '{count} accounts',
-  'accounts.note': 'Each session is sealed separately; auto-switch only fires on an exhausted quota before any output.',
+  'accounts.note': 'Each account is sealed separately. Resuming a thread keeps the default for new chats unchanged.',
   'accounts.loading': 'Reading accounts…',
   'accounts.empty': 'No accounts yet. Use “Sign in again” below to add the first one.',
   'accounts.active': 'Active',
@@ -345,7 +345,7 @@ export const en: Record<DoubaoCardKey, string> = {
   'accounts.cancel': 'Cancel',
   'accounts.removeConfirm': 'Remove “{label}”? The locally saved session is deleted too.',
   'accounts.inPool': 'In auto-switch pool',
-  'accounts.autoSwitch': 'Switch accounts when quota runs out',
+  'accounts.autoSwitch': 'Enable automatic account switching',
   'accounts.refreshAll': 'Refresh all credits',
   'accounts.refreshing': 'Refreshing…',
   'accounts.export': 'Export',
@@ -356,7 +356,7 @@ export const en: Record<DoubaoCardKey, string> = {
   'accounts.exportSkipped': 'Exported; {count} signed-out accounts were skipped',
   'accounts.importResult': 'Import finished: {added} added, {updated} updated, {failed} failed',
   'accounts.needPool': 'Auto-switch needs at least one signed-in account in the pool',
-  'accounts.autoNote': 'Switching only happens on an exhausted quota before any output; dead sessions, risk control and network errors never switch.',
+  'accounts.autoNote': 'The pool can switch on exhausted quota, expired sign-in or a rate limit before acceptance or output. A different account starts a fresh thread with the history.',
   'accounts.current': 'Using: {label}',
 
   'activity.title': 'Activity log',

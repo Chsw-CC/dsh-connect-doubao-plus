@@ -34,7 +34,7 @@ import { join } from 'node:path'
  * @module dsh-connect-doubao-plus/shim
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   ConversationStore,
   SESSION_MAX_ENTRIES,
@@ -677,6 +677,7 @@ function turnAccountRoster(resolveCredentials: () => DoubaoCredentials): Account
 async function pickTurnAccount(
   roster: AccountCandidate[],
   autoSwitch: boolean,
+  preferredId?: string,
 ): Promise<{ picked: AccountCandidate; quota: DoubaoQuota | undefined }> {
   const choice = preferAccount(roster)
   if (choice === undefined) throw new Error('empty account roster')
@@ -703,7 +704,8 @@ async function pickTurnAccount(
       }
     }
   }
-  if (picked.id !== 'active' && picked.id !== activeAccountId()) {
+  // Returning to a thread must not silently change the user's default for new chats.
+  if (picked.id !== preferredId && picked.id !== 'active' && picked.id !== activeAccountId()) {
     setActiveAccount(picked.id, 'auto')
   }
   return { picked, quota }
@@ -768,6 +770,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * instead of opening a new one and re-uploading the whole transcript.
    */
   const sessions = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, conversationBindingsPath())
+  // The legacy resolver uses the same 'active' label for every login. Scope its
+  // opaque thread owner to this shim and session, never persist a cookie or key.
+  const legacyKey = randomBytes(32)
   const statsTracker = options.stats ?? new DoubaoStatsTracker()
   /**
    * Circuit valve: consecutive upstream failures per conversation.
@@ -1365,7 +1370,7 @@ function createTurnStopper(): {
     prompt: string,
     parsed: InboundChatRequest,
     upstreamOptions: ChatRequestOptions,
-    remember: (conversationId: string | undefined, accountId?: string) => void,
+    remember: (conversationId: string | undefined, accountId: string | undefined) => void,
     forget: () => void,
     emulate: boolean,
     lifecycle: Omit<DoubaoRequestLifecycle, 'release'>,
@@ -1901,34 +1906,23 @@ function createTurnStopper(): {
         return
       }
       const parsed = body.value
-      // ---- routing affinity -------------------------------------------
-      //
-      // The opening-message key is resolved BEFORE the pick (continuity uses it
-      // again below) so a conversation that already ran on an account starts on
-      // that account again. That is what keeps the delta path usable: a thread
-      // id is account-bound, so landing elsewhere would re-upload the entire
-      // transcript. Affinity stays a preference — the quota and cooldown checks
-      // inside `pickTurnAccount` still move the turn off a spent account.
+      const imageModel = isImageModel(parsed.model)
       const sessionKey = sessionKeyOf(parsed.messages)
-      const known = sessions.get(sessionKey, Date.now(), parsed.messages)
-      const stickyId = known?.accountId
-      let turnRoster = roster
-      if (stickyId !== undefined && roster.length > 1) {
-        const stickyAt = roster.findIndex((entry) => entry.id === stickyId)
-        const sticky = stickyAt > 0 ? roster[stickyAt] : undefined
-        if (sticky !== undefined) {
-          turnRoster = [sticky, ...roster.slice(0, stickyAt), ...roster.slice(stickyAt + 1)]
-        }
-        if (process.env.DSH_DOUBAO_DEBUG_PLAN === '1') {
-          process.stderr.write(`[sticky] ${stickyAt > 0 ? 'hoisted' : stickyAt === 0 ? 'kept' : 'missing'} ${stickyId}\n`)
-        }
-      }
-      const accountSwitching = autoSwitchEnabled() && turnRoster.length > 1
-      const { picked, quota } = await pickTurnAccount(turnRoster, accountSwitching)
+      // A repeated opening, an image request or a browser relay is a fresh turn.
+      const canResume = !imageModel && !browserRelayEnabled()
+      const binding = canResume
+        ? sessions.get(sessionKey, Date.now(), parsed.messages)
+        : undefined
+      const known = isContinuation(parsed.messages, binding) ? binding : undefined
+      const accountSwitching = autoSwitchEnabled() && roster.length > 1
+      const owner = accountSwitching ? known?.accountId : undefined
+      const preferred = owner === undefined ? undefined : roster.find(entry => entry.id === owner)
+      const turnRoster = preferred && preferred !== roster[0]
+        ? [preferred, ...roster.filter(entry => entry !== preferred)]
+        : roster
+      const { picked, quota } = await pickTurnAccount(turnRoster, accountSwitching, preferred?.id)
       if (res.destroyed) return
       const credentials = picked.credentials
-
-      const imageModel = isImageModel(parsed.model)
       const selectedOptions = requestOptions(parsed)
 
       // Refuse before spending quota when the account has no headroom.
@@ -1951,8 +1945,6 @@ function createTurnStopper(): {
       // this turn adds. A continuation sends only that delta plus the id the
       // server issued last time; anything uncertain starts a new conversation,
       // which is the previous behaviour and never worse.
-      // (`sessionKey` and `known` are resolved above, before the account pick,
-      // because routing affinity needs them there.)
       // ---- circuit valve ------------------------------------------------
       const cooldown = sessionKey !== undefined ? recentFailures.get(sessionKey) : undefined
       if (cooldown !== undefined && cooldown.count >= CIRCUIT_FAILURES && Date.now() < cooldown.until) {
@@ -1960,11 +1952,12 @@ function createTurnStopper(): {
         writeOpenAIError(res, 429, 'RATE_LIMIT', `豆包已连续失败 ${cooldown.count} 次，暂停发送 ${waitSec} 秒以避免继续消耗积分；稍后重试即可。`, { retryable: true, retryAfterMs: waitSec * 1000 })
         return
       }
-      // Image turns run standalone under `imageGen`; reusing a prior text or task
-      // conversationId carries old mode/refusal context and causes text replies.
-      // The browser relay opens a fresh official conversation per turn, so it
-      // always needs the full transcript rather than a server-side delta.
-      const continuing = !browserRelayEnabled() && !imageModel && isContinuation(parsed.messages, known)
+      // A thread id and its delta belong to the same account. Legacy bindings
+      // without an owner must establish a fresh thread on the first turn.
+      const threadOwner = picked.id === 'active'
+        ? createHmac('sha256', legacyKey).update(credentials.pairs.get('sessionid') || credentials.header).digest('hex')
+        : picked.id
+      const continuing = known !== undefined && known.accountId === threadOwner
       /**
        * What to send.
        *
@@ -2077,10 +2070,11 @@ function createTurnStopper(): {
         ...isContinuationTurn && known !== undefined ? { conversationId: known.conversationId, continueConversation: true } : {},
       }
       /** Record the thread id the server handed back, for the next turn. */
-      const remember = (conversationId: string | undefined, accountId = picked.id): void => {
+      const remember = (conversationId: string | undefined, accountId: string | undefined): void => {
         if (sessionKey !== undefined) recentFailures.delete(sessionKey)
-        if (!imageModel && conversationId !== undefined) {
-          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1, Date.now(), parsed.messages, accountId)
+        if (canResume && conversationId !== undefined) {
+          const servedBy = accountId === 'active' ? threadOwner : accountId
+          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1, Date.now(), parsed.messages, servedBy)
         }
       }
       // Diagnosis without a debugger: which path this turn took, how much text
@@ -2105,7 +2099,7 @@ function createTurnStopper(): {
         const accountState = {
           credentials,
           accountId: picked.id,
-          accountCandidates: accountSwitching ? roster : [picked],
+          accountCandidates: accountSwitching ? turnRoster : [picked],
         }
         const stopper = createTurnStopper()
         const stopActiveTurn = stopper.stop
@@ -2269,7 +2263,7 @@ function createTurnStopper(): {
           emulatedContractText,
           credentials,
           accountId: picked.id,
-          accountCandidates: accountSwitching ? roster : [picked],
+          accountCandidates: accountSwitching ? turnRoster : [picked],
         },
       )
     } catch (error) {

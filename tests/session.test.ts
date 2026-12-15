@@ -279,6 +279,7 @@ describe('persisted bindings', () => {
     const state = reopened.get('a'.repeat(32), Date.now(), after)
     expect(state?.conversationId).toBe('conv-1')
     expect(state?.messageCount).toBe(3)
+    expect(state?.accountId).toBeUndefined()
     // The file holds no message text, only hashes.
     expect(readFileSync(file, 'utf8')).not.toContain('turn-0')
   })
@@ -305,6 +306,17 @@ describe('persisted bindings', () => {
     const reopened = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
     expect(reopened.get('b'.repeat(32), Date.now(), changed)).toBeUndefined()
     expect(reopened.size).toBe(0)
+  })
+
+  it('ignores an invalid persisted account id without losing other bindings', () => {
+    const file = bindingsFile()
+    const store = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    store.remember('a'.repeat(32), 'old', 1, Date.now(), messages(1), 'bad\nid')
+    store.remember('b'.repeat(32), 'new', 1, Date.now(), messages(1), 'good-id')
+    store.flush()
+    const reopened = new ConversationStore(SESSION_TTL_MS, SESSION_MAX_ENTRIES, file)
+    expect(reopened.get('a'.repeat(32))?.accountId).toBeUndefined()
+    expect(reopened.get('b'.repeat(32))?.accountId).toBe('good-id')
   })
 
   it('discards a corrupt file instead of refusing to start', () => {
