@@ -55,14 +55,7 @@ export interface SessionState {
   prefixHash?: string
   /** How many leading messages `prefixHash` covers. */
   hashedCount?: number
-  /**
-   * Pool account this conversation last ran on.
-   *
-   * Routing affinity, not conversation state: it only lets the next turn start
-   * on the same account, so the delta path can reuse the thread that account
-   * already holds. Losing it costs one full-transcript re-upload, never a wrong
-   * answer — which is why it rides on this table instead of a separate one.
-   */
+  /** Only this account may resume the thread. Older bindings have no owner. */
   accountId?: string
 }
 
@@ -313,7 +306,7 @@ export class ConversationStore {
         const conversationId = row.conversationId
         const messageCount = row.messageCount
         const at = row.at
-        const accountId = typeof row.accountId === 'string' && row.accountId !== '' && row.accountId.length <= 128
+        const accountId = typeof row.accountId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(row.accountId)
           ? row.accountId
           : undefined
         if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) continue

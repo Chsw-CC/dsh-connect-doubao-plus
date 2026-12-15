@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  activeAccountId,
   invalidateAccountCredentialCache,
   registerLoggedInAccount,
   resetAccountsCache,
@@ -100,19 +101,18 @@ function accountOf(init?: RequestInit): 'a' | 'b' {
 }
 
 async function registerPool(): Promise<{ first: string; second: string }> {
-  // Identity lookup is the only network edge here; keep it offline.
-  vi.stubGlobal('fetch', vi.fn(async () => ({
+  // Distinct identities matter: registration merges rows with the same user id.
+  vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => ({
     ok: true,
-    json: async () => ({ data: { name: 'n', user_id_str: 'u' } }),
+    json: async () => ({ data: { name: accountOf(init), user_id_str: `uid-${accountOf(init)}` } }),
   } as Response)))
   const first = await registerLoggedInAccount(SESSION_A)
   const second = await registerLoggedInAccount(SESSION_B)
   vi.unstubAllGlobals()
-  // Candidates collapse to the active account unless the pool is switched on,
-  // so failover is unreachable without this.
-  const enabled = setAccountPool({ ids: [first.id ?? '', second.id ?? ''], autoSwitch: true })
-  expect(enabled.ok).toBe(true)
-  return { first: first.id ?? '', second: second.id ?? '' }
+  if (!first.id || !second.id || first.id === second.id) throw new Error('expected two distinct test accounts')
+  expect(setAccountPool({ ids: [first.id, second.id], autoSwitch: true }).ok).toBe(true)
+  expect(setActiveAccount(first.id).ok).toBe(true)
+  return { first: first.id, second: second.id }
 }
 
 /** One account, automatic switching on: the pool has nowhere to route around. */
@@ -140,7 +140,8 @@ describe('pool failover', () => {
   it('serves the turn on another account when the first session is dead', async () => {
     await registerPool()
     const seen: string[] = []
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      if (String(input).includes('/quota/')) return Response.json({ data: { window_limit_section: { usage_exhausted: false } } })
       const who = accountOf(init)
       seen.push(who)
       // A 401 is about the ACCOUNT's cookie jar, not the request.
@@ -153,7 +154,7 @@ describe('pool failover', () => {
     const body = await res.text()
 
     // The healthy member answered instead of the turn failing on a dead session.
-    expect(seen).toContain('b')
+    expect(seen).toEqual(['a', 'b'])
     expect(body).toContain('from-b')
   })
 
@@ -272,40 +273,48 @@ describe('pool failover', () => {
 })
 
 describe('thread portability', () => {
-  it('does not carry one account\'s conversation id onto another', async () => {
-    await registerPool()
-    const bodies: string[] = []
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
-      const who = accountOf(init)
-      bodies.push(String(init?.body ?? ''))
-      if (who === 'a') {
-        // Hand back a thread id BEFORE failing, so the retry has one to inherit
-        // if nothing drops it.
-        return new Response('id: 1\nevent: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"c-a"}}\n\n',
-          { status: 200 })
+  it.each(['continue', 'disabled', 'removed', 'cooling', 'regenerate'] as const)(
+    'uses only the serving account’s thread (%s)', async (mode) => {
+      const pool = await registerPool()
+      const requests: Array<{ who: string; body: string }> = []
+      vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+        if (String(input).includes('/quota/')) {
+          return Response.json({ data: { window_limit_section: { usage_exhausted: false } } })
+        }
+        const who = accountOf(init)
+        requests.push({ who, body: String(init?.body ?? '') })
+        return answer(`from-${who}`)
+      }))
+      shim = createDoubaoShim()
+      const base = await shim.baseUrl()
+      const token = shim.token()
+      const first = [{ role: 'user', content: 'opening-marker' }]
+      const ask = async (messages: typeof first) => {
+        const response = await realFetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+          body: JSON.stringify({ model: '3', stream: true, messages }),
+        })
+        return response.text()
       }
-      return answer('from-b')
-    }))
-
-    shim = createDoubaoShim()
-    const base = await shim.baseUrl()
-    const res = await turn(base, shim.token())
-    const body = await res.text()
-
-    expect(body).toContain('from-b')
-    // A conversation id is issued to ONE account. Replaying it upstream lands in
-    // a thread that account never opened, or is rejected outright — either way
-    // the turn is lost after a switch that should have saved it.
-    //
-    // Matched by VALUE, never as a bare substring. The body also carries a
-    // generated `local_conversation_id` UUID, and a UUID containing `c-a`
-    // (`…4e1c-a9ec…`) made this assertion fail on a turn that leaked nothing —
-    // roughly one run in sixty, which is a red gate nobody can trust.
-    expect(conversationIds(bodies[1] ?? '')).not.toContain('c-a')
-    // A non-JSON body would collect nothing above, so keep a guard that cannot
-    // collide with a UUID: the leaked value as a whole quoted string.
-    expect(bodies[1] ?? '').not.toContain('"c-a"')
-  })
+      expect(await ask(first)).toContain('from-a')
+      expect(setActiveAccount(pool.second).ok).toBe(true)
+      if (mode === 'disabled' || mode === 'removed') {
+        const ids = mode === 'removed' ? [pool.second] : [pool.first, pool.second]
+        expect(setAccountPool({ ids, autoSwitch: mode !== 'disabled' }).ok).toBe(true)
+      }
+      if (mode === 'cooling') markAccountUnhealthy(pool.first, 'rate_limited')
+      const grown = [...first, { role: 'assistant', content: 'from-a' }, { role: 'user', content: 'next-marker' }]
+      const resume = mode === 'continue'
+      expect(await ask(mode === 'regenerate' ? first : grown)).toContain(resume ? 'from-a' : 'from-b')
+      expect(requests.map(r => r.who)).toEqual(['a', resume ? 'a' : 'b'])
+      const body = requests[1]!.body
+      expect(conversationIds(body).includes('c1')).toBe(resume)
+      expect(body.includes('opening-marker')).toBe(!resume)
+      if (mode !== 'regenerate') expect(body).toContain('next-marker')
+      expect(activeAccountId()).toBe(pool.second)
+    }, 15_000,
+  )
 })
 
 /** Every `*conversation_id` value anywhere in a request body, parsed by key. */
@@ -398,57 +407,46 @@ describe('risk cooldown scope', () => {
 })
 
 describe('conversation account affinity', () => {
-  async function registerDistinctPool(): Promise<{ first: string; second: string }> {
-    vi.stubGlobal('fetch', vi.fn(async (_url: string | URL, init?: RequestInit) => {
-      const cookie = String((init?.headers as Record<string, string> | undefined)?.cookie ?? '')
-      const a = cookie.includes('a-session')
-      return {
-        ok: true,
-        json: async () => ({ data: { name: a ? 'Alice' : 'Bob', user_id_str: a ? 'uid-a' : 'uid-b' } }),
-      } as Response
-    }))
-    const first = await registerLoggedInAccount(SESSION_A)
-    const second = await registerLoggedInAccount(SESSION_B)
-    vi.unstubAllGlobals()
-    expect(setAccountPool({ ids: [first.id ?? '', second.id ?? ''], autoSwitch: true }).ok).toBe(true)
-    return { first: first.id ?? '', second: second.id ?? '' }
-  }
-
-  it('keeps a continuing conversation on the account that served it last', async () => {
-    const pool = await registerDistinctPool()
-    expect(setActiveAccount(pool.first).ok).toBe(true)
-    const seen: string[] = []
+  it('starts fresh when the legacy resolver changes the underlying login', async () => {
+    let current = SESSION_A
+    const bodies: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes('/quota/')) {
-        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), { status: 200 })
-      }
-      seen.push(accountOf(init))
-      return answer('from-' + accountOf(init))
+      if (String(input).includes('/quota/')) return Response.json({ data: { window_limit_section: { usage_exhausted: false } } })
+      bodies.push(String(init?.body ?? ''))
+      return answer('ok')
     }))
-
-    shim = createDoubaoShim()
+    shim = createDoubaoShim({ resolveCredentials: () => ({
+      ok: true, pairs: current, header: `sessionid=${current.get('sessionid')}`,
+    }) })
     const base = await shim.baseUrl()
     const token = shim.token()
-    const ask = (messages: unknown[]) => realFetch(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ model: '3', stream: true, messages }),
-    })
-    const first = [{ role: 'user', content: 'hello' }]
-    expect(await (await ask(first)).text()).toContain('from-a')
-    // The user moves the active account to another pool member: the next turn
-    // of this same conversation must still return to the account that holds
-    // its conversation id, not start over where the roster head points.
-    expect(setActiveAccount(pool.second).ok).toBe(true)
-    const grown = [...first, { role: 'assistant', content: 'from-a' }, { role: 'user', content: 'hello again' }]
-    expect(await (await ask(grown)).text()).toContain('from-a')
-    expect(seen).toEqual(['a', 'a'])
+    const send = async (messages: Array<{ role: string; content: string }>) => {
+      const response = await realFetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: '3', stream: false, messages }),
+      })
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+    const messages = [{ role: 'user', content: 'legacy-opening' }]
+    await send(messages)
+    messages.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: 'follow-up' })
+    await send(messages)
+    current = SESSION_B
+    messages.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: 'different-login' })
+    await send(messages)
+    expect(bodies).toHaveLength(3)
+    expect(conversationIds(bodies[1]!)).toContain('c1')
+    expect(conversationIds(bodies[2]!)).not.toContain('c1')
+    expect(bodies[2]).toContain('legacy-opening')
+    await shim.close()
+    const saved = readFileSync(join(home, '.dsh', 'doubao-conversation-bindings.json'), 'utf8')
+    expect(saved).not.toMatch(/a-session|b-session|legacy-opening/)
   })
 
-  it('remembers the account that actually served after a mid-turn switch', async () => {
-    const pool = await registerDistinctPool()
-    expect(setActiveAccount(pool.first).ok).toBe(true)
+  it.each([true, false])('stores the actual account after a retry (stream=%s)', async (stream) => {
+    const pool = await registerPool()
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/quota/')) {
@@ -468,7 +466,11 @@ describe('conversation account affinity', () => {
     }))
     shim = createDoubaoShim()
     const base = await shim.baseUrl()
-    const res = await turn(base, shim.token())
+    const res = await realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${shim.token()}` },
+      body: JSON.stringify({ model: '3', stream, messages: [{ role: 'user', content: 'hello' }] }),
+    })
     expect(await res.text()).toContain('from-b')
 
     await shim.close()
