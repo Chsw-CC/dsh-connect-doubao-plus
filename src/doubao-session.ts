@@ -55,6 +55,15 @@ export interface SessionState {
   prefixHash?: string
   /** How many leading messages `prefixHash` covers. */
   hashedCount?: number
+  /**
+   * Pool account this conversation last ran on.
+   *
+   * Routing affinity, not conversation state: it only lets the next turn start
+   * on the same account, so the delta path can reuse the thread that account
+   * already holds. Losing it costs one full-transcript re-upload, never a wrong
+   * answer — which is why it rides on this table instead of a separate one.
+   */
+  accountId?: string
 }
 
 /**
@@ -200,6 +209,7 @@ export class ConversationStore {
     messageCount: number,
     now = Date.now(),
     messages?: readonly InboundMessage[],
+    accountId?: string,
   ): void {
     if (key === undefined || conversationId === '') return
     const hashedCount = Array.isArray(messages) ? Math.min(Math.max(messageCount, 0), messages.length) : 0
@@ -212,6 +222,7 @@ export class ConversationStore {
       conversationId,
       messageCount,
       at: now,
+      ...(accountId !== undefined && accountId !== '' ? { accountId } : {}),
       ...(prefixHash !== undefined && hashedCount > 0 ? { prefixHash, hashedCount } : {}),
     })
     if (this.entries.size > this.maxEntries) {
@@ -261,6 +272,7 @@ export class ConversationStore {
         conversationId: state.conversationId,
         messageCount: state.messageCount,
         at: state.at,
+        ...(state.accountId !== undefined ? { accountId: state.accountId } : {}),
         ...(state.prefixHash !== undefined ? { prefixHash: state.prefixHash } : {}),
         ...(state.hashedCount !== undefined ? { hashedCount: state.hashedCount } : {}),
       }))
@@ -301,6 +313,9 @@ export class ConversationStore {
         const conversationId = row.conversationId
         const messageCount = row.messageCount
         const at = row.at
+        const accountId = typeof row.accountId === 'string' && row.accountId !== '' && row.accountId.length <= 128
+          ? row.accountId
+          : undefined
         if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) continue
         if (typeof conversationId !== 'string' || conversationId === '' || conversationId.length > 256) continue
         if (typeof messageCount !== 'number' || !Number.isSafeInteger(messageCount) || messageCount < 0) continue
@@ -313,6 +328,7 @@ export class ConversationStore {
           conversationId,
           messageCount,
           at,
+          ...(accountId !== undefined ? { accountId } : {}),
           ...(validHash ? { prefixHash: prefixHash as string, hashedCount: hashedCount as number } : {}),
         })
       }
