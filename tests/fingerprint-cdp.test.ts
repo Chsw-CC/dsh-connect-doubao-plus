@@ -59,12 +59,23 @@ describe('captureFingerprintFromPort', () => {
       }, 20)
       setTimeout(() => {
         socket.send(event(
+          'https://www.doubao.com/passport/account/info/v2/?aid=497858&device_id=7123456789',
+          {
+            'User-Agent': 'Mozilla/5.0 PartialAgent',
+            Referer: 'https://www.doubao.com/chat/123',
+          },
+        ))
+      }, 50)
+      setTimeout(() => {
+        socket.send(event(
           'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
-            + '?aid=497858&device_id=7123456789&device_platform=web&msToken=SECRET',
+            + '?aid=497858&device_id=7123456789&device_platform=web&runtime_version=3.47.4&msToken=SECRET',
           {
             'User-Agent': 'Mozilla/5.0 Chrome/157',
             Referer: 'https://www.doubao.com/chat/123',
             'sec-ch-ua': '"Chromium";v="157"',
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"macOS"',
           },
         ))
       }, 80)
@@ -80,6 +91,8 @@ describe('captureFingerprintFromPort', () => {
     expect(fingerprint!.query.aid).toBe('497858')
     expect(fingerprint!.query.device_platform).toBe('web')
     expect(fingerprint!.secChUa).toContain('Chromium')
+    expect(fingerprint!.secChUaPlatform).toBe('"macOS"')
+    expect(fingerprint!.userAgent).not.toContain('PartialAgent')
     expect(JSON.stringify(fingerprint)).not.toContain('SECRET')
   })
 })

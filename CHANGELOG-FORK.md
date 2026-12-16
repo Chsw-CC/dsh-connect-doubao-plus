@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 未发布 — 对照 doubao-work 的风控兼容改进
+
+- 参考 [magpie-community/plugins 的 doubao-work](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)（MIT，核对提交 `c172ca2`）：豆包有时把「本月/本周/今日/今天额度已用完…」作为普通回复文本下发。新增窄匹配识别，仅当整段回复是该提示（可附带升级文案）时才处理；流式路径只暂存可能成为该提示的开头，确认后不把正文发给客户端，而是返回不可自动重试的 HTTP 429 / `RATE_LIMIT`，保留豆包原文和 `retry_after_ms`。账号按北京时间恢复点暂停直连（未说明恢复时间则至少 60 秒）；收到回执前可切换到健康账号。普通回答即使以「本月额度…」开头，也会在判定后完整释放。
+- 直连的 HTTP 429 / 不带验证判定的 `710022004` 暂停从仅内存改为**按账号持久化**到现有熔断状态文件；宿主重启或多个插件进程共享登录态时，不会立刻再次撞击同一账号。成功请求只清除该账号的暂停，不解除其他账号的冷却。
+- 网页身份抓取补齐低熵 client hints（`sec-ch-ua-mobile`、`sec-ch-ua-platform`）与 `accept-language`；只接受带 `runtime_version`、`device_id` 的完整应用调用，避免把账号接口或上传调用的缩减 query 冻结成身份。直连每次读取最新指纹，指纹文件改为临时文件原子替换并收紧权限；旧指纹缺平台时按 UA 推断，不再一律自称 Windows。`doctor --fingerprint` 重抓后无需重启宿主即可生效。
+- 参考项目用真实桌面窗口保持单请求、单飞；本插件未改为桌面 UI 驱动，也未加入验证码或封禁绕过。已有官方页面显式中继（`--relay on`）和人工验证流程保留。
+
 ## 1.5.0 — 2026-12-15
 
 - 账号池续聊优先使用上次成功应答的账号，保留新对话的默认账号。轮内换号后，流式与非流式请求均记录最终服务账号。设计参考 [DerekNazh 的会话路由改动](https://github.com/DerekNazh/dsh-connect-doubao-plus/commit/c10f3d5ea182bc150a4f274b87bb7389209a61a6)（MIT），保留现有选号顺序。

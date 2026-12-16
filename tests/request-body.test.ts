@@ -62,6 +62,33 @@ describe('browser QR-session fingerprint overrides', () => {
     expect(url.searchParams.has('channel')).toBe(false)
     expect(url.searchParams.has('client_platform')).toBe(false)
   })
+
+  it('replays captured client hints and does not force Windows for a macOS UA', () => {
+    const profile = {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/157.0.0.0 Safari/537.36',
+      referer: 'https://www.doubao.com/chat/',
+      secChUa: '"Chromium";v="157", "Not.A/Brand";v="8"',
+      secChUaMobile: '?0',
+      secChUaPlatform: '"macOS"',
+      acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8',
+      query: {
+        aid: '497858', device_id: 'browser-device', runtime_version: '3.47.4',
+        device_platform: 'web', web_platform: 'desktop',
+      },
+    }
+    const headers = buildHeaders({ header: 'sessionid=test' } as any, {}, profile)
+    expect(headers['sec-ch-ua']).toBe(profile.secChUa)
+    expect(headers['sec-ch-ua-platform']).toBe('"macOS"')
+    expect(headers['sec-ch-ua-mobile']).toBe('?0')
+    expect(headers['accept-language']).toBe(profile.acceptLanguage)
+
+    // Old captures stored UA but not the low-entropy hints. Infer the platform
+    // instead of sending "Windows" with a Mac/Linux browser identity.
+    const old = { userAgent: profile.userAgent, referer: profile.referer, query: profile.query }
+    expect(buildHeaders({ header: 'sessionid=test' } as any, {}, old)['sec-ch-ua-platform']).toBe('"macOS"')
+    const linux = { ...old, userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/157.0.0.0 Safari/537.36' }
+    expect(buildHeaders({ header: 'sessionid=test' } as any, {}, linux)['sec-ch-ua-platform']).toBe('"Linux"')
+  })
 })
 
 describe('chat mode is what the desktop client actually sends', () => {

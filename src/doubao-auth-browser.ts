@@ -30,7 +30,7 @@
  * @module dsh-connect-doubao-plus/auth-browser
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, win32 } from 'node:path'
@@ -675,6 +675,9 @@ export interface BrowserFingerprint {
   userAgent: string
   referer: string
   secChUa?: string
+  secChUaMobile?: string
+  secChUaPlatform?: string
+  acceptLanguage?: string
   query: Record<string, string>
 }
 
@@ -744,15 +747,31 @@ export function fingerprintFromRequest(
   // different query shape and must not become the identity.
   if (parsed.hostname !== 'www.doubao.com') return undefined
   const query = sanitizeFingerprintQuery(parsed.searchParams)
-  if (query.aid === undefined) return undefined
-  const userAgent = headers['User-Agent'] ?? headers['user-agent'] ?? ''
+  // Mirror doubao-work's `own()` rule: a query without runtime_version is a
+  // reduced / partial call (account info, upload, a plugin-authored request),
+  // not the app's own chat identity. Freezing one poisons every later direct
+  // turn and is exactly what risk control notices.
+  if (query.aid === undefined || query.device_id === undefined || query.runtime_version === undefined) return undefined
+  const header = (name: string): string | undefined => {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === name) return value
+    }
+    return undefined
+  }
+  const userAgent = header('user-agent') ?? ''
   if (userAgent === '') return undefined
-  const referer = headers.Referer ?? headers.referer ?? `${parsed.origin}/chat/`
-  const secChUa = headers['sec-ch-ua'] ?? headers['Sec-CH-UA']
+  const referer = header('referer') ?? `${parsed.origin}/chat/`
+  const secChUa = header('sec-ch-ua')
+  const secChUaMobile = header('sec-ch-ua-mobile')
+  const secChUaPlatform = header('sec-ch-ua-platform')
+  const acceptLanguage = header('accept-language')
   return {
     userAgent,
     referer,
     ...(secChUa === undefined ? {} : { secChUa }),
+    ...(secChUaMobile === undefined ? {} : { secChUaMobile }),
+    ...(secChUaPlatform === undefined ? {} : { secChUaPlatform }),
+    ...(acceptLanguage === undefined ? {} : { acceptLanguage }),
     query,
   }
 }
@@ -766,7 +785,16 @@ export function browserFingerprintPath(): string {
 export function writeBrowserFingerprint(fingerprint: BrowserFingerprint): string {
   const path = browserFingerprintPath()
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(fingerprint, null, 2) + '\n', 'utf8')
+  // The host now reads this file per request; never let it observe a truncated
+  // write and drop back to the desktop identity for that turn.
+  const tmp = `${path}.${String(process.pid)}.${String(Date.now())}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(fingerprint, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, path)
+  } catch (error) {
+    try { unlinkSync(tmp) } catch { /* the rename may have consumed it */ }
+    throw error
+  }
   return path
 }
 
@@ -783,6 +811,9 @@ export function readBrowserFingerprint(): BrowserFingerprint | undefined {
       userAgent: parsed.userAgent,
       referer: parsed.referer,
       ...(typeof parsed.secChUa === 'string' ? { secChUa: parsed.secChUa } : {}),
+      ...(typeof parsed.secChUaMobile === 'string' ? { secChUaMobile: parsed.secChUaMobile } : {}),
+      ...(typeof parsed.secChUaPlatform === 'string' ? { secChUaPlatform: parsed.secChUaPlatform } : {}),
+      ...(typeof parsed.acceptLanguage === 'string' ? { acceptLanguage: parsed.acceptLanguage } : {}),
       query: Object.fromEntries(pairs),
     }
   } catch {
