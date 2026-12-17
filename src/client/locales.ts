@@ -244,7 +244,10 @@ export const zh = {
   'desktop.enabled': '已开启',
   'desktop.disabled': '已关闭',
   'desktop.on': '已开启：对话与生图由豆包桌面客户端发出。',
-  'desktop.off': '已关闭：对话回到插件直连通道。',
+  // Says only what the switch controls. Turning the bridge off does NOT clear a
+  // previously enabled official-page relay, so promising "direct" here would be
+  // wrong on that install.
+  'desktop.off': '已关闭桌面桥接。若之前开过官方页面中继，对话仍会走中继；需要直连请再用 --relay off。',
   'desktop.unavailable': '未找到豆包工作 / 豆包桌面客户端。请安装客户端，或设置 DSH_DOUBAO_DESKTOP_APP 指向可执行文件。',
   'desktop.appPath': '客户端：{path}',
   'desktop.envOff': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=0 正在强制关闭，此开关不会生效。',
@@ -492,7 +495,7 @@ export const en: Record<DoubaoCardKey, string> = {
   'desktop.enabled': 'On',
   'desktop.disabled': 'Off',
   'desktop.on': 'On: chat and image generation are sent by the Doubao desktop client.',
-  'desktop.off': 'Off: chat is back on the plugin’s direct channel.',
+  'desktop.off': 'Desktop bridge off. If the official-page relay was enabled earlier, chat still uses it; run --relay off for direct.',
   'desktop.unavailable': 'No Doubao Work / Doubao desktop app was found. Install it, or point DSH_DOUBAO_DESKTOP_APP at the executable.',
   'desktop.appPath': 'Client: {path}',
   'desktop.envOff': 'DSH_DOUBAO_DESKTOP_BRIDGE=0 in the host environment forces this off, so the switch cannot take effect.',

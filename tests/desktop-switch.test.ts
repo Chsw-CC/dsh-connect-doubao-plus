@@ -8,7 +8,7 @@
  * request time, so a 200 there would be a lie.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -148,17 +148,27 @@ describe('desktop bridge switch route', () => {
   })
 
   it('refuses instead of writing a value the environment would ignore', async () => {
+    const configPath = join(home, '.dsh', 'doubao-desktop-bridge.json')
     process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
     const blocked = await toggle(true)
     expect(blocked.status).toBe(409)
     expect(String((await blocked.json() as { error?: string }).error)).toContain('DSH_DOUBAO_DESKTOP_BRIDGE=0')
-    // Nothing was written: the file must not claim "on" while requests go direct.
+    // Assert the FILE, not the env-derived reader: `desktopBridgeEnabled()`
+    // returns the override regardless of what was written, so it cannot prove
+    // nothing landed. A route that called `setEnabled` before returning 409
+    // would still pass that check.
+    expect(existsSync(configPath)).toBe(false)
     expect(desktopBridgeEnabled()).toBe(false)
     expect(changed).toEqual([])
 
+    // Pre-seed a known value: the second refusal must leave the file byte-for-byte
+    // as it was, which also catches a write-then-rollback.
+    setDesktopBridgeEnabled(true)
+    const before = readFileSync(configPath, 'utf8')
     process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '1'
     const alsoBlocked = await toggle(false)
     expect(alsoBlocked.status).toBe(409)
+    expect(readFileSync(configPath, 'utf8')).toBe(before)
     expect(desktopBridgeEnabled()).toBe(true)
     expect(changed).toEqual([])
   })
