@@ -96,6 +96,7 @@ import {
 import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayAvailable, browserRelayEnabled } from './doubao-browser-relay.ts'
+import { desktopBridgeEnabled } from './doubao-desktop.ts'
 import {
   IMAGE_UPLOAD_UNAVAILABLE,
   lastUserImages,
@@ -1214,8 +1215,13 @@ function createTurnStopper(): {
       return
     }
 
-    const resolved = resolveCredentials()
-    const roster = turnAccountRoster(() => resolved)
+    const desktopBridge = desktopBridgeEnabled()
+    const resolved: DoubaoCredentials = desktopBridge
+      ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
+      : resolveCredentials()
+    const roster: AccountCandidate[] = desktopBridge
+      ? [{ id: 'desktop', label: '豆包桌面客户端', credentials: resolved }]
+      : turnAccountRoster(() => resolved)
     if (roster.length === 0) {
       writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
       return
@@ -1240,7 +1246,9 @@ function createTurnStopper(): {
     }
 
     const accountSwitching = autoSwitchEnabled() && roster.length > 1
-    const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
+    const { picked, quota } = desktopBridge
+      ? { picked: roster[0]!, quota: undefined }
+      : await pickTurnAccount(roster, accountSwitching)
     if (res.destroyed) return
     if (quota?.exhausted === true) {
       writeOpenAIError(res, 429, 'quota_exhausted',
@@ -1956,8 +1964,13 @@ function createTurnStopper(): {
         return
       }
 
-      const resolved = resolveCredentials()
-      const roster = turnAccountRoster(() => resolved)
+      const desktopBridge = desktopBridgeEnabled()
+      const resolved: DoubaoCredentials = desktopBridge
+        ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
+        : resolveCredentials()
+      const roster: AccountCandidate[] = desktopBridge
+        ? [{ id: 'desktop', label: '豆包桌面客户端', credentials: resolved }]
+        : turnAccountRoster(() => resolved)
       if (roster.length === 0) {
         writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
         return
@@ -1972,18 +1985,21 @@ function createTurnStopper(): {
       const imageModel = isImageModel(parsed.model)
       const sessionKey = sessionKeyOf(parsed.messages)
       // A repeated opening, an image request or a browser relay is a fresh turn.
-      const canResume = !imageModel && !browserRelayEnabled()
+      if (desktopBridge) sessions.forget(sessionKey)
+      const canResume = !imageModel && !browserRelayEnabled() && !desktopBridge
       const binding = canResume
         ? sessions.get(sessionKey, Date.now(), parsed.messages)
         : undefined
       const known = isContinuation(parsed.messages, binding) ? binding : undefined
-      const accountSwitching = autoSwitchEnabled() && roster.length > 1
+      const accountSwitching = !desktopBridge && autoSwitchEnabled() && roster.length > 1
       const owner = accountSwitching ? known?.accountId : undefined
       const preferred = owner === undefined ? undefined : roster.find(entry => entry.id === owner)
       const turnRoster = preferred && preferred !== roster[0]
         ? [preferred, ...roster.filter(entry => entry !== preferred)]
         : roster
-      const { picked, quota } = await pickTurnAccount(turnRoster, accountSwitching, preferred?.id)
+      const { picked, quota } = desktopBridge
+        ? { picked: roster[0]!, quota: undefined }
+        : await pickTurnAccount(turnRoster, accountSwitching, preferred?.id)
       if (res.destroyed) return
       const credentials = picked.credentials
       const selectedOptions = requestOptions(parsed)
@@ -2083,6 +2099,10 @@ function createTurnStopper(): {
       // a disconnected client leaves the official page uploading for minutes.
       const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
       const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
+      if (desktopBridge && turnImages.length > 0) {
+        writeOpenAIError(res, 400, 'invalid_request', '真实桌面客户端桥接目前只接收文本；要发送图片，请先关闭桌面桥接再重试。')
+        return
+      }
       if (turnImages.length > 0 && !browserRelayAvailable()) {
         writeOpenAIError(res, 400, 'invalid_request', IMAGE_UPLOAD_UNAVAILABLE)
         return

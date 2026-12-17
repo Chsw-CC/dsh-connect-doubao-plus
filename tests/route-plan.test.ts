@@ -30,6 +30,10 @@ describe('pageEligible', () => {
     expect(pageEligible(base)).toBe(false)
   })
 
+  it('keeps desktop opt-in out of the browser relay', () => {
+    expect(pageEligible({ ...base, pageEnabled: true, desktopEnabled: true })).toBe(false)
+  })
+
   it('lets a forced page override the toggle', () => {
     expect(pageEligible({ ...base, forcedPage: true })).toBe(true)
   })
@@ -61,6 +65,10 @@ describe('primaryEgress', () => {
 
   it('reports the direct path otherwise', () => {
     expect(primaryEgress(base)).toBe('direct')
+  })
+
+  it('reports desktop when the real-client bridge is enabled', () => {
+    expect(primaryEgress({ ...base, pageEnabled: true, desktopEnabled: true })).toBe('desktop')
   })
 })
 
@@ -105,5 +113,11 @@ describe('planAttempts', () => {
     const plan = planAttempts(facts, { ...clean, taskRuntimeMissing: true, riskChallenge: true })
     expect(plan[0]?.reason).toBe('task-fallback')
     expect(plan.some((attempt) => attempt.egress === 'page')).toBe(false)
+  })
+
+  it('never falls back from an opt-in desktop turn to direct or page', () => {
+    const facts = { ...base, pageEnabled: true, desktopEnabled: true }
+    expect(planAttempts(facts, { ...clean, taskRuntimeMissing: true })).toEqual([])
+    expect(planAttempts(facts, { ...clean, riskChallenge: true })).toEqual([])
   })
 })

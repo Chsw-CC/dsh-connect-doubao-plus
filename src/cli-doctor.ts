@@ -40,6 +40,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { browserRelayAvailable, openOfficialChat } from './doubao-browser-relay.ts'
+import {
+  desktopBridgeStatus,
+  openDesktopWindow,
+  setDesktopBridgeEnabled,
+} from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
@@ -405,11 +410,21 @@ async function runCli(): Promise<void> {
   const relayFlag = process.argv.indexOf('--relay')
   if (relayFlag !== -1) {
     const mode = process.argv[relayFlag + 1]
-    if (mode !== 'on' && mode !== 'off') {
-      process.stdout.write('用法：dsh-connect-doubao-doctor --relay on|off\n')
+    if (mode !== 'on' && mode !== 'off' && mode !== 'desktop') {
+      process.stdout.write('用法：dsh-connect-doubao-doctor --relay on|off|desktop\n')
       process.exitCode = 2
       return
     }
+    if (mode === 'desktop') {
+      const path = setDesktopBridgeEnabled(true)
+      writeRelayEnabled(false)
+      const status = desktopBridgeStatus()
+      process.stdout.write(status.available
+        ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-doctor --desktop-login 在专属窗口完成一次登录。\n`
+        : `已写入 ${path}，但还没找到豆包工作 / 豆包桌面客户端。请安装客户端或设置 DSH_DOUBAO_DESKTOP_APP；在此之前请求会明确报错，不会偷偷回退直连。\n`)
+      return
+    }
+    setDesktopBridgeEnabled(false)
     writeRelayEnabled(mode === 'on')
     if (mode === 'on' && !browserRelayAvailable()) {
       process.stdout.write(
@@ -421,6 +436,24 @@ async function runCli(): Promise<void> {
     process.stdout.write(mode === 'on'
       ? '已开启：对话请求改由官方页面发出（任务模式与生图仍走插件自己的通道）。\n'
       : '已关闭：对话请求回到插件直连通道。\n')
+    return
+  }
+  if (process.argv.includes('--desktop-login')) {
+    let opened: Awaited<ReturnType<typeof openDesktopWindow>>
+    try {
+      opened = await openDesktopWindow()
+    } catch (error) {
+      process.stderr.write(`打开真实桌面客户端失败：${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = 1
+      return
+    }
+    process.stdout.write(
+      `已打开真实桌面客户端窗口：${opened.appPath}\n`
+      + (opened.signedIn
+        ? `已登录${opened.name === '' ? '' : `：${opened.name}`}。桌面桥接会复用这个专属窗口，不读取你日常的客户端 profile。\n`
+        : '窗口尚未登录。请在这个独立窗口完成一次豆包登录；登录后回到 DSH 发消息即可，不需要重新扫码。\n')
+      + `窗口：${opened.url}\n`,
+    )
     return
   }
   if (process.argv.includes('--fingerprint')) {

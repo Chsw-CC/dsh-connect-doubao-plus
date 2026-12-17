@@ -49,6 +49,13 @@ import {
   browserRelayChat,
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
+import {
+  DesktopBridgeError,
+  desktopBridgeEnabled,
+  desktopChat,
+  desktopDraw,
+  type DesktopRead,
+} from './doubao-desktop.ts'
 import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
@@ -1683,6 +1690,12 @@ async function streamOnce(
     credentials?: DoubaoCredentials
   } = {},
 ): Promise<DoubaoChatResult> {
+  // Opt-in real desktop client: it owns its login and network identity, so the
+  // Plus QR cookie jar is neither needed nor sent. `forceRelay` is reserved for
+  // the official-browser rescue and never routes into the desktop UI.
+  if (desktopBridgeEnabled() && options.forceRelay !== true) {
+    return runDesktopAttempt(prompt, options)
+  }
   const credentials = options.credentials ?? loadDoubaoCredentials()
   if (!credentials.ok) {
     throw new DoubaoUpstreamError(
@@ -2255,6 +2268,65 @@ async function runNodeCall<T>(
  * is retried ONCE as plain chat — and only when the failed attempt emitted no
  * text, so a fallback can never duplicate a partially streamed answer.
  */
+async function runDesktopAttempt(
+  prompt: string,
+  options: ChatRequestOptions & { signal?: AbortSignal; callbacks?: StreamCallbacks },
+): Promise<DoubaoChatResult> {
+  try {
+    if (options.skill === 'imageGen') {
+      const drawn = await desktopDraw(prompt, options.signal === undefined ? {} : { signal: options.signal })
+      return {
+        text: drawn.text,
+        thinking: false,
+        images: drawn.images,
+      }
+    }
+    let lastText = ''
+    let lastReasoning = ''
+    const emit = (read: DesktopRead): void => {
+      if (read.reasoning.startsWith(lastReasoning) && read.reasoning.length > lastReasoning.length) {
+        const delta = read.reasoning.slice(lastReasoning.length)
+        lastReasoning = read.reasoning
+        if (delta !== '') options.callbacks?.onThinking?.(delta)
+      }
+      if (read.text.startsWith(lastText) && read.text.length > lastText.length) {
+        const delta = read.text.slice(lastText.length)
+        lastText = read.text
+        if (delta !== '') options.callbacks?.onText?.(delta, 'chunk')
+      }
+    }
+    const label = findDoubaoModel(options.modelKey).name
+    const read = await desktopChat(prompt, {
+      model: label,
+      ...(options.reasoningLevel === undefined ? {} : { effort: options.reasoningLevel }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      onUpdate: emit,
+    })
+    emit(read)
+    return {
+      text: read.text,
+      ...(read.reasoning === '' ? {} : { reasoningText: read.reasoning }),
+      thinking: read.reasoning !== '',
+      images: read.images.map(url => ({ url })),
+      ...(read.id === '' ? {} : { messageId: read.id }),
+    }
+  } catch (error) {
+    if (error instanceof DesktopBridgeError) {
+      const kind: DoubaoErrorKind = error.code === 'desktop_timeout'
+          ? 'network'
+          : error.code === 'desktop_quota' || error.code === 'desktop_paused'
+            ? 'quota_exhausted'
+            : 'upstream'
+      throw new DoubaoUpstreamError(error.message, undefined, false, {
+        ...(error.status === undefined ? {} : { httpStatus: error.status }),
+        ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
+        kind,
+      })
+    }
+    throw error
+  }
+}
+
 export async function streamChat(
   prompt: string,
   options: ChatRequestOptions & {
@@ -2303,6 +2375,7 @@ export async function streamChat(
     forcedPage: options.forceRelay === true,
     pageEnabled: browserRelayEnabled(),
     pageAvailable: browserRelayAvailable(),
+    desktopEnabled: desktopBridgeEnabled(),
   }
 
   /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */
@@ -2318,7 +2391,7 @@ export async function streamChat(
       })
     // The page path drives a real browser, so it must run outside the Node
     // request scope; the direct path stays inside it.
-    return forceRelay ? execute() : runNodeCall(execute, options.signal, options.credentials)
+    return plan.egress === 'direct' ? runNodeCall(execute, options.signal, options.credentials) : execute()
   }
 
   /** A failure another egress could plausibly fix, as the planner sees it. */

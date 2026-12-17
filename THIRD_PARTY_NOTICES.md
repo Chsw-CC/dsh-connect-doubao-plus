@@ -46,7 +46,11 @@ SOFTWARE.
   matcher and the Beijing recovery-time calculation, adapted from
   `spentNotice` / `maySpend` in `doubao.mjs`) and the request-identity capture
   rules in `src/doubao-auth-browser.ts` (complete query with `runtime_version`,
-  device id, and low-entropy Chromium client hints, as in `SESSION` / `own`).
+  device id, and low-entropy Chromium client hints, as in `SESSION` / `own`),
+  and `src/doubao-desktop.ts` (the optional real desktop-client bridge: app and
+  dedicated-profile startup, page-side task/mode/model/effort controls, and
+  reply-block reading adapted from `cdp.mjs` and `doubao.mjs`; check-in, quota
+  replay and model discovery are not included).
 
 ```
 MIT License
