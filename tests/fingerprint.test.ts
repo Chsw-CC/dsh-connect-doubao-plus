@@ -15,15 +15,20 @@ import {
   sanitizeFingerprintQuery,
   writeBrowserFingerprint,
 } from '../src/doubao-auth-browser.ts'
+import type { DoubaoCredentials } from '../src/doubao-auth.ts'
+import { buildHeaders } from '../src/doubao-upstream.ts'
 
 const APP_URL = 'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
   + '?aid=497858&device_id=7123456789&device_platform=web&client_platform=web'
-  + '&web_id=7654321&fp=verify_7123456789&runtime=web&version_code=20800'
+  + '&web_id=7654321&fp=verify_7123456789&runtime=web&runtime_version=3.47.4&version_code=20800'
 
 const HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/147.0.0.0 Safari/537.36',
   Referer: 'https://www.doubao.com/chat/123',
   'sec-ch-ua': '"Chromium";v="147", "Not.A/Brand";v="8"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+  'accept-language': 'zh-CN,zh;q=0.9',
 }
 
 describe('browser fingerprint', () => {
@@ -40,6 +45,9 @@ describe('browser fingerprint', () => {
     expect(fingerprint!.userAgent).toContain('Chrome/147')
     expect(fingerprint!.referer).toBe('https://www.doubao.com/chat/123')
     expect(fingerprint!.secChUa).toContain('Chromium')
+    expect(fingerprint!.secChUaMobile).toBe('?0')
+    expect(fingerprint!.secChUaPlatform).toBe('"Windows"')
+    expect(fingerprint!.acceptLanguage).toBe('zh-CN,zh;q=0.9')
     expect(fingerprint!.query.aid).toBe('497858')
     expect(fingerprint!.query.device_platform).toBe('web')
     expect(JSON.stringify(fingerprint)).not.toContain('SECRET')
@@ -50,6 +58,8 @@ describe('browser fingerprint', () => {
     expect(fingerprintFromRequest('https://mcs.doubao.com/upload?aid=1', HEADERS)).toBeUndefined()
     expect(fingerprintFromRequest('https://www.doubao.com/alice/x?device_id=1', HEADERS)).toBeUndefined()
     expect(fingerprintFromRequest(APP_URL, { Referer: 'https://www.doubao.com/chat/' })).toBeUndefined()
+    expect(fingerprintFromRequest('https://www.doubao.com/passport/account/info/v2/?aid=1&device_id=2', HEADERS)).toBeUndefined()
+    expect(fingerprintFromRequest('https://www.doubao.com/alice/x?aid=1&runtime_version=3.47.4', HEADERS)).toBeUndefined()
     expect(fingerprintFromRequest('not a url', HEADERS)).toBeUndefined()
   })
 
@@ -85,6 +95,7 @@ describe('browser fingerprint', () => {
       }
       expect(parsed.query?.aid).toBe('497858')
       expect(parsed.userAgent).toContain('Chrome/147')
+      expect(readBrowserFingerprint()?.secChUaPlatform).toBe('"Windows"')
     })
 
     it('reads back a usable identity and refuses a malformed one', () => {
@@ -93,6 +104,24 @@ describe('browser fingerprint', () => {
 
       writeFileSync(join(home, '.dsh', 'doubao-browser-fingerprint.json'), '{"userAgent":"x"}', 'utf8')
       expect(readBrowserFingerprint()).toBeUndefined()
+    })
+
+    it('uses a recaptured identity immediately without restarting the host', () => {
+      const credentials = { header: 'sessionid=test' } as DoubaoCredentials
+      const first = fingerprintFromRequest(APP_URL, HEADERS)!
+      writeBrowserFingerprint(first)
+
+      // Default (no explicit profile) is the path used by real requests.
+      expect(buildHeaders(credentials)['User-Agent']).toContain('Chrome/147')
+      writeBrowserFingerprint({
+        ...first,
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0 Safari/537.36',
+        secChUa: '"Chromium";v="158"',
+        secChUaPlatform: '"macOS"',
+      })
+      const refreshed = buildHeaders(credentials)
+      expect(refreshed['User-Agent']).toContain('Chrome/158')
+      expect(refreshed['sec-ch-ua-platform']).toBe('"macOS"')
     })
   })
 })

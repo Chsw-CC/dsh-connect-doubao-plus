@@ -61,12 +61,14 @@ import {
   isInvalidParamFailure,
   isProjectRejectedFailure,
   isRetryableFailure,
+  quotaNoticeFailure,
   type ChatRequestOptions,
   type DoubaoErrorKind,
   type ProjectBinding,
   type DoubaoImageAttachment,
 } from './doubao-upstream.ts'
 import { fetchQuota, findWindow, millisUntilReset, peekQuota, remainingTotal, type DoubaoQuota } from './doubao-quota.ts'
+import { mayBeSpentNotice } from './doubao-quota-notice.ts'
 import {
   accountCandidates,
   activeAccountId,
@@ -94,6 +96,7 @@ import {
 import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-discovery.ts'
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayAvailable, browserRelayEnabled } from './doubao-browser-relay.ts'
+import { desktopBridgeEnabled } from './doubao-desktop.ts'
 import {
   IMAGE_UPLOAD_UNAVAILABLE,
   lastUserImages,
@@ -1075,7 +1078,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       ? classifyDoubaoFailure(error)
       : 'network'
     const message = (error as Error)?.message ?? 'Doubao upstream failed'
-    const status = KIND_STATUS[kind]
+    // A desktop-bridge failure describes the CLIENT (400 oversized prompt, 401
+    // signed-out window, 504 stalled UI). Collapsing it into the kind's generic
+    // status would tell a caller "502 upstream" for a request it can fix itself.
+    const status = error instanceof DoubaoUpstreamError && error.desktop && error.httpStatus !== undefined
+      ? error.httpStatus
+      : KIND_STATUS[kind]
     // The retry flag is decided by the failure, not by its class: a transport
     // error before any byte is worth retrying, while an HTTP 400 or a truncated
     // stream is not. Only genuinely transient failures may carry a retryable
@@ -1212,8 +1220,13 @@ function createTurnStopper(): {
       return
     }
 
-    const resolved = resolveCredentials()
-    const roster = turnAccountRoster(() => resolved)
+    const desktopBridge = desktopBridgeEnabled()
+    const resolved: DoubaoCredentials = desktopBridge
+      ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
+      : resolveCredentials()
+    const roster: AccountCandidate[] = desktopBridge
+      ? [{ id: 'desktop', label: '豆包桌面客户端', credentials: resolved }]
+      : turnAccountRoster(() => resolved)
     if (roster.length === 0) {
       writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
       return
@@ -1238,7 +1251,9 @@ function createTurnStopper(): {
     }
 
     const accountSwitching = autoSwitchEnabled() && roster.length > 1
-    const { picked, quota } = await pickTurnAccount(roster, accountSwitching)
+    const { picked, quota } = desktopBridge
+      ? { picked: roster[0]!, quota: undefined }
+      : await pickTurnAccount(roster, accountSwitching)
     if (res.destroyed) return
     if (quota?.exhausted === true) {
       writeOpenAIError(res, 429, 'quota_exhausted',
@@ -1296,6 +1311,8 @@ function createTurnStopper(): {
                 onTurnIds: (ids) => stopper.onTurnIds(ids, accountState.credentials),
               },
             })
+            const noticeFailure = result.images.length === 0 ? quotaNoticeFailure(result.text) : undefined
+            if (noticeFailure !== undefined) throw noticeFailure
             break
           } catch (error) {
             signal.throwIfAborted()
@@ -1432,6 +1449,8 @@ function createTurnStopper(): {
     let visibleContentSent = false
     /** Any byte from upstream (reasoning included) — a switch after this is unsafe. */
     let sawUpstreamOutput = false
+    /** Reasoning was forwarded to the client and cannot be taken back. */
+    let sawVisibleReasoning = false
 
     const sendRaw = (payload: unknown): void => {
       sink.write(`data: ${JSON.stringify(payload)}\n\n`)
@@ -1471,6 +1490,9 @@ function createTurnStopper(): {
     let pendingText = ''
     /** A fence opener has been seen: the rest belongs to the parser, not the client. */
     let fenceStarted = false
+    /** Leading prose is held only while it could become the spent-allowance notice. */
+    let quotaNoticeOpen = false
+    let quotaNoticePending = ''
     /**
      * `SSE_ACK` has answered, i.e. the thread accepted this turn.
      *
@@ -1506,16 +1528,14 @@ function createTurnStopper(): {
       if (!fenceStarted) pendingText = released.rest
     }
 
-    /** Feed one upstream piece into the live path of an emulated turn. */
-    const acceptEmulatedText = (delta: string, source: 'notify' | 'chunk' | undefined): void => {
-      if (source === 'notify') notifyRaw += delta
-      else chunkRaw += delta
-      const raw = assembleReplyText(notifyRaw, chunkRaw)
-      // Only text that EXTENDS what we already hold is new. A cumulative replay
-      // rewrites the opening and adds nothing the client has not seen.
-      const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
-      liveRaw = raw
-      if (fresh === '' || fenceStarted) return
+    /** Feed a verified non-notice piece into plain prose or the fenced-emulation buffer. */
+    const acceptText = (fresh: string): void => {
+      if (fresh === '') return
+      if (!emulate) {
+        emitContent(fresh)
+        return
+      }
+      if (fenceStarted) return
       pendingText += fresh
       if (turnAccepted) {
         flushEmulatedText()
@@ -1524,6 +1544,33 @@ function createTurnStopper(): {
         // streamed as prose, but send nothing yet.
         fenceStarted = releaseText(pendingText).fenced
       }
+    }
+    /**
+     * Hold leading prose only while it could still be the spent-allowance
+     * notice (the same measured shape as doubao-work's maySpend). A real answer
+     * is released as soon as it diverges; the whole-reply check after `chat`
+     * decides whether the account should rest instead of returning the notice.
+     */
+    const acceptGuardedText = (fresh: string): void => {
+      if (fresh === '') return
+      if (quotaNoticeOpen) {
+        acceptText(fresh)
+        return
+      }
+      quotaNoticePending += fresh
+      if (!mayBeSpentNotice(quotaNoticePending)) {
+        quotaNoticeOpen = true
+        const released = quotaNoticePending
+        quotaNoticePending = ''
+        acceptText(released)
+      }
+    }
+    const flushGuardedText = (): void => {
+      if (quotaNoticeOpen) return
+      quotaNoticeOpen = true
+      const held = quotaNoticePending
+      quotaNoticePending = ''
+      acceptText(held)
     }
 
     // Turn identity published by SSE_ACK via callbacks.onTurnIds. The local
@@ -1544,6 +1591,7 @@ function createTurnStopper(): {
         lifecycle.onActivity()
         if (delta !== '') {
           sawUpstreamOutput = true
+          sawVisibleReasoning = true
           markFirstToken()
         }
         // Deliberately does NOT set `visibleContentSent`: reasoning may be re-sent
@@ -1554,18 +1602,30 @@ function createTurnStopper(): {
       onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
         if (delta !== '') sawUpstreamOutput = true
-        if (emulate) {
-          acceptEmulatedText(delta, source)
-          return
-        }
         if (delta === '') return
-        emitContent(delta)
+        // Reconstruct the same cumulative/chunk shape consumeStream assembles
+        // at the end, so the live guard sees complete reply text and no repeat.
+        if (source === 'notify') notifyRaw += delta
+        else chunkRaw += delta
+        const raw = assembleReplyText(notifyRaw, chunkRaw)
+        const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
+        liveRaw = raw
+        acceptGuardedText(fresh)
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         stopper.onTurnIds(ids, accounting.credentials)
         // The thread accepted the turn: prose held for the 710020202 fallback
         // can go out now.
         if (!turnAccepted && (ids.conversationId !== undefined || ids.questionId !== undefined)) {
+          turnAccepted = true
+          flushEmulatedText()
+        }
+      },
+      // The desktop bridge has no thread id, so it reports acceptance itself.
+      // Without this an emulated desktop turn held its prose until the task
+      // finished, even though the text was already rendered and safe to stream.
+      onAccepted: () => {
+        if (!turnAccepted) {
           turnAccepted = true
           flushEmulatedText()
         }
@@ -1584,13 +1644,31 @@ function createTurnStopper(): {
           callbacks,
           credentials: accounting.credentials,
         })
+        const noticeFailure = quotaNoticeFailure(result.text)
+        if (noticeFailure !== undefined) throw noticeFailure
+        // A short ordinary reply that happened to share the notice's opening
+        // (for example a question about the wording) was held by the guard;
+        // the whole-reply verdict above says it is prose, so release it now.
+        flushGuardedText()
         break
       } catch (error) {
         // Account failover is checked FIRST and only while the upstream has
         // produced nothing: once reasoning or prose went out, re-issuing the
         // same turn on another account would duplicate it in the client.
         lifecycle.signal.throwIfAborted()
-        if (switchAccountForRetry(accounting, error, attempt, { started: turnAccepted, output: sawUpstreamOutput })) {
+        const failureKind = error instanceof DoubaoUpstreamError ? classifyDoubaoFailure(error) : undefined
+        // A spent-allowance notice is held before reaching the client, so it
+        // leaves nothing duplicated if a healthy pool member serves the turn.
+        // Reasoning or real prose would still block failover as before.
+        //
+        // The ACK alone is not "started" for THIS case: the notice arrives as a
+        // finished reply (SSE_ACK → notice → SSE_REPLY_END), and the notice was
+        // held, so the thread is done and nothing the user can see exists yet.
+        const heldQuotaNotice = failureKind === 'quota_exhausted' && !visibleContentSent && !sawVisibleReasoning
+        if (switchAccountForRetry(accounting, error, attempt, {
+          started: turnAccepted && !heldQuotaNotice,
+          output: sawUpstreamOutput && !heldQuotaNotice,
+        })) {
           // The thread belongs to the account that just failed. Resending its id
           // would either be rejected or continue a stranger's conversation, so
           // this attempt starts fresh from the full transcript.
@@ -1598,6 +1676,20 @@ function createTurnStopper(): {
           attemptPrompt = freshTurnFor(parsed, accounting.emulatedContractText)
           accounting.isContinuationTurn = false
           accounting.cachedPrefixMessages = 0
+          // The next account starts a new reply: drop the held prefix and all
+          // per-stream accumulation from the attempt that just failed.
+          notifyRaw = ''
+          chunkRaw = ''
+          liveRaw = ''
+          quotaNoticeOpen = false
+          quotaNoticePending = ''
+          sawUpstreamOutput = false
+          sawVisibleReasoning = false
+          // The new account opens its own thread: the old ACK and stopper state
+          // describe a turn that no longer exists, and leaving them set would
+          // suppress this account's own acceptance flush and stop request.
+          turnAccepted = false
+          stopper.reset()
           continue
         }
         // Nothing visible has gone out, so a relabel is still safe: an oversized
@@ -1636,6 +1728,8 @@ function createTurnStopper(): {
             callbacks,
             credentials: accounting.credentials,
           })
+          const retryNotice = quotaNoticeFailure(result.text)
+          if (retryNotice !== undefined) throw retryNotice
         } catch (retryError) {
           throw isInvalidParamFailure(retryError) ? overflowIfOversized(retryError, prompt) : retryError
         }
@@ -1893,8 +1987,13 @@ function createTurnStopper(): {
         return
       }
 
-      const resolved = resolveCredentials()
-      const roster = turnAccountRoster(() => resolved)
+      const desktopBridge = desktopBridgeEnabled()
+      const resolved: DoubaoCredentials = desktopBridge
+        ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
+        : resolveCredentials()
+      const roster: AccountCandidate[] = desktopBridge
+        ? [{ id: 'desktop', label: '豆包桌面客户端', credentials: resolved }]
+        : turnAccountRoster(() => resolved)
       if (roster.length === 0) {
         writeOpenAIError(res, 401, 'session_dead', resolved.reason ?? 'Doubao is not signed in')
         return
@@ -1909,18 +2008,21 @@ function createTurnStopper(): {
       const imageModel = isImageModel(parsed.model)
       const sessionKey = sessionKeyOf(parsed.messages)
       // A repeated opening, an image request or a browser relay is a fresh turn.
-      const canResume = !imageModel && !browserRelayEnabled()
+      if (desktopBridge) sessions.forget(sessionKey)
+      const canResume = !imageModel && !browserRelayEnabled() && !desktopBridge
       const binding = canResume
         ? sessions.get(sessionKey, Date.now(), parsed.messages)
         : undefined
       const known = isContinuation(parsed.messages, binding) ? binding : undefined
-      const accountSwitching = autoSwitchEnabled() && roster.length > 1
+      const accountSwitching = !desktopBridge && autoSwitchEnabled() && roster.length > 1
       const owner = accountSwitching ? known?.accountId : undefined
       const preferred = owner === undefined ? undefined : roster.find(entry => entry.id === owner)
       const turnRoster = preferred && preferred !== roster[0]
         ? [preferred, ...roster.filter(entry => entry !== preferred)]
         : roster
-      const { picked, quota } = await pickTurnAccount(turnRoster, accountSwitching, preferred?.id)
+      const { picked, quota } = desktopBridge
+        ? { picked: roster[0]!, quota: undefined }
+        : await pickTurnAccount(turnRoster, accountSwitching, preferred?.id)
       if (res.destroyed) return
       const credentials = picked.credentials
       const selectedOptions = requestOptions(parsed)
@@ -2020,6 +2122,10 @@ function createTurnStopper(): {
       // a disconnected client leaves the official page uploading for minutes.
       const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
       const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
+      if (desktopBridge && turnImages.length > 0) {
+        writeOpenAIError(res, 400, 'invalid_request', '真实桌面客户端桥接目前只接收文本；要发送图片，请先关闭桌面桥接再重试。')
+        return
+      }
       if (turnImages.length > 0 && !browserRelayAvailable()) {
         writeOpenAIError(res, 400, 'invalid_request', IMAGE_UPLOAD_UNAVAILABLE)
         return
@@ -2122,6 +2228,8 @@ function createTurnStopper(): {
                 credentials: accountState.credentials,
                 callbacks: turnCallbacks,
               })
+              const noticeFailure = quotaNoticeFailure(result.text)
+              if (noticeFailure !== undefined) throw noticeFailure
               break
             } catch (error) {
               signal.throwIfAborted()
@@ -2154,6 +2262,8 @@ function createTurnStopper(): {
                 credentials: accountState.credentials,
                 callbacks: turnCallbacks,
               })
+              const retryNotice = quotaNoticeFailure(result.text)
+              if (retryNotice !== undefined) throw retryNotice
               break
             }
           }

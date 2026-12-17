@@ -20,7 +20,7 @@
  */
 
 /** The channel one attempt uses. */
-export type Egress = 'direct' | 'page'
+export type Egress = 'direct' | 'page' | 'desktop'
 
 /** Request facts the decision depends on — nothing else is consulted. */
 export interface RouteFacts {
@@ -44,6 +44,12 @@ export interface RouteFacts {
   pageEnabled: boolean
   /** Whether a browser can actually serve a turn right now. */
   pageAvailable: boolean
+  /**
+   * Opt-in real desktop-client bridge. It owns the whole turn: no cookie
+   * replay, no browser composer fallback, no direct rescue. A desktop UI error
+   * must be shown as such rather than silently sending the prompt direct.
+   */
+  desktopEnabled?: boolean | undefined
 }
 
 /** One attempt in the ordered plan for a turn. */
@@ -64,6 +70,7 @@ export interface PlannedAttempt {
  * refused while the same account answered normally through the page.
  */
 export function pageEligible(facts: RouteFacts): boolean {
+  if (facts.desktopEnabled === true) return false
   if (facts.taskMode) return false
   if (facts.skill !== undefined) return false
   if (facts.modelKey === IMAGE_MODEL_ID) return false
@@ -89,6 +96,7 @@ import { DOUBAO_IMAGE_MODEL_ID as IMAGE_MODEL_ID } from './doubao-catalog.ts'
  * reports when describing where a turn went.
  */
 export function primaryEgress(facts: RouteFacts): Egress {
+  if (facts.desktopEnabled === true) return 'desktop'
   return pageEligible(facts) ? 'page' : 'direct'
 }
 
@@ -132,7 +140,7 @@ export function planAttempts(
   // A task turn that never reached its runtime may retry as plain chat only
   // while the client is still blank. Once prose OR reasoning escaped, a replay
   // would show two attempts at the same turn; a clean error is the safer result.
-  if (facts.taskMode && failure.taskRuntimeMissing) {
+  if (facts.taskMode && failure.taskRuntimeMissing && facts.desktopEnabled !== true) {
     attempts.push({ egress: 'direct', dropsTaskMode: true, reason: 'task-fallback' })
   }
 

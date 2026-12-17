@@ -19,10 +19,11 @@
  * line, so a generic `data:`-only SSE parser silently drops everything.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
 import { homeDir } from './doubao-profile.ts'
+import { quotaNoticeBackoffMs, spentNotice } from './doubao-quota-notice.ts'
 import {
   pageEligible,
   planAttempts,
@@ -48,6 +49,13 @@ import {
   browserRelayChat,
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
+import {
+  DesktopBridgeError,
+  desktopBridgeEnabled,
+  desktopChat,
+  desktopDraw,
+  type DesktopRead,
+} from './doubao-desktop.ts'
 import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
@@ -77,6 +85,7 @@ import {
 
 import { taskWorkspaceOperationsToDshCalls } from './doubao-tools.ts'
 import type { EmulatedToolCall, InboundTool } from './doubao-tools.ts'
+import { peekModels } from './doubao-discovery.ts'
 
 export const CHAT_ENDPOINT = 'https://www.doubao.com/chat/completion'
 export const QUOTA_ENDPOINT =
@@ -149,23 +158,30 @@ export interface DoubaoBrowserFingerprint {
   userAgent?: string
   referer?: string
   secChUa?: string
+  secChUaMobile?: string
+  secChUaPlatform?: string
+  acceptLanguage?: string
   query?: Record<string, string>
 }
 
-let cachedBrowserFingerprint: DoubaoBrowserFingerprint | null | undefined
 /** Warn at most once per process about a missing web identity. */
 let warnedMissingFingerprint = false
 
 function browserFingerprint(): DoubaoBrowserFingerprint | null {
-  if (cachedBrowserFingerprint !== undefined) return cachedBrowserFingerprint
+  // Read per request, like doubao-work reads its kept session file. A host
+  // process can outlive many re-logins; an old/null cached identity would keep
+  // presenting the previous browser (or the desktop fallback) after the user
+  // ran `doctor --fingerprint` and proved a newer one.
   try {
     const path = join(homeDir(), '.dsh', 'doubao-browser-fingerprint.json')
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as DoubaoBrowserFingerprint
-    cachedBrowserFingerprint = parsed && typeof parsed === 'object' ? parsed : null
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    if (parsed.query === null || typeof parsed.query !== 'object' || Array.isArray(parsed.query)) return null
+    if (typeof parsed.userAgent !== 'string' || typeof parsed.referer !== 'string') return null
+    return parsed
   } catch {
-    cachedBrowserFingerprint = null
+    return null
   }
-  return cachedBrowserFingerprint
 }
 
 function clientParam(name: keyof typeof CLIENT_PARAMS): string {
@@ -175,23 +191,33 @@ function clientParam(name: keyof typeof CLIENT_PARAMS): string {
 /** The default Doubao assistant; content routing means the model is chosen server-side. */
 export const DEFAULT_BOT_ID = '7338286299411103781'
 
+/** Keep the low-entropy client hints aligned with the UA when an old capture
+ *  predates storing them: a macOS browser must not claim to be Windows. */
+function platformForUserAgent(userAgent: string | undefined): string {
+  const ua = userAgent ?? ''
+  if (/Macintosh|Mac OS X/i.test(ua)) return '"macOS"'
+  if (/(Linux|X11)/i.test(ua) && !/Android/i.test(ua)) return '"Linux"'
+  return '"Windows"'
+}
+
 /** Headers that make an external request indistinguishable from the app's. */
 export function buildHeaders(
   credentials: DoubaoCredentials,
   extra: Record<string, string> = {},
   fingerprint: DoubaoBrowserFingerprint | null = browserFingerprint(),
 ): Record<string, string> {
+  const capturedUserAgent = fingerprint?.userAgent
   return {
-    'User-Agent': fingerprint?.userAgent ?? (
+    'User-Agent': capturedUserAgent ?? (
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
       `Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/${DOUBAO_VERSION}`
     ),
     Referer: fingerprint?.referer ?? 'chrome://doubao-chat/',
     accept: '*/*',
-    'accept-language': 'zh-CN,zh;q=0.9',
+    'accept-language': fingerprint?.acceptLanguage ?? 'zh-CN,zh;q=0.9',
     'sec-ch-ua': fingerprint?.secChUa ?? '"Chromium";v="147", "Not.A/Brand";v="8"',
-    'sec-ch-ua-mobile': '?0',
-    'sec-ch-ua-platform': '"Windows"',
+    'sec-ch-ua-mobile': fingerprint?.secChUaMobile ?? '?0',
+    'sec-ch-ua-platform': fingerprint?.secChUaPlatform ?? platformForUserAgent(capturedUserAgent),
     'sec-fetch-dest': 'empty',
     'sec-fetch-mode': 'cors',
     'sec-fetch-site': 'same-origin',
@@ -322,6 +348,16 @@ export interface DoubaoUpstreamErrorMeta {
   local?: boolean
   /** Milliseconds a caller should wait before retrying, when known. */
   retryAfterMs?: number
+  /**
+   * The failure came from the opt-in desktop-client bridge.
+   *
+   * Its statuses (400 for an oversized prompt, 401 for a signed-out window, 504
+   * for a stalled UI) describe the CLIENT, not Doubao's API, so the HTTP
+   * boundary has to keep them instead of collapsing everything into 502. In
+   * particular a signed-out window is not a dead Plus session and must not
+   * revoke the QR login.
+   */
+  desktop?: boolean
 }
 
 export class DoubaoUpstreamError extends Error {
@@ -331,6 +367,7 @@ export class DoubaoUpstreamError extends Error {
   readonly kindHint: DoubaoErrorKind | undefined
   readonly local: boolean
   readonly retryAfterMs: number | undefined
+  readonly desktop: boolean
 
   constructor(
     message: string,
@@ -346,6 +383,7 @@ export class DoubaoUpstreamError extends Error {
     this.kindHint = meta.kind
     this.local = meta.local === true
     this.retryAfterMs = meta.retryAfterMs
+    this.desktop = meta.desktop === true
   }
 }
 
@@ -1327,6 +1365,15 @@ export interface StreamCallbacks {
   onEvent?: (event: string) => void
   /** Turn identity from `SSE_ACK`; feeds the server-side stop request. */
   onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => void
+  /**
+   * The upstream has accepted this turn and will produce output.
+   *
+   * The desktop-client bridge has no thread id to report, so it signals
+   * acceptance here instead. Without it the shim's emulated-turn guard held the
+   * prose until the task finished, because `onTurnIds` — the only other "the
+   * turn is accepted" event — never fired on that egress.
+   */
+  onAccepted?: () => void
 }
 
 /**
@@ -1665,6 +1712,12 @@ async function streamOnce(
     credentials?: DoubaoCredentials
   } = {},
 ): Promise<DoubaoChatResult> {
+  // Opt-in real desktop client: it owns its login and network identity, so the
+  // Plus QR cookie jar is neither needed nor sent. `forceRelay` is reserved for
+  // the official-browser rescue and never routes into the desktop UI.
+  if (desktopBridgeEnabled() && options.forceRelay !== true) {
+    return runDesktopAttempt(prompt, options)
+  }
   const credentials = options.credentials ?? loadDoubaoCredentials()
   if (!credentials.ok) {
     throw new DoubaoUpstreamError(
@@ -1808,6 +1861,11 @@ async function streamOnce(
   }
   if (streamError !== undefined) throw streamError
   if (result === undefined) throw new Error('Doubao stream ended without a result')
+  // An exhausted allowance can arrive as an ordinary text reply. It is a
+  // non-retryable quota failure, not an answer: throwing here (inside the
+  // direct-call boundary) lets the per-account pause and failover see it.
+  const noticeFailure = quotaNoticeFailure(result.text)
+  if (noticeFailure !== undefined) throw noticeFailure
   return taskToolCalls.length > 0 ? { ...result, toolCalls: taskToolCalls } : result
 }
 
@@ -1832,6 +1890,8 @@ const DEFAULT_RISK_COOLDOWN_MS = 60 * 60 * 1000
 const DEFAULT_RISK_RETRY_PAUSE_MS = 3_000
 let riskRetryPauseUntil = 0
 
+type ThrottleKind = 'throttled' | 'quota_exhausted'
+
 interface RiskCircuitState {
   until?: number
   updatedAt?: string
@@ -1843,6 +1903,9 @@ interface RiskCircuitState {
    * hides that from the user and keeps the account on the challenge hot path.
    */
   strikes?: number
+  /** Account-scoped 429 / bare-710022004 pause, persisted across host restarts. */
+  throttleUntil?: number
+  throttleKind?: ThrottleKind
 }
 
 function envDuration(name: string, fallback: number): number {
@@ -1890,7 +1953,8 @@ function readRiskState(): ScopedRiskState | undefined {
       ? 0
       : Math.max(
         riskStateMirror.state.until ?? 0,
-        ...Object.values(riskStateMirror.state.accounts ?? {}).map(entry => entry.until ?? 0),
+        ...Object.values(riskStateMirror.state.accounts ?? {}).map(entry =>
+          Math.max(entry.until ?? 0, entry.throttleUntil ?? 0)),
       )
     // A cached CLOSED circuit is safe to trust for the whole TTL: it can only
     // turn OPEN by a write this process performs (which updates the mirror) or
@@ -1956,9 +2020,22 @@ function riskStateFor(state: ScopedRiskState | undefined, key: string): RiskCirc
   if (state === undefined) return undefined
   const scoped = state.accounts?.[key]
   if (scoped !== undefined) return scoped
-  // Legacy global record: applies to everyone until it is rewritten scoped.
-  if (state.accounts === undefined && typeof state.until === 'number') return state
+  // Legacy global record: applies to every account without its own entry. New
+  // scoped writes keep the legacy top-level fields so one account's throttle
+  // cannot silently release another account still under the old cooldown.
+  if (typeof state.until === 'number') return state
   return undefined
+}
+
+/** Copy only the persisted circuit fields (never a nested legacy record). */
+function riskFieldsOf(entry: RiskCircuitState | undefined): RiskCircuitState {
+  if (entry === undefined) return {}
+  const out: RiskCircuitState = {}
+  if (typeof entry.until === 'number') out.until = entry.until
+  if (typeof entry.strikes === 'number') out.strikes = entry.strikes
+  if (typeof entry.throttleUntil === 'number') out.throttleUntil = entry.throttleUntil
+  if (entry.throttleKind !== undefined) out.throttleKind = entry.throttleKind
+  return out
 }
 
 function remainingRiskCooldown(credentials?: DoubaoCredentials): number {
@@ -1993,23 +2070,33 @@ function openRiskCircuit(error: unknown, credentials?: DoubaoCredentials): numbe
   // counting a strike, so switching the breaker back on starts from rung one.
   if (envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS) <= 0) return undefined
   const key = accountCircuitKey(credentials)
-  const root = (readRiskState() ?? {}) as ScopedRiskState
-  const previous = riskStateFor(root, key)
-  const strikes = Math.max(0, Math.floor(previous?.strikes ?? 0)) + 1
-  const rung = Math.min(strikes, RISK_COOLDOWN_LADDER_MS.length) - 1
-  const cooldownMs = overridden
+  // The strike count comes from a read-modify-write, so two hosts cannot both
+  // open "strike 1" from the same stale snapshot and lose one escalation.
+  let strikes = 1
+  const rung = (count: number): number => Math.min(count, RISK_COOLDOWN_LADDER_MS.length) - 1
+  const cooldownFor = (count: number): number => overridden
     ? envDuration('DSH_DOUBAO_RISK_COOLDOWN_MS', DEFAULT_RISK_COOLDOWN_MS)
-    : RISK_COOLDOWN_LADDER_MS[rung] ?? DEFAULT_RISK_COOLDOWN_MS
-  const until = Date.now() + cooldownMs
+    : RISK_COOLDOWN_LADDER_MS[rung(count)] ?? DEFAULT_RISK_COOLDOWN_MS
   const retryPauseMs = envDuration('DSH_DOUBAO_RISK_RETRY_PAUSE_MS', DEFAULT_RISK_RETRY_PAUSE_MS)
   if (retryPauseMs > 0) riskRetryPauseUntil = Math.max(riskRetryPauseUntil, Date.now() + retryPauseMs)
-  // One account's challenge cooldowns THAT account only. Copying the other
-  // entries also migrates a legacy global record on the first write.
-  const accounts: Record<string, RiskCircuitState> = { ...(root.accounts ?? {}) }
-  accounts[key] = { until, strikes }
-  writeRiskState({ accounts, updatedAt: new Date().toISOString() })
-  process.stderr.write(`[circuit] opened for ${Math.ceil(cooldownMs / 60_000)}m after 710022004 (strike ${String(strikes)})\n`)
-  return cooldownMs
+  let openedMs = cooldownFor(1)
+  try {
+    updateRiskState(state => {
+      const previous = riskStateFor(state, key)
+      strikes = Math.max(0, Math.floor(previous?.strikes ?? 0)) + 1
+      const opened = Date.now() + cooldownFor(strikes)
+      openedMs = cooldownFor(strikes)
+      // One account's challenge cooldowns THAT account only. Copying the other
+      // entries also migrates a legacy global record on the first write.
+      const accounts: Record<string, RiskCircuitState> = { ...(state.accounts ?? {}) }
+      accounts[key] = { ...riskFieldsOf(previous), until: opened, strikes }
+      return { ...state, accounts, updatedAt: new Date().toISOString() }
+    })
+  } catch (error) {
+    process.stderr.write(`[circuit] 熔断记录未能写盘，仅在本进程生效：${(error as Error).message}\n`)
+  }
+  process.stderr.write(`[circuit] opened for ${Math.ceil(openedMs / 60_000)}m after 710022004 (strike ${String(strikes)})\n`)
+  return openedMs
 }
 
 /** Milliseconds left on the local risk cooldown (0 when it is not open). */
@@ -2033,21 +2120,24 @@ export function clearRiskCircuit(credentials?: DoubaoCredentials): void {
   // A successful direct turn or official-page rescue proves the current path is usable.
   // Keep other accounts' persisted breakers while releasing this short global pause.
   riskRetryPauseUntil = 0
-  const root = (readRiskState() ?? {}) as ScopedRiskState
   const key = accountCircuitKey(credentials)
-  if (credentials === undefined) {
-    const anyOpen = root.accounts === undefined
-      ? (root.until ?? 0) > 0 || (root.strikes ?? 0) > 0
-      : Object.values(root.accounts).some(entry => (entry.until ?? 0) > 0 || (entry.strikes ?? 0) > 0)
-    if (!anyOpen) return
-    writeRiskState({ accounts: {}, updatedAt: new Date().toISOString() })
-    return
-  }
-  const current = riskStateFor(root, key)
-  if ((current?.until ?? 0) <= 0 && (current?.strikes ?? 0) <= 0) return
-  const accounts: Record<string, RiskCircuitState> = { ...(root.accounts ?? {}) }
-  accounts[key] = { until: 0, strikes: 0 }
-  writeRiskState({ accounts, updatedAt: new Date().toISOString() })
+  updateRiskState(state => {
+    if (credentials === undefined) {
+      const anyOpen = state.accounts === undefined
+        ? (state.until ?? 0) > 0 || (state.strikes ?? 0) > 0
+        : Object.values(state.accounts).some(entry =>
+            (entry.until ?? 0) > 0 || (entry.strikes ?? 0) > 0 || (entry.throttleUntil ?? 0) > 0)
+      if (!anyOpen) return state
+      return { accounts: {}, updatedAt: new Date().toISOString() }
+    }
+    const current = riskStateFor(state, key)
+    if ((current?.until ?? 0) <= 0 && (current?.strikes ?? 0) <= 0 && (current?.throttleUntil ?? 0) <= 0) return state
+    const accounts: Record<string, RiskCircuitState> = { ...(state.accounts ?? {}) }
+    // An EXPLICIT zero record, not a deletion: a running host distinguishes
+    // "a human resumed" from "the write never landed" by its presence.
+    accounts[key] = { until: 0, strikes: 0, throttleUntil: 0 }
+    return { ...state, accounts, updatedAt: new Date().toISOString() }
+  })
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2072,7 +2162,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 // A 429 can be temporary throttling even with quota left. Respect server guidance
 // without retrying the turn, changing the active account, or labelling it a CAPTCHA.
 const THROTTLE_MS = 60_000
-const throttleUntil = new Map<string, number>()
+const throttleUntil = new Map<string, { until: number; kind: ThrottleKind }>()
 
 function retryDelayMs(header: string | null): number {
   const value = header?.trim() ?? ''
@@ -2080,13 +2170,115 @@ function retryDelayMs(header: string | null): number {
   return Number.isSafeInteger(delay) ? Math.max(THROTTLE_MS, delay) : THROTTLE_MS
 }
 
+/** Keep in-memory pause slots isolated by the same state file as the breaker. */
+function throttleMapKey(key: string): string {
+  return `${riskStatePath()}\0${key}`
+}
+
+/**
+ * Remember a per-account pause in both memory and the bounded state file.
+ *
+ * The old map vanished with the host process, so restarting DSH (or a second
+ * plugin process sharing the sealed account) sent the rejected turn straight
+ * back to Doubao. A spent-allowance notice uses the same slot with its own kind
+ * and, when stated, lasts until the allowance actually returns.
+ */
+function recordThrottle(key: string, until: number, kind: ThrottleKind): void {
+  if (!(until > Date.now())) return
+  throttleUntil.set(throttleMapKey(key), { until, kind })
+  try {
+    updateRiskState(state => {
+      const previous = riskStateFor(state, key)
+      const accounts: Record<string, RiskCircuitState> = { ...(state.accounts ?? {}) }
+      accounts[key] = { ...riskFieldsOf(previous), throttleUntil: until, throttleKind: kind }
+      return { ...state, accounts, updatedAt: new Date().toISOString() }
+    })
+  } catch (error) {
+    // The in-memory pause above is already in force, so this process still
+    // refuses the turn. A read-only or full disk must not replace the upstream
+    // 429 (and its retry_after_ms) with an unrelated filesystem error.
+    process.stderr.write(`[throttle] 暂停记录未能写盘，仅在本进程生效：${(error as Error).message}\n`)
+  }
+}
+
+/**
+ * Read-modify-write the risk state under an exclusive lock.
+ *
+ * Two hosts share this file. Read-then-write without a lock loses updates: host
+ * B's stale snapshot overwrites the pause host A just recorded, and the next
+ * restart happily re-sends to A. The lock is a sibling `.lock` file created with
+ * `wx`, which is atomic on every platform this plugin supports; a stale lock
+ * (a crashed holder) is broken after {@link RISK_LOCK_STALE_MS}.
+ */
+const RISK_LOCK_STALE_MS = 5_000
+
+function updateRiskState(mutate: (state: ScopedRiskState) => ScopedRiskState): void {
+  const path = riskStatePath()
+  mkdirSync(dirname(path), { recursive: true })
+  const lock = `${path}.lock`
+  const deadline = Date.now() + RISK_LOCK_STALE_MS
+  let held = false
+  while (!held) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' })
+      held = true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'EEXIST') throw error
+      // A holder that died leaves the file behind; take it over once it is old.
+      let stale = false
+      try {
+        stale = Date.now() - statSync(lock).mtimeMs > RISK_LOCK_STALE_MS
+      } catch { /* the holder released it between the two calls */ }
+      if (stale) {
+        try { unlinkSync(lock) } catch { /* someone else broke it first */ }
+        continue
+      }
+      if (Date.now() >= deadline) throw new Error('risk state lock is held')
+      // Synchronous by design: every caller is already on a synchronous write
+      // path, and yielding here would interleave two writers again.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+    }
+  }
+  try {
+    const root = (readRiskState() ?? {}) as ScopedRiskState
+    writeRiskState(mutate(root))
+  } finally {
+    try { unlinkSync(lock) } catch { /* already gone */ }
+  }
+}
+
 function enforceThrottle(key: string): void {
-  const until = throttleUntil.get(key)
-  if (until === undefined) return
-  const remaining = until - Date.now()
-  if (remaining <= 0) {
-    throttleUntil.delete(key)
+  const now = Date.now()
+  const mapKey = throttleMapKey(key)
+  const memory = throttleUntil.get(mapKey)
+  const persisted = riskStateFor(readRiskState(), key)
+  // A CLEARED record (written by `--resume` or a successful turn in another
+  // host) must release the memory copy too; otherwise this process keeps
+  // answering 429 until its own deadline even though the user just resumed.
+  // Only an EXISTING record that was explicitly zeroed counts as a clear; a
+  // missing record is what a failed write looks like, and that pause is still
+  // real for this process.
+  if (memory !== undefined && persisted !== undefined && (persisted.throttleUntil ?? 0) <= 0) {
+    throttleUntil.delete(mapKey)
     return
+  }
+  const until = Math.max(memory?.until ?? 0, persisted?.throttleUntil ?? 0)
+  if (until <= now) {
+    if (memory !== undefined) throttleUntil.delete(mapKey)
+    return
+  }
+  const kind: ThrottleKind = memory !== undefined && memory.until >= until
+    ? memory.kind
+    : persisted?.throttleKind ?? 'throttled'
+  const remaining = until - now
+  if (kind === 'quota_exhausted') {
+    throw new DoubaoUpstreamError(
+      `该账号的豆包额度已用尽，请在 ${Math.ceil(remaining / 1000)} 秒后重试。`,
+      undefined,
+      false,
+      { kind, local: true, retryAfterMs: remaining },
+    )
   }
   throw new DoubaoUpstreamError(`该账号请求过于频繁，请在 ${Math.ceil(remaining / 1000)} 秒后重试。`,
     undefined, false, { kind: 'throttled', local: true, retryAfterMs: remaining })
@@ -2119,16 +2311,29 @@ async function runNodeCall<T>(
     }
     signal?.throwIfAborted()
     enforceRiskCircuit(credentials)
+    // Another host may have recorded this account's pause while this one waited
+    // out the interval: re-check before the request actually leaves.
+    enforceThrottle(queueKey)
     lastNodeAttemptAt.set(queueKey, Date.now())
     try {
       const result = await call()
-      clearRiskCircuit(credentials)
+      // A successful turn is a fact about the network, not about the disk: a
+      // failed cleanup write must not replace the reply the user is waiting for.
+      try {
+        clearRiskCircuit(credentials)
+      } catch (error) {
+        process.stderr.write(`[circuit] 清理熔断记录失败：${(error as Error).message}\n`)
+      }
       return result
     } catch (error) {
-      if (error instanceof DoubaoUpstreamError && classifyDoubaoFailure(error) === 'throttled') {
-        const now = Date.now()
-        for (const [key, deadline] of throttleUntil) if (deadline <= now) throttleUntil.delete(key)
-        throttleUntil.set(queueKey, now + (error.retryAfterMs ?? THROTTLE_MS))
+      if (error instanceof DoubaoUpstreamError) {
+        const kind = classifyDoubaoFailure(error)
+        if (kind === 'throttled' || (kind === 'quota_exhausted' && error.retryAfterMs !== undefined)) {
+          const wait = kind === 'quota_exhausted'
+            ? error.retryAfterMs ?? 0
+            : error.retryAfterMs ?? THROTTLE_MS
+          recordThrottle(queueKey, Date.now() + wait, kind)
+        }
       }
       const retryAfterMs = openRiskCircuit(error, credentials)
       if (retryAfterMs !== undefined && error instanceof DoubaoUpstreamError && error.retryAfterMs === undefined) {
@@ -2171,6 +2376,76 @@ async function runNodeCall<T>(
  * is retried ONCE as plain chat — and only when the failed attempt emitted no
  * text, so a fallback can never duplicate a partially streamed answer.
  */
+async function runDesktopAttempt(
+  prompt: string,
+  options: ChatRequestOptions & { signal?: AbortSignal; callbacks?: StreamCallbacks },
+): Promise<DoubaoChatResult> {
+  try {
+    if (options.skill === 'imageGen') {
+      const drawn = await desktopDraw(prompt, options.signal === undefined ? {} : { signal: options.signal })
+      return {
+        text: drawn.text,
+        thinking: false,
+        images: drawn.images,
+      }
+    }
+    let lastText = ''
+    let lastReasoning = ''
+    let accepted = false
+    const emit = (read: DesktopRead): void => {
+      // The task has been sent and is rendering a reply: this egress has no
+      // thread id, so acceptance is the first read that proves the task ran.
+      if (!accepted && (read.sends > 0 || read.reply)) {
+        accepted = true
+        options.callbacks?.onAccepted?.()
+      }
+      if (read.reasoning.startsWith(lastReasoning) && read.reasoning.length > lastReasoning.length) {
+        const delta = read.reasoning.slice(lastReasoning.length)
+        lastReasoning = read.reasoning
+        if (delta !== '') options.callbacks?.onThinking?.(delta)
+      }
+      if (read.text.startsWith(lastText) && read.text.length > lastText.length) {
+        const delta = read.text.slice(lastText.length)
+        lastText = read.text
+        if (delta !== '') options.callbacks?.onText?.(delta, 'chunk')
+      }
+    }
+    // Match the DESKTOP MENU by the name the live catalog published, not by the
+    // raw key: a discovered `person-*` model has no entry in the static list, so
+    // its "name" would be the key itself and the exact menu match would fail.
+    const label = findDoubaoModel(options.modelKey, peekModels()).name
+    const read = await desktopChat(prompt, {
+      model: label,
+      ...(options.reasoningLevel === undefined ? {} : { effort: options.reasoningLevel }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      onUpdate: emit,
+    })
+    emit(read)
+    return {
+      text: read.text,
+      ...(read.reasoning === '' ? {} : { reasoningText: read.reasoning }),
+      thinking: read.reasoning !== '',
+      images: read.images.map(url => ({ url })),
+      ...(read.id === '' ? {} : { messageId: read.id }),
+    }
+  } catch (error) {
+    if (error instanceof DesktopBridgeError) {
+      const kind: DoubaoErrorKind = error.code === 'desktop_timeout'
+          ? 'network'
+          : error.code === 'desktop_quota' || error.code === 'desktop_paused'
+            ? 'quota_exhausted'
+            : 'upstream'
+      throw new DoubaoUpstreamError(error.message, undefined, false, {
+        ...(error.status === undefined ? {} : { httpStatus: error.status }),
+        ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
+        kind,
+        desktop: true,
+      })
+    }
+    throw error
+  }
+}
+
 export async function streamChat(
   prompt: string,
   options: ChatRequestOptions & {
@@ -2219,6 +2494,7 @@ export async function streamChat(
     forcedPage: options.forceRelay === true,
     pageEnabled: browserRelayEnabled(),
     pageAvailable: browserRelayAvailable(),
+    desktopEnabled: desktopBridgeEnabled(),
   }
 
   /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */
@@ -2234,7 +2510,7 @@ export async function streamChat(
       })
     // The page path drives a real browser, so it must run outside the Node
     // request scope; the direct path stays inside it.
-    return forceRelay ? execute() : runNodeCall(execute, options.signal, options.credentials)
+    return plan.egress === 'direct' ? runNodeCall(execute, options.signal, options.credentials) : execute()
   }
 
   /** A failure another egress could plausibly fix, as the planner sees it. */
@@ -3464,6 +3740,22 @@ export function isContentModerationNotice(text: string): boolean {
   return flagged && appeal && instruction
 }
 
+/**
+ * Convert Doubao's exact spent-allowance notice to a non-retryable quota error.
+ * Mirrors doubao-work's spentError: preserve the vendor's words and, when
+ * stated, the recovery window on Beijing's clock. Ordinary prose is untouched.
+ */
+export function quotaNoticeFailure(text: string, now: number = Date.now()): DoubaoUpstreamError | undefined {
+  const notice = spentNotice(text, now)
+  if (notice === undefined) return undefined
+  return new DoubaoUpstreamError(
+    `豆包：${notice.words}`,
+    undefined,
+    false,
+    { kind: 'quota_exhausted', retryAfterMs: quotaNoticeBackoffMs(notice, now) },
+  )
+}
+
 /** Build a user-facing message for a Doubao failure. */
 /**
  * Whether a failure is the server's slider challenge itself.
@@ -3483,6 +3775,9 @@ export function describeDoubaoFailure(error: unknown): string {
     // never sent sends the user to the Doubao web page for a challenge that does
     // not exist; the only useful next step is the local reset.
     if (error.local && error.kindHint === 'throttled') return error.message
+    if (error.local && error.kindHint === 'quota_exhausted') {
+      return `${error.message}（本地已按账号暂停直连；额度恢复后会自动放行，若已升级订阅可运行 dsh-connect-doubao-doctor --resume 解除本地暂停。）`
+    }
     if (error.local) {
       return `${error.message}（如果已经在官方页面完成过人机验证，运行 dsh-connect-doubao-doctor --resume 立即解除本地冷却。）`
     }
