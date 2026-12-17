@@ -13,6 +13,7 @@
  * @module dsh-connect-doubao-plus/status
  */
 import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, peekQuota, remainingTotal, type QuotaWindow } from './doubao-quota.ts'
 import {
@@ -64,6 +65,18 @@ export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao-plus/accounts'
 
 /** Activity log: GET lists, POST clears. */
 export const DOUBAO_ACTIVITY_PATH = '/plugins/dsh-connect-doubao-plus/activity'
+
+/**
+ * The QQ group QR image shown on the About tab.
+ *
+ * A route rather than an `import` of the PNG: the client bundle is built by
+ * tsdown without an asset loader, and the README already ships the same file, so
+ * one copy in `docs/assets` serves both the repository page and the panel.
+ */
+export const DOUBAO_QQ_GROUP_IMAGE_PATH = '/plugins/dsh-connect-doubao-plus/qq-group.png'
+
+/** The QQ group number the About tab prints next to the QR code. */
+export const DOUBAO_QQ_GROUP_NUMBER = '1109770369'
 
 /**
  * Image endpoint status: where the loopback images route actually landed.
@@ -1145,6 +1158,49 @@ export function registerDoubaoActivityRoute(
       }
       clearActivities()
       json(res, 200, { ok: true, entries: [] })
+    },
+  })
+}
+
+/**
+ * Serve the QQ group QR code for the About tab.
+ *
+ * Read from the package rather than embedded in the client bundle: the PNG is
+ * already shipped for the README, so the panel and the repository page show the
+ * same bytes, and a new group QR is a file swap instead of a rebuild of the
+ * browser bundle. `../docs/assets` is resolved from `lib/` — the built location
+ * of this module — which is the package root.
+ */
+export function registerDoubaoAboutImageRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_QQ_GROUP_IMAGE_PATH,
+    handler: (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res)) return
+      let bytes: Buffer
+      try {
+        bytes = readFileSync(new URL('../docs/assets/dsh-connect-doubao-qq-group.png', import.meta.url))
+      } catch {
+        json(res, 404, { error: 'qq-group-image-missing' })
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-length': bytes.length,
+        // The QR changes only when the group does; a long cache keeps the panel
+        // from re-fetching it on every tab switch.
+        'cache-control': 'public, max-age=86400',
+        // The image is not a script and must never be sniffed into one.
+        'x-content-type-options': 'nosniff',
+      })
+      if (req.method === 'HEAD') res.end()
+      else res.end(bytes)
     },
   })
 }

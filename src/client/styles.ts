@@ -36,6 +36,8 @@ export const DOUBAO_CARD_CSS = `
 .dbq-sub { color: #9aa0a6; font-size: 12px; }
 
 .dbq-section { display: flex; flex-direction: column; gap: 10px; }
+/* The overview page keeps the card's own rhythm; it is a panel, not a box. */
+.dbq-overview { display: flex; flex-direction: column; gap: 16px; }
 /* Hairline instead of a box per section: five bordered boxes read as a form,
    one card with dividers reads as a panel. */
 .dbq-section + .dbq-section { padding-top: 16px; border-top: 1px solid #21252c; }
@@ -469,4 +471,105 @@ export const DOUBAO_CARD_CSS = `
 }
 .dbq-account-popover-name { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dbq-account-popover-value { font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary, #b6bec8); }
+
+/* ---- tabs: one page at a time, so the panel stops being a 5-screen scroll ---- */
+/* Underlined tabs, not a segmented control: two words do not need equal halves,
+   and a full-width pill row made the single unselected word float in the middle
+   of an empty track. The underline is also the strongest "you are here" cue on a
+   dark surface, where a filled pill only differs from the track by a few points. */
+.dbq-tabs { display: flex; gap: 18px; padding: 0; border: 0;
+  border-bottom: 1px solid #21252c; background: transparent; }
+.dbq-tab { position: relative; flex: 0 0 auto; padding: 0 2px 9px; border: 0;
+  background: transparent; color: #8f969e; font: inherit; font-size: 12.5px;
+  font-weight: 500; letter-spacing: .01em; cursor: pointer; white-space: nowrap;
+  transition: color .15s ease; }
+.dbq-tab:hover { color: #dfe3e8; }
+.dbq-tab[aria-selected='true'] { color: #f3f6fa; font-weight: 600; }
+/* The 2px bar sits ON the hairline, so the selected tab looks connected to the
+   panel below it rather than merely highlighted. */
+.dbq-tab[aria-selected='true']::after { content: ''; position: absolute;
+  left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0;
+  background: linear-gradient(90deg, #4a9eff, #6fb6ff); }
+.dbq-tab:focus-visible { outline: 2px solid #4a9eff; outline-offset: 3px; }
+
+/* ---- About ---- */
+.dbq-about { display: flex; flex-direction: column; gap: 16px; }
+.dbq-about-hero { display: flex; align-items: center; gap: 12px; }
+.dbq-about-mark { display: grid; place-items: center; width: 44px; height: 44px;
+  flex: 0 0 auto; border-radius: 12px; font-size: 20px; font-weight: 600;
+  color: #f4f8ff; background: linear-gradient(150deg, #3f8cff 0%, #2a5fd0 100%);
+  box-shadow: 0 6px 16px -8px rgba(63, 140, 255, .9); }
+.dbq-about-lead { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dbq-about-name { font-size: 15px; font-weight: 600; }
+.dbq-about-tagline { color: #9aa0a6; font-size: 12px; }
+.dbq-about-intro { margin: 0; color: #c6ccd4; font-size: 12.5px; line-height: 1.65; }
+.dbq-about-features { display: flex; flex-direction: column; gap: 7px; margin: 0;
+  padding: 0; list-style: none; }
+.dbq-about-feature { display: flex; align-items: flex-start; gap: 8px;
+  color: #c6ccd4; font-size: 12.5px; line-height: 1.55; }
+.dbq-about-dot { flex: 0 0 auto; width: 5px; height: 5px; margin-top: 7px;
+  border-radius: 50%; background: #4a9eff; }
+
+.dbq-about-star { display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 12px 14px; border-radius: 11px;
+  border: 1px solid rgba(74, 158, 255, .28);
+  background: linear-gradient(140deg, rgba(74, 158, 255, .14), rgba(74, 158, 255, .04)); }
+.dbq-about-star-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.dbq-about-star-title { font-size: 13px; font-weight: 600; color: #eef4ff; }
+.dbq-about-star-body { color: #a8b4c4; font-size: 12px; line-height: 1.5; }
+.dbq-about-star-button { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 13px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+  color: #0d1117; background: linear-gradient(180deg, #f5d778 0%, #e6bd4f 100%);
+  text-decoration: none; white-space: nowrap;
+  box-shadow: 0 4px 12px -6px rgba(230, 189, 79, .8); }
+.dbq-about-star-button:hover { filter: brightness(1.06); }
+
+.dbq-about-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.dbq-about-link { padding: 5px 11px; border-radius: 999px; font-size: 12px;
+  color: #b9c6d6; text-decoration: none; background: #161a20;
+  border: 1px solid #242a33; transition: border-color .15s ease, color .15s ease; }
+.dbq-about-link:hover { color: #e8eaed; border-color: #33404f; }
+
+/* Stretch plus space-between around a fixed-size QR: the copy column fills the
+   row instead of ending in a band of empty card below the shorter side. */
+.dbq-about-group { display: flex; align-items: stretch; justify-content: space-between;
+  gap: 18px; padding: 15px 16px; border-radius: 11px;
+  background: #13161b; border: 1px solid #20242b; }
+/* Centred, not spread: space-between pushed the title and the number to the
+   row's edges, which read as three unrelated blocks instead of one paragraph. */
+.dbq-about-group-copy { display: flex; flex-direction: column; gap: 9px;
+  min-width: 0; flex: 1 1 auto; justify-content: center; }
+.dbq-about-group-title { font-size: 13px; font-weight: 600; }
+.dbq-about-group-body { margin: 0; color: #9aa0a6; font-size: 12px; line-height: 1.6; }
+.dbq-about-group-number { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.dbq-about-group-label { color: #8d949c; font-size: 11.5px; }
+.dbq-about-group-value { padding: 1px 7px; border-radius: 6px; font-size: 12.5px;
+  font-weight: 600; letter-spacing: .02em; color: #dbe6f4; background: #1b2027;
+  border: 1px solid #262c35; }
+.dbq-about-copy { padding: 3px 9px; border-radius: 6px; cursor: pointer;
+  font: inherit; font-size: 11.5px; color: #9fb0c4; background: #1b2027;
+  border: 1px solid #262c35; transition: color .15s ease, border-color .15s ease; }
+.dbq-about-copy:hover { color: #e8eaed; border-color: #33404f; }
+/* align-self: flex-start keeps the QR square while the copy column stretches;
+   a stretched QR would render at the row's height and stop being square. */
+.dbq-about-qr { flex: 0 0 auto; align-self: flex-start; display: grid; place-items: center;
+  padding: 7px; border-radius: 10px; background: #fff;
+  box-shadow: 0 2px 10px -4px rgba(0, 0, 0, .6); }
+.dbq-about-qr-image { display: block; width: 142px; height: 142px; border-radius: 5px; }
+.dbq-about-qr-fallback { width: 142px; min-height: 142px; display: grid; place-items: center;
+  padding: 10px; text-align: center; color: #4a5563; font-size: 11.5px; line-height: 1.5; }
+
+.dbq-about-footer { display: flex; align-items: center; gap: 10px;
+  color: #7d848c; font-size: 11.5px; }
+.dbq-about-version, .dbq-about-license { padding: 1px 7px; border-radius: 999px;
+  background: #161a20; border: 1px solid #22272f; }
+.dbq-about-credit { color: #6f767e; font-size: 11.5px; }
+
+@media (max-width: 520px) {
+  .dbq-about-star { flex-direction: column; align-items: stretch; }
+  .dbq-about-star-button { justify-content: center; }
+  .dbq-about-group { flex-direction: column; align-items: center; }
+  .dbq-about-group-copy { order: 2; }
+  .dbq-about-qr { order: 1; }
+}
 `

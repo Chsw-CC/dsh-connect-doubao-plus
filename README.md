@@ -9,12 +9,16 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+[![stars](https://img.shields.io/github/stars/Chsw-CC/dsh-connect-doubao-plus?style=social)](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
 
 ![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
 
 > 🍴 本仓库是 [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao) 的 **fork**，
 > 原作者 **[@Wahwayhale](https://github.com/Wahwayhale)**（[MIT](./LICENSE)）；
 > 本 fork 的维护者与全部贡献者来源见文末[致谢](#致谢)。
+
+> ⭐ **如果这个插件省了你的时间，请给仓库点一颗 Star** —— 它是最直接的支持，也能让更多需要它的人找到。
+> 有问题或想聊新功能，欢迎加 QQ 群 **1109770369**（[二维码](#加入交流群)）。
 
 ---
 
@@ -48,7 +52,7 @@
 - **防止重复发送** —— 宿主不会自动重试失败的对话。收到服务端确认、已有文字或思考输出，或用户已取消时，不再切换通道或降级任务。任务运行环境不可用时，确认前最多回退到普通聊天一次。旧会话被明确拒绝（`710020202`）且未显示回答时，插件会先请求停止旧任务，再新建会话。
 - **按账号限流** —— 直连收到 HTTP 429 或不带验证判定的 `710022004` 时，仅暂停该账号的后续直连请求至少 60 秒。服务端指定的 `Retry-After` 更长时，按该时间等待。暂停会按账号持久化，宿主重启后仍生效。这类响应不会触发换号或提示过滑块。
 - **额度耗尽提示不当作回答** —— 对照 doubao-work 的窄匹配：当豆包把「本月/本周/今日额度已用完…」的完整提示作为普通回复下发时，流式路径只暂存可能成为该提示的前缀，确认后不输出正文，而是返回不可自动重试的 429（`RATE_LIMIT`）并保留原文和北京时间恢复点；该账号暂停直连至恢复点（未说明时间则至少 60 秒），额度池可在收到回执前换到健康账号。正常回答即使以「本月额度…」开头，判定为非提示后也会完整释放。
-- **真实桌面客户端桥接（可选，降低风控的备选通道）** —— 运行 `dsh-connect-doubao-doctor --relay desktop` 后，请求改由独立 profile 的真实豆包工作 / 豆包桌面客户端发出：通过 CDP 新建工作任务、切到云电脑、选择模型和推理强度、输入完整提示词并读取页面回复。Plus 仍负责完整会话上下文拼接（每轮把完整 transcript 作为一条工作任务发送，不复用直连线程）、工具 emulation、流式 / 非流式响应和图片下载；`/v1/images/generations` 及生图模型通过客户端自己的 Seedream 图片工具生成。桌面桥接使用桌面客户端自己的登录，不读取或发送 Plus 的扫码 Cookie，也不参与多账号池；它只接收文本消息，带图片输入的会话请关闭桌面桥接后走直连 / 官方页面。首次使用运行 `dsh-connect-doubao-doctor --desktop-login` 打开专属窗口登录。
+- **真实桌面客户端桥接（可选，降低风控的备选通道）** —— 运行 `dsh-connect-doubao-plus-doctor --relay desktop` 后，请求改由独立 profile 的真实豆包工作 / 豆包桌面客户端发出：通过 CDP 新建工作任务、切到云电脑、选择模型和推理强度、输入完整提示词并读取页面回复。Plus 仍负责完整会话上下文拼接（每轮把完整 transcript 作为一条工作任务发送，不复用直连线程）、工具 emulation、流式 / 非流式响应和图片下载；`/v1/images/generations` 及生图模型通过客户端自己的 Seedream 图片工具生成。桌面桥接使用桌面客户端自己的登录，不读取或发送 Plus 的扫码 Cookie，也不参与多账号池；它只接收文本消息，带图片输入的会话请关闭桌面桥接后走直连 / 官方页面。首次使用运行 `dsh-connect-doubao-plus-doctor --desktop-login` 打开专属窗口登录。
 - **验证提示** —— 带验证判定的 `710022004` 仍走原有验证流程。可用 `DSH_DOUBAO_BROWSER_RELAY=0` 关闭页面回退。
 - **原生 API 传输语义** —— 外部 HTTP 请求返回 `x-request-id`，错误体保持 OpenAI 的 `{ error: { message, type, code } }` 结构，并补充 `retryable`、`retry_after_ms`；需要等待时同时返回标准 `Retry-After`。同一账号的直连请求串行，不同账号可以并行。
 - **内容审核单独归类** —— 豆包的审核提示归为 `content_blocked`（HTTP 400 / `CONTENT_BLOCKED`），不进入重试集合，并直接说明「换一种表达或拆小问题」；插件不绕过审核。
@@ -446,12 +450,12 @@ dsh-connect-doubao-plus-doctor
 dsh-connect-doubao-plus-doctor --json
 
 # 网页身份：登录时已自动记录；从旧版本升级上来补一次（一次性，不发消息不耗额度）
-dsh-connect-doubao-doctor --fingerprint
+dsh-connect-doubao-plus-doctor --fingerprint
 
 # 风控恢复
-dsh-connect-doubao-doctor --verify     # 打开官方页面，人工过滑块/扫码
-dsh-connect-doubao-doctor --resume     # 人工验证完成后解除本地冷却
-dsh-connect-doubao-doctor --relay on   # 可选：对话改走真实浏览器（任务模式/生图仍走直连）
+dsh-connect-doubao-plus-doctor --verify     # 打开官方页面，人工过滑块/扫码
+dsh-connect-doubao-plus-doctor --resume     # 人工验证完成后解除本地冷却
+dsh-connect-doubao-plus-doctor --relay on   # 可选：对话改走真实浏览器（任务模式/生图仍走直连）
 
 风控缓冲默认 3000 毫秒。命中带 verify/slide 判定的 710022004 后，账号池下一次直连请求会短暂等待，避免连续撞击多个账号。可用环境变量 `DSH_DOUBAO_RISK_RETRY_PAUSE_MS=0` 关闭这段缓冲。
 
@@ -574,6 +578,37 @@ npm run check       # 以上全部
     放进 `block_type: 10052` 附件块。没有可用的浏览器通道时，带图的请求会明确报错并提示先打开
     官方页面，而不是静默丢掉图片然后假装没看见。能力也逐模型：只有实测能读图的模型会在输入框
     提供图片入口。
+
+---
+
+## 加入交流群
+
+装不上、扫码失败、遇到风控提示，或者想提新功能，都可以在群里问。
+
+<table>
+<tr>
+<td align="center" width="240">
+
+<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ 群二维码，群号 1109770369" width="220">
+
+**QQ 群：1109770369**
+
+</td>
+<td>
+
+- **安装与登录** —— 扫码窗口打不开、会话读不出来、多账号导入导出
+- **风控与额度** —— `710022004`、滑块验证、额度与签到异常
+- **模型与生图** —— 菜单里没出现的模型、读图与 Seedream 生图
+- **新功能与反馈** —— 想加的能力、复现步骤、日志片段
+
+> 提问时请附上系统版本、DSH 版本和 `dsh-connect-doubao-plus-doctor` 的输出。
+> **不要**发 Cookie、`msToken` 或整段会话内容 —— 那些等同于账号密码。
+
+</td>
+</tr>
+</table>
+
+也可以直接扫码进群，或用手机 QQ 搜索群号 **1109770369**。
 
 ---
 

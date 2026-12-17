@@ -201,6 +201,27 @@ check('两份 README 都嵌了主图', () => {
   return '两份都嵌了'
 })
 
+// The QQ group QR is referenced from the README AND served by a route at runtime,
+// so a missing or untracked file breaks two things at once: the repository page
+// shows a broken image, and the panel's About tab falls back to "scan failed".
+check('QQ 群二维码已进版本库并被两份 README 引用', () => {
+  const rel = 'docs/assets/dsh-connect-doubao-qq-group.png'
+  assert(existsSync(join(ROOT, rel)), `缺少 ${rel}`)
+  // HEAD **or** the index: on a fresh branch the file is staged before it is
+  // committed, and reading only HEAD would report a false FAIL for the very
+  // change that is about to add it. `--cached` already includes committed paths,
+  // so one listing answers both questions.
+  const listing = execFileSync('git', ['ls-files', '--cached', '--'], { cwd: ROOT, encoding: 'utf8' })
+  const tracked = new Set(listing.split('\n').map(l => l.trim()))
+  assert(tracked.has(rel), `${rel} 未进版本库（HEAD 与暂存区都没有）`)
+  for (const readme of ['README.md', 'README.en.md']) {
+    const text = readFileSync(join(ROOT, readme), 'utf8')
+    assert(text.includes(rel), `${readme} 没有引用 ${rel}`)
+    assert(text.includes('1109770369'), `${readme} 没有写出群号 1109770369`)
+  }
+  return `${rel}（${readFileSync(join(ROOT, rel)).length} 字节）`
+})
+
 // --- 6. submission -----------------------------------------------------------
 check('投稿 YAML 通过全部规则校验', () => {
   execFileSync(process.execPath, [join(ROOT, 'scripts', 'validate-submission.mjs')], {

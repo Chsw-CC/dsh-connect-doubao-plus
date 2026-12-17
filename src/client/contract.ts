@@ -496,3 +496,24 @@ export interface DoubaoActivityView {
   suggestion?: string
   durationMs?: number
 }
+
+/* ------------------------------------------------------------------ *
+ * About
+ * ------------------------------------------------------------------ */
+
+/** The QQ group QR image served by the plugin, for the About tab. */
+export const DOUBAO_QQ_GROUP_IMAGE_PATH = '/plugins/dsh-connect-doubao-plus/qq-group.png'
+
+/**
+ * The QQ group number printed beside the QR code.
+ *
+ * Kept in the contract rather than read from the route: the number is the
+ * fallback when the image cannot load, so it must never depend on that request
+ * succeeding.
+ */
+export const DOUBAO_QQ_GROUP_NUMBER = '1109770369'
+
+/** Repository links the About tab offers. */
+export const DOUBAO_REPO_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'
+export const DOUBAO_REPO_STAR_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'
+export const DOUBAO_REPO_ISSUES_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus/issues'

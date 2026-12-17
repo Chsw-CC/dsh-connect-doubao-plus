@@ -12,8 +12,13 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+[![stars](https://img.shields.io/github/stars/Chsw-CC/dsh-connect-doubao-plus?style=social)](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
 
 ![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
+
+> ⭐ **If this plugin saved you time, please star the repository** — it is the most direct
+> way to help, and it helps other people find it too. Questions and feature ideas are
+> welcome in the QQ group **1109770369** ([QR code](#join-the-qq-group)).
 
 > 🍴 This repository is a **fork** of
 > [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao),
@@ -50,7 +55,7 @@
 - **Duplicate request prevention** — automatic host retries are disabled. Acknowledgement, streamed output or cancellation prevents transport or task fallback. A task rejected before acknowledgement can fall back to plain chat once. For a stale thread explicitly rejected with `710020202` before visible output, the plugin requests a stop before starting a fresh thread.
 - **Per-account throttling** — an HTTP 429 or `710022004` without a verification challenge pauses direct requests for that account for at least 60 seconds. A longer `Retry-After` takes precedence. The pause is persisted per account and still applies after a host restart. These responses do not trigger an account switch or a CAPTCHA prompt.
 - **Spent-allowance notices are not answers** — matching the narrow rule from doubao-work: when Doubao sends the complete 「本月/本周/今日额度已用完…」 notice as ordinary reply text, the streaming path holds only prefixes that could become that notice and never forwards it as content. It returns a non-retryable 429 (`RATE_LIMIT`) with Doubao's words and its Beijing-time recovery point; that account's direct requests stay paused until the stated reset (at least 60 seconds when no time is stated), and the pool may use a healthy member before acknowledgement. A normal answer that merely starts with 「本月额度…」 is released in full once it is judged to be prose.
-- **Real desktop-client bridge (opt-in, lower-risk alternative)** — after `dsh-connect-doubao-doctor --relay desktop`, requests go through the real Doubao Work / Doubao desktop app in a dedicated profile: CDP opens a new 工作任务, switches to 云电脑, selects the model and reasoning effort, types the complete prompt and reads the rendered reply. Plus still owns full-transcript assembly (every turn sends the full transcript as one work-task message and never reuses a direct thread), tool emulation, streaming / non-streaming responses and image download; `/v1/images/generations` and the image model ask the client's own Seedream image tool. The bridge uses the desktop client's own login, never reads or sends Plus QR cookies, and does not join the multi-account pool. Text input only: turn the bridge off before sending image attachments. Run `dsh-connect-doubao-doctor --desktop-login` once to open the dedicated window and sign in.
+- **Real desktop-client bridge (opt-in, lower-risk alternative)** — after `dsh-connect-doubao-plus-doctor --relay desktop`, requests go through the real Doubao Work / Doubao desktop app in a dedicated profile: CDP opens a new 工作任务, switches to 云电脑, selects the model and reasoning effort, types the complete prompt and reads the rendered reply. Plus still owns full-transcript assembly (every turn sends the full transcript as one work-task message and never reuses a direct thread), tool emulation, streaming / non-streaming responses and image download; `/v1/images/generations` and the image model ask the client's own Seedream image tool. The bridge uses the desktop client's own login, never reads or sends Plus QR cookies, and does not join the multi-account pool. Text input only: turn the bridge off before sending image attachments. Run `dsh-connect-doubao-plus-doctor --desktop-login` once to open the dedicated window and sign in.
 - **Verification** — challenges with a verification decision retain the existing flow. Set `DSH_DOUBAO_BROWSER_RELAY=0` to disable page fallback.
 - **Native API transport semantics** — external HTTP responses include `x-request-id`; errors keep the OpenAI `{ error: { message, type, code } }` shape and add `retryable` plus `retry_after_ms`, with standard `Retry-After` when waiting is required. Direct requests serialize per account while different accounts can proceed independently.
 - **Content moderation as its own class** — a policy refusal is reported as `content_blocked` (HTTP 400 / `CONTENT_BLOCKED`), stays out of the retry set, and says to reword or split the question; the plugin does not and cannot bypass moderation.
@@ -379,6 +384,36 @@ npm run check       # all of the above
    sign-in window that just opened, then press 「重新登录」 again.
 7. **Multiple accounts, no region switching.** Up to 20 accounts; the pool can switch on quota exhaustion, expired sign-in or an account rate limit. It will not replay a request after acceptance, output or cancellation, or switch on ordinary network errors. Exported backups are plaintext cookies (each import is verified first) — keep them on your own device. Check-in needs Chrome / Edge / Chromium installed: the official page performs the claim in a one-off headless browser (real mouse events, one claim request allowed); your daily profile is never read or reused.
 8. **Image input needs a working official-page channel.** A picture is first uploaded into a resource id by the official page, and only then does the plugin send the `block_type: 10052` attachment block. Without a usable browser channel the turn fails loudly and tells you to open the official page first, rather than silently dropping the image. Capability is per model: only models verified to read images offer the image entry in the composer.
+
+---
+
+## Join the QQ group
+
+Setup trouble, sign-in failures, risk-control prompts, or feature ideas — ask in the group.
+
+<table>
+<tr>
+<td align="center" width="240">
+
+<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ group QR code, group 1109770369" width="220">
+
+**QQ group: 1109770369**
+
+</td>
+<td>
+
+- **Install and sign-in** — the QR window will not open, the session cannot be read, importing accounts
+- **Risk control and quota** — `710022004`, slider challenges, quota and check-in oddities
+- **Models and images** — a model missing from the menu, image reading, Seedream generation
+- **Features and feedback** — what you want added, how to reproduce a bug
+
+> Please include your OS, DSH version and the output of `dsh-connect-doubao-plus-doctor`.
+> **Never** post cookies, `msToken`, or full conversation content — that is the same as
+> handing over your password.
+
+</td>
+</tr>
+</table>
 
 ---
 
