@@ -2,6 +2,11 @@
 #
 # CodeRabbit for dsh-connect-doubao-plus, a DeepSeek Harness plugin.
 #
+# Shared review policy across Chsw-CC's public repositories: the knobs proven
+# here (auto_pause_after_reviewed_commits, ignore_title_keywords, module
+# instructions) and on dsh-GOkifu-compact (sequence_diagrams off, lean
+# walkthrough) are merged here; the repo-specific notes below stay.
+#
 # Free tier, so the review budget is the thing to spend carefully. This file
 # points it at what a human would otherwise have to catch by hand: the Doubao
 # web protocol this repo reverse-engineers (no test server exists to check it
@@ -24,7 +29,9 @@ reviews:
   # The walkthrough is the only place a structural read of the PR appears:
   # which module changed shape, not which line moved.
   changed_files_summary: true
-  sequence_diagrams: true
+  # Off, matching the shared policy: sequence diagrams cost tokens and are not
+  # read on this repo's diffs.
+  sequence_diagrams: false
   collapse_walkthrough: true
   review_status: true
 
