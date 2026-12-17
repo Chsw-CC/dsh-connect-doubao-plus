@@ -101,7 +101,7 @@ If you see “还没有浏览器登录态…”, open Doubao in Settings, select
 
 | Environment | Verified up to |
 | --- | --- |
-| Windows x64 · DSH `0.3.0-rc.1` | Settings card visible. Offline tests exercise live settings, model selection, call preparation and simulated image upload. No live account chat was tested for this release. |
+| Windows x64 · DSH `0.3.0-rc.1` | Settings card visible. Offline tests exercise live settings, model selection, call preparation and simulated image upload. The desktop-client bridge is covered by mocked-CDP tests only: no signed-in desktop window was driven and no real account chat was tested for this release. |
 | Windows x64 · DSH SDK `0.2.0-rc.2` / `0.2.1-rc.5` / `0.2.2-rc.5` | Tested the packaged 1.4.0 provider with pi-ai `0.87.1` / `1.1.0` / `1.3.0` respectively, including registration, model changes, call preparation and disposal. |
 | Windows x64 · Doubao 2.31.4 · DSH 0.2.0-rc.2 | sign-in, auth, quota, model discovery, a real chat, card rendering (screenshots) |
 | macOS arm64 | sign-in, auth, activity-grant read, one real `/chat/completion`, `cli-probe --json` all green |
