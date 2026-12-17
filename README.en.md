@@ -18,7 +18,7 @@
 
 > ⭐ **If this plugin saved you time, please star the repository** — it is the most direct
 > way to help, and it helps other people find it too. Questions and feature ideas are
-> welcome in the QQ group **1109770369** ([QR code](#join-the-qq-group)).
+> welcome in the [QQ group 1109770369](https://qm.qq.com/q/BIzP9pJOwM) ([QR code](#join-the-qq-group)).
 
 > 🍴 This repository is a **fork** of
 > [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao),
@@ -395,9 +395,9 @@ Setup trouble, sign-in failures, risk-control prompts, or feature ideas — ask 
 <tr>
 <td align="center" width="240">
 
-<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ group QR code, group 1109770369" width="220">
+<a href="https://qm.qq.com/q/BIzP9pJOwM"><img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ group QR code, group 1109770369" width="220"></a>
 
-**QQ group: 1109770369**
+**[QQ group: 1109770369](https://qm.qq.com/q/BIzP9pJOwM)**
 
 </td>
 <td>
@@ -414,6 +414,8 @@ Setup trouble, sign-in failures, risk-control prompts, or feature ideas — ask 
 </td>
 </tr>
 </table>
+
+[**👉 Join the group**](https://qm.qq.com/q/BIzP9pJOwM) · or scan the code, or search the group number **1109770369** in mobile QQ.
 
 ---
 

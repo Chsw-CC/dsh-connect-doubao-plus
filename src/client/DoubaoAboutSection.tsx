@@ -11,6 +11,7 @@ import type { ReactElement } from 'react'
 import {
   DOUBAO_QQ_GROUP_IMAGE_PATH,
   DOUBAO_QQ_GROUP_NUMBER,
+  DOUBAO_QQ_GROUP_URL,
   DOUBAO_REPO_ISSUES_URL,
   DOUBAO_REPO_STAR_URL,
   DOUBAO_REPO_URL,
@@ -106,28 +107,59 @@ export function DoubaoAboutSection({ t, version }: DoubaoAboutProps): ReactEleme
           <p className="dbq-about-group-body">{t('about.group.body')}</p>
           <div className="dbq-about-group-number">
             <span className="dbq-about-group-label">{t('about.group.number')}</span>
-            <code className="dbq-about-group-value">{DOUBAO_QQ_GROUP_NUMBER}</code>
+            <a
+              className="dbq-about-group-value"
+              href={DOUBAO_QQ_GROUP_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+              title={t('about.group.join')}
+            >
+              {DOUBAO_QQ_GROUP_NUMBER}
+            </a>
             <button type="button" className="dbq-about-copy" onClick={() => void copyNumber()}>
               {copied ? t('about.group.copied') : t('about.group.copy')}
             </button>
           </div>
+          <a
+            className="dbq-about-group-join"
+            href={DOUBAO_QQ_GROUP_URL}
+            target="_blank"
+            rel="noreferrer noopener"
+          >
+            {t('about.group.join')}
+          </a>
         </div>
         <div className="dbq-about-qr">
           {qrFailed ? (
-            <div className="dbq-about-qr-fallback">
+            // The fallback is a LINK, not text: when the image cannot load the
+            // clickable invite is the one thing that still gets the user in.
+            <a
+              className="dbq-about-qr-fallback"
+              href={DOUBAO_QQ_GROUP_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+            >
               {t('about.group.qrFailed', { number: DOUBAO_QQ_GROUP_NUMBER })}
-            </div>
+            </a>
           ) : (
-            <img
-              className="dbq-about-qr-image"
-              src={DOUBAO_QQ_GROUP_IMAGE_PATH}
-              alt={t('about.group.qrAlt', { number: DOUBAO_QQ_GROUP_NUMBER })}
-              width={142}
-              height={142}
-              loading="lazy"
-              decoding="async"
-              onError={() => setQrFailed(true)}
-            />
+            <a
+              className="dbq-about-qr-link"
+              href={DOUBAO_QQ_GROUP_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+              title={t('about.group.join')}
+            >
+              <img
+                className="dbq-about-qr-image"
+                src={DOUBAO_QQ_GROUP_IMAGE_PATH}
+                alt={t('about.group.qrAlt', { number: DOUBAO_QQ_GROUP_NUMBER })}
+                width={142}
+                height={142}
+                loading="lazy"
+                decoding="async"
+                onError={() => setQrFailed(true)}
+              />
+            </a>
           )}
         </div>
       </div>

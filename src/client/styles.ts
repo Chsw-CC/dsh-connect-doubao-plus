@@ -545,7 +545,15 @@ export const DOUBAO_CARD_CSS = `
 .dbq-about-group-label { color: #8d949c; font-size: 11.5px; }
 .dbq-about-group-value { padding: 1px 7px; border-radius: 6px; font-size: 12.5px;
   font-weight: 600; letter-spacing: .02em; color: #dbe6f4; background: #1b2027;
-  border: 1px solid #262c35; }
+  border: 1px solid #262c35; text-decoration: none;
+  transition: color .15s ease, border-color .15s ease; }
+.dbq-about-group-value:hover { color: #fff; border-color: #3a6ea5; }
+/* The primary way in: the QR needs a phone, this works with one click. */
+.dbq-about-group-join { align-self: flex-start; margin-top: 2px; padding: 5px 13px; border-radius: 7px;
+  font-size: 12px; font-weight: 600; color: #0d1117; text-decoration: none;
+  background: linear-gradient(180deg, #6fb6ff 0%, #4a9eff 100%);
+  transition: filter .15s ease; }
+.dbq-about-group-join:hover { filter: brightness(1.08); }
 .dbq-about-copy { padding: 3px 9px; border-radius: 6px; cursor: pointer;
   font: inherit; font-size: 11.5px; color: #9fb0c4; background: #1b2027;
   border: 1px solid #262c35; transition: color .15s ease, border-color .15s ease; }
@@ -555,9 +563,15 @@ export const DOUBAO_CARD_CSS = `
 .dbq-about-qr { flex: 0 0 auto; align-self: flex-start; display: grid; place-items: center;
   padding: 7px; border-radius: 10px; background: #fff;
   box-shadow: 0 2px 10px -4px rgba(0, 0, 0, .6); }
-.dbq-about-qr-image { display: block; width: 142px; height: 142px; border-radius: 5px; }
+/* The QR itself is a link, so a desktop user (who cannot scan with the same
+   screen) can click it instead of typing the number. */
+.dbq-about-qr-link { display: block; line-height: 0; border-radius: 5px; }
+.dbq-about-qr-link:hover .dbq-about-qr-image { opacity: .88; }
+.dbq-about-qr-image { display: block; width: 142px; height: 142px; border-radius: 5px;
+  transition: opacity .15s ease; }
 .dbq-about-qr-fallback { width: 142px; min-height: 142px; display: grid; place-items: center;
-  padding: 10px; text-align: center; color: #4a5563; font-size: 11.5px; line-height: 1.5; }
+  padding: 10px; text-align: center; color: #2f6bb0; font-size: 11.5px; line-height: 1.5;
+  text-decoration: underline; }
 
 .dbq-about-footer { display: flex; align-items: center; gap: 10px;
   color: #7d848c; font-size: 11.5px; }

@@ -513,6 +513,16 @@ export const DOUBAO_QQ_GROUP_IMAGE_PATH = '/plugins/dsh-connect-doubao-plus/qq-g
  */
 export const DOUBAO_QQ_GROUP_NUMBER = '1109770369'
 
+/**
+ * The group's invitation link.
+ *
+ * The `qm.qq.com/q/<group number>` form is NOT a valid invite URL — it answers
+ * 404 — so this opaque code from QQ's own "share group" action is the only
+ * clickable entry. Verified reachable (HTTP 200) on 2026-12-17; the group number
+ * stays the fallback because a link can be revoked while the group still exists.
+ */
+export const DOUBAO_QQ_GROUP_URL = 'https://qm.qq.com/q/BIzP9pJOwM'
+
 /** Repository links the About tab offers. */
 export const DOUBAO_REPO_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'
 export const DOUBAO_REPO_STAR_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'

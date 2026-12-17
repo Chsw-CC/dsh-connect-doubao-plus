@@ -45,6 +45,7 @@ vi.mock('react-dom', () => ({ createPortal: (node: unknown) => node }))
 import { DoubaoAboutSection } from '../src/client/DoubaoAboutSection.tsx'
 import {
   DOUBAO_QQ_GROUP_IMAGE_PATH,
+  DOUBAO_QQ_GROUP_URL,
   DOUBAO_REPO_ISSUES_URL,
   DOUBAO_REPO_STAR_URL,
   DOUBAO_REPO_URL,
@@ -138,6 +139,21 @@ describe('About section', () => {
     expect(String(image?.props.alt)).toContain('1109770369')
   })
 
+  it('makes the group reachable by a click, not only by scanning', () => {
+    const { elements } = render()
+    // A desktop user cannot scan a code on their own screen, so the number, the
+    // QR and the explicit button must all lead to the invite link.
+    const joinLinks = elements.filter(el => el.type === 'a' && el.props.href === DOUBAO_QQ_GROUP_URL)
+    expect(joinLinks.length).toBeGreaterThanOrEqual(2)
+    for (const link of joinLinks) {
+      expect(link.props.target).toBe('_blank')
+      expect(String(link.props.rel)).toContain('noreferrer')
+    }
+    // The QR image must be wrapped in one of them.
+    const qrLink = joinLinks.find(link => link.props.className === 'dbq-about-qr-link')
+    expect(qrLink).toBeDefined()
+  })
+
   it('falls back to the plain group number when the image fails', () => {
     const { elements } = render()
     const image = elements.find(el => el.type === 'img')
@@ -160,6 +176,9 @@ describe('About section', () => {
     expect(fallback?.props.children).toBe(
       zh['about.group.qrFailed'].replace('{number}', '1109770369'),
     )
+    // Even the failure path must still be a way in.
+    expect(fallback?.type).toBe('a')
+    expect(fallback?.props.href).toBe(DOUBAO_QQ_GROUP_URL)
   })
 
   it('omits the version chip when the host does not supply one', () => {

@@ -33,6 +33,15 @@ function assert(condition, message) {
 
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 
+/**
+ * The QQ group invite link, as published in both READMEs.
+ *
+ * `qm.qq.com/q/<group number>` is NOT a valid invite URL (it answers 404); this
+ * opaque code comes from QQ's own "share group" action and was verified
+ * reachable. The group number remains the fallback in the copy itself.
+ */
+const QQ_GROUP_URL = 'https://qm.qq.com/q/BIzP9pJOwM'
+
 // --- 1. repository -----------------------------------------------------------
 check('git 仓库存在（.git/）', () => {
   assert(existsSync(join(ROOT, '.git')), '未找到 .git —— 先执行 git init')
@@ -218,6 +227,9 @@ check('QQ 群二维码已进版本库并被两份 README 引用', () => {
     const text = readFileSync(join(ROOT, readme), 'utf8')
     assert(text.includes(rel), `${readme} 没有引用 ${rel}`)
     assert(text.includes('1109770369'), `${readme} 没有写出群号 1109770369`)
+    // A number alone cannot be clicked; the invite link is the entry that works
+    // from a desktop browser, where scanning your own screen is impossible.
+    assert(text.includes(QQ_GROUP_URL), `${readme} 没有写出可点击的群邀请链接`)
   }
   return `${rel}（${readFileSync(join(ROOT, rel)).length} 字节）`
 })

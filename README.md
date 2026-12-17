@@ -18,7 +18,7 @@
 > 本 fork 的维护者与全部贡献者来源见文末[致谢](#致谢)。
 
 > ⭐ **如果这个插件省了你的时间，请给仓库点一颗 Star** —— 它是最直接的支持，也能让更多需要它的人找到。
-> 有问题或想聊新功能，欢迎加 QQ 群 **1109770369**（[二维码](#加入交流群)）。
+> 有问题或想聊新功能，欢迎[加入 QQ 群 1109770369](https://qm.qq.com/q/BIzP9pJOwM)（[二维码](#加入交流群)）。
 
 ---
 
@@ -589,9 +589,9 @@ npm run check       # 以上全部
 <tr>
 <td align="center" width="240">
 
-<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ 群二维码，群号 1109770369" width="220">
+<a href="https://qm.qq.com/q/BIzP9pJOwM"><img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ 群二维码，群号 1109770369" width="220"></a>
 
-**QQ 群：1109770369**
+**[QQ 群：1109770369](https://qm.qq.com/q/BIzP9pJOwM)**
 
 </td>
 <td>
@@ -608,7 +608,7 @@ npm run check       # 以上全部
 </tr>
 </table>
 
-也可以直接扫码进群，或用手机 QQ 搜索群号 **1109770369**。
+[**👉 点这里直接加群**](https://qm.qq.com/q/BIzP9pJOwM) · 也可以扫码，或用手机 QQ 搜索群号 **1109770369**。
 
 ---
 
