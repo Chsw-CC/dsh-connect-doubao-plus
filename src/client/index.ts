@@ -186,9 +186,14 @@ export function apply(ctx: DoubaoClientContext): void {
           id: 'dsh-connect-doubao-plus',
           order: 40,
           label: () => t('card.navLabel'),
-          inject: () => settingsScope === undefined
-            ? { t }
-            : { t, settingsScope },
+          // Same props as the two `plugins.*` seats. Without `version` here the
+          // About tab opened from the settings nav rendered no version chip,
+          // because the card cannot read package.json itself.
+          inject: () => ({
+            t,
+            ...(settingsScope === undefined ? {} : { settingsScope }),
+            version: __DOUBAO_PLUGIN_VERSION__,
+          }),
         }, DoubaoQuotaCard))
       } catch (error: unknown) {
         console.error('[dsh-connect-doubao-plus] settings.section failed to register (host provider unaffected):', error)

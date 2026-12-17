@@ -377,6 +377,31 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    * is separate because it is read once, not watched.
    */
   const [tab, setTab] = useState<'overview' | 'about'>('overview')
+  const overviewTabRef = useRef<HTMLButtonElement | null>(null)
+  const aboutTabRef = useRef<HTMLButtonElement | null>(null)
+
+  /**
+   * Arrow-key navigation for the tablist.
+   *
+   * Selection follows focus, which is the recommended pattern for a two-tab
+   * strip: there is nothing expensive behind either panel, so making the user
+   * press Enter again would be a step with no purpose.
+   */
+  const onTabKeyDown = useCallback((event: {
+    key: string
+    preventDefault(): void
+  }, current: 'overview' | 'about'): void => {
+    const next = current === 'overview' ? 'about' : 'overview'
+    const go = (target: 'overview' | 'about'): void => {
+      event.preventDefault()
+      setTab(target)
+      const ref = target === 'overview' ? overviewTabRef : aboutTabRef
+      ref.current?.focus()
+    }
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') go(next)
+    else if (event.key === 'Home') go('overview')
+    else if (event.key === 'End') go('about')
+  }, [])
 
   /**
    * The settings snapshot, used ONLY as a fallback.
@@ -849,9 +874,12 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       </div>
 
       {/*
-        Two pages, one visible. `aria-selected` on the buttons and
-        `aria-controls` on each panel are what make this a real tablist for a
-        screen reader rather than two styled spans.
+        Two pages, one visible.
+
+        `role="tab"` is a PROMISE about behaviour, not a label: assistive tech
+        announces "tab" and its users then press arrow keys. So the full pattern
+        is implemented — roving `tabIndex` (only the selected tab is a Tab stop)
+        plus Left/Right/Home/End moving both focus and selection.
       */}
       <div className="dbq-tabs" role="tablist" aria-label={t('card.title')}>
         <button
@@ -860,8 +888,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           id="dbq-tab-overview"
           aria-selected={tab === 'overview'}
           aria-controls="dbq-panel-overview"
+          tabIndex={tab === 'overview' ? 0 : -1}
           className="dbq-tab"
           onClick={() => setTab('overview')}
+          onKeyDown={event => onTabKeyDown(event, 'overview')}
+          ref={overviewTabRef}
         >
           {t('card.navLabel')}
         </button>
@@ -871,22 +902,33 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           id="dbq-tab-about"
           aria-selected={tab === 'about'}
           aria-controls="dbq-panel-about"
+          tabIndex={tab === 'about' ? 0 : -1}
           className="dbq-tab"
           onClick={() => setTab('about')}
+          onKeyDown={event => onTabKeyDown(event, 'about')}
+          ref={aboutTabRef}
         >
           {t('about.tab')}
         </button>
       </div>
 
-      {tab === 'about' && (
-        <div role="tabpanel" id="dbq-panel-about" aria-labelledby="dbq-tab-about">
-          <DoubaoAboutSection t={t} version={props.version} />
-        </div>
-      )}
+      {/*
+        BOTH panels stay mounted; the inactive one is only hidden.
 
-      {tab === 'overview' && (
+        Unmounting lost work in progress: the imagegen section keeps its port and
+        API-key drafts in local state, and the accounts section keeps a rename
+        draft and an import summary, so opening About and coming back silently
+        discarded them. `hidden` also removes the inactive subtree from the
+        accessibility tree and from Tab order, which is what a hidden panel
+        should do anyway.
+      */}
+      <div role="tabpanel" id="dbq-panel-about" aria-labelledby="dbq-tab-about"
+        hidden={tab !== 'about'}>
+        <DoubaoAboutSection t={t} version={props.version} />
+      </div>
+
       <div role="tabpanel" id="dbq-panel-overview" aria-labelledby="dbq-tab-overview"
-        className="dbq-overview">
+        className="dbq-overview" hidden={tab !== 'overview'}>
       {/* ---- quota ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
@@ -1252,7 +1294,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
       <DoubaoImagegenSection t={t} />
       </div>
-      )}
     </div>
   )
 }

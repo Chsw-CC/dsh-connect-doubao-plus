@@ -83,6 +83,24 @@ function render(version?: string) {
   }))
 }
 
+/**
+ * Render the whole card through the SAME hook slots.
+ *
+ * Reusing the slots is what makes a second render observe the state the first
+ * one set — without this, an assertion about "after the click" would inspect a
+ * brand-new component that never saw the event.
+ */
+function renderCard(
+  component: (props: { t: ReturnType<typeof translator>; version?: string }) => unknown,
+  extra: { version?: string } = {},
+) {
+  stateCursor = 0
+  return inspect(component({
+    t: translator(zh),
+    ...(extra.version === undefined ? {} : { version: extra.version }),
+  }))
+}
+
 beforeEach(() => {
   stateHooks.length = 0
   stateCursor = 0
@@ -131,11 +149,58 @@ describe('About section', () => {
     // would allocate fresh state and never see the failure it just recorded.
     const after = render()
     expect(after.elements.some(el => el.type === 'img')).toBe(false)
-    expect(after.texts.join(' ')).toContain('1109770369')
+    // Assert the FALLBACK NODE, not merely "the number appears somewhere": the
+    // number is printed unconditionally beside the QR, so a text search would
+    // still pass if the fallback were deleted.
+    const fallback = after.elements.find(
+      el => typeof el.props.className === 'string'
+        && (el.props.className as string).includes('dbq-about-qr-fallback'),
+    )
+    expect(fallback).toBeDefined()
+    expect(fallback?.props.children).toBe(
+      zh['about.group.qrFailed'].replace('{number}', '1109770369'),
+    )
   })
 
   it('omits the version chip when the host does not supply one', () => {
     const { texts } = render()
     expect(texts.some(text => text.startsWith('版本 '))).toBe(false)
+  })
+})
+
+describe('card tab strip', () => {
+  it('keeps both panels mounted and hides the inactive one', async () => {
+    const { DoubaoQuotaCard } = await import('../src/client/DoubaoQuotaCard.tsx')
+    const { elements } = renderCard(DoubaoQuotaCard, { version: '9.9.9' })
+    const panels = elements.filter(
+      el => el.props.role === 'tabpanel',
+    )
+    // Both present: the imagegen / accounts drafts live inside the overview
+    // subtree, so unmounting it discarded unsaved edits.
+    expect(panels.map(el => el.props.id).sort()).toEqual(['dbq-panel-about', 'dbq-panel-overview'])
+    const overview = panels.find(el => el.props.id === 'dbq-panel-overview')
+    const about = panels.find(el => el.props.id === 'dbq-panel-about')
+    expect(overview?.props.hidden).toBe(false)
+    expect(about?.props.hidden).toBe(true)
+  })
+
+  it('exposes exactly one Tab stop and moves selection with the arrow keys', async () => {
+    const { DoubaoQuotaCard } = await import('../src/client/DoubaoQuotaCard.tsx')
+    const { elements } = renderCard(DoubaoQuotaCard)
+    const tabs = elements.filter(el => el.props.role === 'tab')
+    expect(tabs).toHaveLength(2)
+    // Roving tabIndex: a tablist is ONE Tab stop, so the inactive tab must be -1
+    // or a keyboard user has to tab through every tab to leave the strip.
+    expect(tabs.map(el => el.props.tabIndex)).toEqual([0, -1])
+    expect(tabs[0]?.props['aria-selected']).toBe(true)
+
+    const onKeyDown = tabs[0]?.props.onKeyDown as ((event: unknown) => void) | undefined
+    expect(typeof onKeyDown).toBe('function')
+    let prevented = false
+    onKeyDown?.({ key: 'ArrowRight', preventDefault: () => { prevented = true } })
+    expect(prevented).toBe(true)
+    // Selection follows focus: the About panel is now the visible one.
+    const panels = renderCard(DoubaoQuotaCard).elements.filter(el => el.props.role === 'tabpanel')
+    expect(panels.find(el => el.props.id === 'dbq-panel-about')?.props.hidden).toBe(false)
   })
 })
