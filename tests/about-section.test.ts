@@ -223,3 +223,49 @@ describe('card tab strip', () => {
     expect(panels.find(el => el.props.id === 'dbq-panel-about')?.props.hidden).toBe(false)
   })
 })
+
+describe('desktop bridge switch in the card', () => {
+  it('renders the switch with the state the route reported', async () => {
+    const { DoubaoDesktopSection } = await import('../src/client/DoubaoDesktopSection.tsx')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ok: true, enabled: true, available: true,
+      appPath: 'C:/Doubao/Doubao.exe', envOverride: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })))
+
+    // Before the GET resolves there is nothing to show: an empty titled block
+    // would be worse than no block at all.
+    expect(DoubaoDesktopSection({ t: translator(zh) })).toBeNull()
+
+    renderCard(DoubaoDesktopSection)
+    for (const effect of effectQueue.splice(0)) effect()
+    await vi.waitFor(() => {
+      expect(renderCard(DoubaoDesktopSection).texts.join(' ')).toContain('C:/Doubao/Doubao.exe')
+    })
+    const { elements, texts } = renderCard(DoubaoDesktopSection)
+    // The checkbox reflects the ROUTE's value, not a local default: a component
+    // that invented its own state would read "off" while requests went through
+    // the desktop client.
+    const box = elements.find(el => el.type === 'input' && el.props.type === 'checkbox')
+    expect(box?.props.checked).toBe(true)
+    expect(texts.join(' ')).toContain('已开启')
+    // Text-only and the first-run hint only make sense while it is on.
+    expect(texts.join(' ')).toContain('只接收文本')
+  })
+
+  it('disables the switch and explains an environment override', async () => {
+    const { DoubaoDesktopSection } = await import('../src/client/DoubaoDesktopSection.tsx')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ok: true, enabled: false, available: true,
+      appPath: 'C:/Doubao/Doubao.exe', envOverride: 'off',
+    }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    renderCard(DoubaoDesktopSection)
+    for (const effect of effectQueue.splice(0)) effect()
+    await vi.waitFor(() => {
+      expect(renderCard(DoubaoDesktopSection).texts.join(' ')).toContain('DSH_DOUBAO_DESKTOP_BRIDGE=0')
+    })
+    const { elements } = renderCard(DoubaoDesktopSection)
+    const box = elements.find(el => el.type === 'input' && el.props.type === 'checkbox')
+    // A toggle that cannot take effect must not look operable.
+    expect(box?.props.disabled).toBe(true)
+  })
+})

@@ -460,6 +460,18 @@ export interface ChatRequestOptions {
    */
   forceRelay?: boolean
   /**
+   * The desktop-bridge decision this turn was ADMITTED under.
+   *
+   * The shim picks credentials from this value before it reads the request body;
+   * without passing it down, a turn admitted with the bridge on could be
+   * dispatched with it off — carrying the synthetic desktop credentials into the
+   * cookie check, which reports `session_dead` for an account that is perfectly
+   * valid, and the error path then clears that account's sealed copy. The caller
+   * that already decided must say so; a turn that was not admitted keeps reading
+   * the live switch.
+   */
+  desktopBridge?: boolean
+  /**
    * Ask for the 深度思考 pass (probe knob; see `buildChatBody`).
    */
   deepThink?: boolean
@@ -1715,7 +1727,9 @@ async function streamOnce(
   // Opt-in real desktop client: it owns its login and network identity, so the
   // Plus QR cookie jar is neither needed nor sent. `forceRelay` is reserved for
   // the official-browser rescue and never routes into the desktop UI.
-  if (desktopBridgeEnabled() && options.forceRelay !== true) {
+  // The ADMITTED decision wins over the live switch: see `desktopBridge`.
+  const useDesktop = options.desktopBridge ?? desktopBridgeEnabled()
+  if (useDesktop && options.forceRelay !== true) {
     return runDesktopAttempt(prompt, options)
   }
   const credentials = options.credentials ?? loadDoubaoCredentials()
@@ -2494,7 +2508,9 @@ export async function streamChat(
     forcedPage: options.forceRelay === true,
     pageEnabled: browserRelayEnabled(),
     pageAvailable: browserRelayAvailable(),
-    desktopEnabled: desktopBridgeEnabled(),
+    // The admission snapshot, for the same reason the dispatch check uses it:
+    // the plan and the credentials must describe ONE channel.
+    desktopEnabled: options.desktopBridge ?? desktopBridgeEnabled(),
   }
 
   /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */

@@ -21,6 +21,14 @@ const harness = vi.hoisted(() => ({
     error: '',
   },
   nextDraw: { images: [{ url: 'https://example.test/drawn.png' }], text: '' },
+  /**
+   * Runs at the start of every mocked desktop call.
+   *
+   * The channel-snapshot test needs to flip the switch AFTER the shim has
+   * admitted the turn but BEFORE the upstream dispatches, which is only possible
+   * from inside the call.
+   */
+  onCall: undefined as (() => void) | undefined,
 }))
 
 vi.mock('../src/doubao-desktop.ts', () => ({
@@ -37,12 +45,14 @@ vi.mock('../src/doubao-desktop.ts', () => ({
     }
   },
   desktopChat: async (prompt: string, options: Record<string, unknown> = {}) => {
+    harness.onCall?.()
     harness.calls.push({ prompt, options })
     const update = options.onUpdate as ((read: typeof harness.nextRead) => void) | undefined
     update?.(harness.nextRead)
     return { ...harness.nextRead, images: [...harness.nextRead.images] }
   },
   desktopDraw: async (prompt: string, options: Record<string, unknown> = {}) => {
+    harness.onCall?.()
     harness.draws.push({ prompt, options })
     return { images: [...harness.nextDraw.images], text: harness.nextDraw.text }
   },
@@ -66,6 +76,7 @@ beforeEach(() => {
   harness.enabled = true
   harness.calls = []
   harness.draws = []
+  harness.onCall = undefined
   harness.nextRead = {
     text: 'desktop reply', reasoning: '', id: 'desktop-msg-1', images: [],
     sends: 1, acts: [], mode: '云电脑', runtime: 'cloud', reply: true, finished: true, error: '',
@@ -227,5 +238,32 @@ describe('desktop bridge is a full Plus egress', () => {
     expect(res.status).toBe(400)
     expect(await res.text()).toContain('只接收文本')
     expect(harness.calls).toHaveLength(0)
+  })
+
+  it('keeps the channel a turn was admitted under, even if the switch flips', async () => {
+    shim = createDoubaoShim({
+      resolveCredentials: () => { throw new Error('desktop bridge must not read Plus cookies') },
+    })
+    const base = await shim.baseUrl()
+    // The flip happens INSIDE the desktop call: the shim has already picked the
+    // synthetic desktop credentials, and the upstream is about to dispatch. That
+    // is the exact window the bug lived in — re-reading the switch there sent
+    // those credentials into the cookie check, reported `session_dead` for a
+    // healthy account, and the error path cleared its sealed copy.
+    let flippedInsideCall = false
+    harness.onCall = () => {
+      if (flippedInsideCall) return
+      flippedInsideCall = true
+      harness.enabled = false
+    }
+    const res = await turn(base, shim.token(), {
+      model: '9', stream: false, messages: [{ role: 'user', content: 'race' }],
+    })
+    expect(flippedInsideCall).toBe(true)
+    // A 200 proves dispatch used the snapshot: re-deciding mid-flight would have
+    // fallen through to the cookie check and failed the turn.
+    expect(res.status).toBe(200)
+    await res.text()
+    expect(harness.calls.length).toBe(1)
   })
 })

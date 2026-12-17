@@ -1304,6 +1304,9 @@ function createTurnStopper(): {
               modelKey: SKILL_CARRIER_MODEL_ID,
               skill: 'imageGen',
               deepThink: false,
+              // Same admission snapshot as chat: the image entry picked its
+              // credentials from this value, so dispatch must not re-decide.
+              desktopBridge,
               credentials: accountState.credentials,
               signal,
               callbacks: {
@@ -2173,6 +2176,12 @@ function createTurnStopper(): {
         // this request DECLARED. Without this the bridge sees an empty list and
         // every task-mode file operation has to be refused.
         ...parsed.tools === undefined ? {} : { declaredTools: parsed.tools },
+        // Pin the channel this turn was ADMITTED under. Re-reading the switch
+        // upstream let a toggle between admission and dispatch send the
+        // synthetic desktop credentials into the cookie check, which then
+        // reported `session_dead` for a healthy account and cleared its sealed
+        // copy. A new request still reads the live switch.
+        desktopBridge,
         ...isContinuationTurn && known !== undefined ? { conversationId: known.conversationId, continueConversation: true } : {},
       }
       /** Record the thread id the server handed back, for the next turn. */

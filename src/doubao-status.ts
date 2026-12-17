@@ -79,6 +79,17 @@ export const DOUBAO_QQ_GROUP_IMAGE_PATH = '/plugins/dsh-connect-doubao-plus/qq-g
 export const DOUBAO_QQ_GROUP_NUMBER = '1109770369'
 
 /**
+ * Desktop-bridge switch: GET reports state, POST flips it.
+ *
+ * A separate route from `__save` on purpose. `__save` writes the plugin's own
+ * settings file, while the bridge switch lives in `doubao-desktop-bridge.json`
+ * — the SAME file the `--relay desktop` CLI writes. Routing both through one
+ * store would give the panel and the CLI two different sources of truth for one
+ * boolean, and the one that lost would silently disagree with the other.
+ */
+export const DOUBAO_DESKTOP_PATH = '/plugins/dsh-connect-doubao-plus/desktop'
+
+/**
  * Image endpoint status: where the loopback images route actually landed.
  *
  * `imagegenPort` is a request, not a promise — a busy preferred port falls back
@@ -1201,6 +1212,87 @@ export function registerDoubaoAboutImageRoute(
       })
       if (req.method === 'HEAD') res.end()
       else res.end(bytes)
+    },
+  })
+}
+
+/** The desktop-bridge view the settings card renders. */
+export interface DoubaoDesktopView {
+  ok: boolean
+  enabled: boolean
+  /** Whether an installed Doubao desktop app was found. */
+  available: boolean
+  appPath: string | null
+  /**
+   * Set when the environment overrides the file, so the card can explain why a
+   * switch appears to do nothing instead of looking broken.
+   */
+  envOverride: 'on' | 'off' | null
+}
+
+/**
+ * Read and flip the desktop-client bridge from the settings card.
+ *
+ * The writes go through the same helpers the CLI uses, so the panel, the CLI and
+ * the request path all read one file. `GET` is read-only; `POST` needs the
+ * non-simple write header like every other mutating route here.
+ */
+export function registerDoubaoDesktopRoute(
+  ctx: { webServer: WebServerLike },
+  deps: {
+    status: () => DoubaoDesktopView
+    setEnabled: (enabled: boolean) => void
+    /** Called after a successful write so the host can drop cached decisions. */
+    onChanged?: (enabled: boolean) => void
+  },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_DESKTOP_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+      if (req.method === 'GET') {
+        try {
+          json(res, 200, deps.status())
+        } catch (error: unknown) {
+          json(res, 500, { ok: false, error: safeMessage(error) })
+        }
+        return
+      }
+      let body: { enabled?: unknown } | undefined
+      try {
+        body = await readJsonBody(req) as { enabled?: unknown } | undefined
+      } catch (error: unknown) {
+        json(res, 400, { ok: false, error: safeMessage(error) })
+        return
+      }
+      if (typeof body?.enabled !== 'boolean') {
+        json(res, 400, { ok: false, error: 'enabled must be a boolean' })
+        return
+      }
+      // Refuse rather than write a value the request path will ignore: the
+      // environment wins at request time, so a "success" here would be a lie.
+      const override = deps.status().envOverride
+      if (override !== null) {
+        json(res, 409, {
+          ok: false,
+          error: override === 'off'
+            ? 'DSH_DOUBAO_DESKTOP_BRIDGE=0 会强制关闭桌面桥接，请先删除该环境变量再切换。'
+            : 'DSH_DOUBAO_DESKTOP_BRIDGE=1 会强制开启桌面桥接，请先删除该环境变量再切换。',
+        })
+        return
+      }
+      try {
+        deps.setEnabled(body.enabled)
+        deps.onChanged?.(body.enabled)
+        json(res, 200, deps.status())
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
     },
   })
 }
