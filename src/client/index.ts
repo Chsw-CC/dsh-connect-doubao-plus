@@ -113,9 +113,14 @@ export function apply(ctx: DoubaoClientContext): void {
           // `inject` supplies PROPS, it does not import anything. The card is
           // written to work with `t` alone, so a host without the settings seat
           // still renders a working read-only card.
-          inject: () => settingsScope === undefined
-            ? { t }
-            : { t, settingsScope },
+          inject: () => ({
+            t,
+            ...(settingsScope === undefined ? {} : { settingsScope }),
+            // The About tab prints the version it is actually running. Passed as
+            // a prop rather than imported so the browser bundle carries no
+            // package.json and stays free of Node-only resolution.
+            version: __DOUBAO_PLUGIN_VERSION__,
+          }),
         }, DoubaoQuotaCard))
       } catch (error: unknown) {
         // Isolated per slot: a failed registration must not take the other down.

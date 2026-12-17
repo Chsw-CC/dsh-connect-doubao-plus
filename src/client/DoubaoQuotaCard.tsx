@@ -63,6 +63,7 @@ const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
+import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
 import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
 
 const EMPTY_MODELS: readonly DoubaoModelEntry[] = []
@@ -124,7 +125,11 @@ export interface DoubaoCardInjected {
 }
 
 /** Props as received from the Plugin configuration slot. */
-export type DoubaoCardProps = Partial<DoubaoCardInjected> & { view?: string }
+export type DoubaoCardProps = Partial<DoubaoCardInjected> & {
+  view?: string
+  /** Package version for the About tab; absent on hosts that do not pass it. */
+  version?: string | undefined
+}
 
 type T = (key: DoubaoCardKey, vars?: Record<string, string | number>) => string
 
@@ -364,6 +369,14 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const [saveError, setSaveError] = useState<string | null>(null)
   /** Bumped after a sign-in so the account section re-reads the registry. */
   const [accountsRevision, setAccountsRevision] = useState(0)
+  /**
+   * Which page is showing.
+   *
+   * The card grew to five stacked sections; splitting it keeps the quota view
+   * short without hiding anything behind a scroll nobody reaches. The About page
+   * is separate because it is read once, not watched.
+   */
+  const [tab, setTab] = useState<'overview' | 'about'>('overview')
 
   /**
    * The settings snapshot, used ONLY as a fallback.
@@ -835,6 +848,45 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         <span className="dbq-sub">{t('card.subtitle')}</span>
       </div>
 
+      {/*
+        Two pages, one visible. `aria-selected` on the buttons and
+        `aria-controls` on each panel are what make this a real tablist for a
+        screen reader rather than two styled spans.
+      */}
+      <div className="dbq-tabs" role="tablist" aria-label={t('card.title')}>
+        <button
+          type="button"
+          role="tab"
+          id="dbq-tab-overview"
+          aria-selected={tab === 'overview'}
+          aria-controls="dbq-panel-overview"
+          className="dbq-tab"
+          onClick={() => setTab('overview')}
+        >
+          {t('card.navLabel')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="dbq-tab-about"
+          aria-selected={tab === 'about'}
+          aria-controls="dbq-panel-about"
+          className="dbq-tab"
+          onClick={() => setTab('about')}
+        >
+          {t('about.tab')}
+        </button>
+      </div>
+
+      {tab === 'about' && (
+        <div role="tabpanel" id="dbq-panel-about" aria-labelledby="dbq-tab-about">
+          <DoubaoAboutSection t={t} version={props.version} />
+        </div>
+      )}
+
+      {tab === 'overview' && (
+      <div role="tabpanel" id="dbq-panel-overview" aria-labelledby="dbq-tab-overview"
+        className="dbq-overview">
       {/* ---- quota ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
@@ -1199,6 +1251,8 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       </div>
 
       <DoubaoImagegenSection t={t} />
+      </div>
+      )}
     </div>
   )
 }

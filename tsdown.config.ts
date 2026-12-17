@@ -1,6 +1,19 @@
 import type { UserConfig } from 'tsdown'
+import { readFileSync } from 'node:fs'
 
 const PLUGIN_ID = 'dsh-connect-doubao-plus'
+
+/**
+ * The package version, inlined at build time.
+ *
+ * The browser half cannot read `package.json`: the shell loads `client.js` as a
+ * plain script with no Node resolution, so a runtime lookup would throw. A
+ * literal substituted here is the only way the About tab can print the version
+ * it is actually running, and it stays in step with the release because the
+ * same file feeds `npm publish`.
+ */
+const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version as string
+const DEFINE = { __DOUBAO_PLUGIN_VERSION__: JSON.stringify(VERSION) }
 
 /**
  * Modules the browser half must NOT bundle.
@@ -101,6 +114,7 @@ export default [
     format: ['cjs'],
     platform: 'browser',
     target: 'es2022',
+    define: DEFINE,
     fixedExtension: false,
     dts: false,
     // `clean` off: the node build above owns lib/ and the two run in sequence.

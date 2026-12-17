@@ -29,6 +29,7 @@ import {
   registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
+  registerDoubaoAboutImageRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
@@ -144,9 +145,12 @@ export {
   registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
+  registerDoubaoAboutImageRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_ACCOUNTS_PATH,
   DOUBAO_ACTIVITY_PATH,
+  DOUBAO_QQ_GROUP_IMAGE_PATH,
+  DOUBAO_QQ_GROUP_NUMBER,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
@@ -586,6 +590,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
           },
         }))
         routes.push(registerDoubaoActivityRoute(routeCtx))
+        routes.push(registerDoubaoAboutImageRoute(routeCtx))
         routes.push(registerDoubaoImagegenRoute(routeCtx, {
           status: () => ({
             enabled: shim?.imagesEnabled() === true,

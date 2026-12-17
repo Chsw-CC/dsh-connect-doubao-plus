@@ -1,0 +1,141 @@
+/**
+ * The About tab as the browser renders it.
+ *
+ * A static page still has three things that can silently break: the QR `src`
+ * pointing at a route the plugin does not serve, the group number drifting from
+ * the README, and the tab never becoming reachable because the card kept
+ * rendering the overview. The first two are asserted against the CONTRACT the
+ * route actually registers, not against a copy of the string.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const stateHooks: Array<{ value: unknown; setter: (next: unknown) => void }> = []
+let stateCursor = 0
+const effectQueue: Array<() => unknown> = []
+
+vi.mock('react', async () => {
+  const actual = await vi.importActual<typeof import('react')>('react')
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const idx = stateCursor++
+      if (stateHooks[idx] === undefined) {
+        const slot = {
+          value: typeof initial === 'function' ? (initial as () => unknown)() : initial,
+          setter: (next: unknown) => {
+            slot.value = typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(slot.value)
+              : next
+          },
+        }
+        stateHooks[idx] = slot
+      }
+      return [stateHooks[idx]!.value, stateHooks[idx]!.setter]
+    },
+    useEffect: (fn: () => unknown) => { effectQueue.push(fn) },
+    useCallback: <T>(fn: T) => fn,
+    useMemo: <T>(fn: () => T) => fn(),
+    useRef: (initial: unknown) => ({ current: initial }),
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
+  }
+})
+
+vi.mock('react-dom', () => ({ createPortal: (node: unknown) => node }))
+
+import { DoubaoAboutSection } from '../src/client/DoubaoAboutSection.tsx'
+import {
+  DOUBAO_QQ_GROUP_IMAGE_PATH,
+  DOUBAO_REPO_ISSUES_URL,
+  DOUBAO_REPO_STAR_URL,
+  DOUBAO_REPO_URL,
+} from '../src/client/contract.ts'
+import { DOUBAO_QQ_GROUP_IMAGE_PATH as ROUTE_IMAGE_PATH } from '../src/doubao-status.ts'
+import { translator, zh } from '../src/client/locales.ts'
+
+interface Element { type: unknown; props: Record<string, unknown> }
+
+function inspect(node: unknown): { texts: string[]; elements: Element[] } {
+  const texts: string[] = []
+  const elements: Element[] = []
+  const walk = (item: unknown): void => {
+    if (item === null || item === undefined || typeof item === 'boolean') return
+    if (typeof item === 'string' || typeof item === 'number') { texts.push(String(item)); return }
+    if (Array.isArray(item)) { for (const child of item) walk(child); return }
+    if (typeof item !== 'object') return
+    const el = item as { type?: unknown; props?: Record<string, unknown> }
+    if (typeof el.type === 'function') {
+      walk((el.type as (p: unknown) => unknown)(el.props ?? {}))
+      return
+    }
+    if (el.type !== undefined && el.props !== undefined) elements.push({ type: el.type, props: el.props })
+    if (el.props?.children !== undefined) walk(el.props.children)
+  }
+  walk(node)
+  return { texts, elements }
+}
+
+function render(version?: string) {
+  stateCursor = 0
+  effectQueue.length = 0
+  return inspect(DoubaoAboutSection({
+    t: translator(zh),
+    ...(version === undefined ? {} : { version }),
+  }))
+}
+
+beforeEach(() => {
+  stateHooks.length = 0
+  stateCursor = 0
+  effectQueue.length = 0
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('About section', () => {
+  it('prints the group number and links the repository', () => {
+    const { texts, elements } = render('1.6.1')
+    expect(texts).toContain('1109770369')
+    // Rendered through the locale template, so the chip reads "版本 1.6.1".
+    expect(texts.some(text => text.includes('1.6.1'))).toBe(true)
+    const hrefs = elements.filter(el => el.type === 'a').map(el => el.props.href)
+    expect(hrefs).toContain(DOUBAO_REPO_STAR_URL)
+    expect(hrefs).toContain(DOUBAO_REPO_URL)
+    expect(hrefs).toContain(DOUBAO_REPO_ISSUES_URL)
+    // The star link must open in a new tab with `noreferrer`, or the settings
+    // page navigates away from the host UI.
+    const star = elements.find(el => el.type === 'a' && el.props.href === DOUBAO_REPO_STAR_URL)
+    expect(star?.props.target).toBe('_blank')
+    expect(String(star?.props.rel)).toContain('noreferrer')
+  })
+
+  it('points the QR image at the route the plugin actually registers', () => {
+    const { elements } = render()
+    const image = elements.find(el => el.type === 'img')
+    expect(image?.props.src).toBe(DOUBAO_QQ_GROUP_IMAGE_PATH)
+    // The browser bundle and the server module each hold this path (the bundle
+    // may not import server code), so pin them to the same value.
+    expect(DOUBAO_QQ_GROUP_IMAGE_PATH).toBe(ROUTE_IMAGE_PATH)
+    expect(String(image?.props.alt)).toContain('1109770369')
+  })
+
+  it('falls back to the plain group number when the image fails', () => {
+    const { elements } = render()
+    const image = elements.find(el => el.type === 'img')
+    const onError = image?.props.onError as (() => void) | undefined
+    expect(typeof onError).toBe('function')
+    // Simulate the load failure the fallback exists for.
+    onError?.()
+    // Re-render through the same hook slots: calling the component directly
+    // would allocate fresh state and never see the failure it just recorded.
+    const after = render()
+    expect(after.elements.some(el => el.type === 'img')).toBe(false)
+    expect(after.texts.join(' ')).toContain('1109770369')
+  })
+
+  it('omits the version chip when the host does not supply one', () => {
+    const { texts } = render()
+    expect(texts.some(text => text.startsWith('版本 '))).toBe(false)
+  })
+})

@@ -12,8 +12,13 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#platform-support)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+[![stars](https://img.shields.io/github/stars/Chsw-CC/dsh-connect-doubao-plus?style=social)](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
 
 ![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
+
+> ⭐ **If this plugin saved you time, please star the repository** — it is the most direct
+> way to help, and it helps other people find it too. Questions and feature ideas are
+> welcome in the QQ group **[1109770369](https://qm.qq.com/q/1109770369)** ([QR code](#join-the-qq-group)).
 
 > 🍴 This repository is a **fork** of
 > [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao),
@@ -379,6 +384,36 @@ npm run check       # all of the above
    sign-in window that just opened, then press 「重新登录」 again.
 7. **Multiple accounts, no region switching.** Up to 20 accounts; the pool can switch on quota exhaustion, expired sign-in or an account rate limit. It will not replay a request after acceptance, output or cancellation, or switch on ordinary network errors. Exported backups are plaintext cookies (each import is verified first) — keep them on your own device. Check-in needs Chrome / Edge / Chromium installed: the official page performs the claim in a one-off headless browser (real mouse events, one claim request allowed); your daily profile is never read or reused.
 8. **Image input needs a working official-page channel.** A picture is first uploaded into a resource id by the official page, and only then does the plugin send the `block_type: 10052` attachment block. Without a usable browser channel the turn fails loudly and tells you to open the official page first, rather than silently dropping the image. Capability is per model: only models verified to read images offer the image entry in the composer.
+
+---
+
+## Join the QQ group
+
+Setup trouble, sign-in failures, risk-control prompts, or feature ideas — ask in the group.
+
+<table>
+<tr>
+<td align="center" width="240">
+
+<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ group QR code, group 1109770369" width="220">
+
+**QQ group: 1109770369**
+
+</td>
+<td>
+
+- **Install and sign-in** — the QR window will not open, the session cannot be read, importing accounts
+- **Risk control and quota** — `710022004`, slider challenges, quota and check-in oddities
+- **Models and images** — a model missing from the menu, image reading, Seedream generation
+- **Features and feedback** — what you want added, how to reproduce a bug
+
+> Please include your OS, DSH version and the output of `dsh-connect-doubao-doctor`.
+> **Never** post cookies, `msToken`, or full conversation content — that is the same as
+> handing over your password.
+
+</td>
+</tr>
+</table>
 
 ---
 

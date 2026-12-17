@@ -9,12 +9,16 @@
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#平台支持)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+[![stars](https://img.shields.io/github/stars/Chsw-CC/dsh-connect-doubao-plus?style=social)](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
 
 ![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
 
 > 🍴 本仓库是 [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao) 的 **fork**，
 > 原作者 **[@Wahwayhale](https://github.com/Wahwayhale)**（[MIT](./LICENSE)）；
 > 本 fork 的维护者与全部贡献者来源见文末[致谢](#致谢)。
+
+> ⭐ **如果这个插件省了你的时间，请给仓库点一颗 Star** —— 它是最直接的支持，也能让更多需要它的人找到。
+> 有问题或想聊新功能，欢迎加 QQ 群 **[1109770369](https://qm.qq.com/q/1109770369)**（[二维码](#加入交流群)）。
 
 ---
 
@@ -574,6 +578,37 @@ npm run check       # 以上全部
     放进 `block_type: 10052` 附件块。没有可用的浏览器通道时，带图的请求会明确报错并提示先打开
     官方页面，而不是静默丢掉图片然后假装没看见。能力也逐模型：只有实测能读图的模型会在输入框
     提供图片入口。
+
+---
+
+## 加入交流群
+
+装不上、扫码失败、遇到风控提示，或者想提新功能，都可以在群里问。
+
+<table>
+<tr>
+<td align="center" width="240">
+
+<img src="docs/assets/dsh-connect-doubao-qq-group.png" alt="QQ 群二维码，群号 1109770369" width="220">
+
+**QQ 群：1109770369**
+
+</td>
+<td>
+
+- **安装与登录** —— 扫码窗口打不开、会话读不出来、多账号导入导出
+- **风控与额度** —— `710022004`、滑块验证、额度与签到异常
+- **模型与生图** —— 菜单里没出现的模型、读图与 Seedream 生图
+- **新功能与反馈** —— 想加的能力、复现步骤、日志片段
+
+> 提问时请附上系统版本、DSH 版本和 `dsh-connect-doubao-doctor` 的输出。
+> **不要**发 Cookie、`msToken` 或整段会话内容 —— 那些等同于账号密码。
+
+</td>
+</tr>
+</table>
+
+也可以直接扫码进群，或用手机 QQ 搜索群号 **1109770369**。
 
 ---
 

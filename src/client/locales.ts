@@ -211,6 +211,30 @@ export const zh = {
   'imagegen.restartNeeded': '重启宿主后会绑定新端口。',
   'imagegen.portFallback': '端口 {port} 不可用，请复制上方显示的实际地址。',
   'imagegen.disableNote': '再次启用时会生成新的 API Key。',
+
+  // ---- About tab ----
+  'about.tab': '关于',
+  'about.tagline': '把豆包接入 DeepSeek Harness：扫码一次，之后全部走本机 HTTP。',
+  'about.intro': '这个插件让 DSH 直接使用你的豆包账号 —— 实时读取线上模型菜单与倍率，展示额度与签到，支持读图、生图和工具调用。所有请求只发往豆包，登录态用 DPAPI / AES-256-GCM 密封在本机。',
+  'about.feature.models': '模型与倍率实时读自豆包菜单，上新和调价不需要等插件更新。',
+  'about.feature.quota': '额度、签到与积分看板，可在对话输入框直接切换账号。',
+  'about.feature.tools': '把 DSH 的工具声明写进提示词，让豆包驱动本地读写与命令。',
+  'about.feature.desktop': '可选的真实桌面客户端桥接，作为降低风控的备选通道。',
+  'about.star.title': '如果它省了你的时间',
+  'about.star.body': '给仓库点一颗 Star，是最直接的支持 —— 也让更多需要它的人能找到。',
+  'about.star.action': '去 GitHub 点亮 Star',
+  'about.repo': '打开仓库主页',
+  'about.issues': '反馈问题',
+  'about.group.title': 'QQ 交流群',
+  'about.group.body': '扫码进群，或搜索群号加入：安装配置、风控处理、新功能都可以在群里问。',
+  'about.group.number': '群号',
+  'about.group.copy': '复制群号',
+  'about.group.copied': '已复制',
+  'about.group.qrAlt': 'QQ 群二维码，群号 {number}',
+  'about.group.qrFailed': '二维码没能加载，直接搜索群号 {number} 也能进群。',
+  'about.version': '版本 {version}',
+  'about.license': 'MIT 许可',
+  'about.footer': '基于 Wahwayhale/dsh-connect-doubao 的 Plus 分支，独立维护。',
 } as const
 
 /** Every key the card can ask for. */
@@ -418,6 +442,30 @@ export const en: Record<DoubaoCardKey, string> = {
   'imagegen.restartNeeded': 'Restart the host to bind the new port.',
   'imagegen.portFallback': 'Port {port} is unavailable. Copy the address shown above.',
   'imagegen.disableNote': 'Enabling again creates a new API key.',
+
+  // ---- About tab ----
+  'about.tab': 'About',
+  'about.tagline': 'Doubao inside DeepSeek Harness: one QR sign-in, then plain local HTTP.',
+  'about.intro': 'This plugin lets DSH use your own Doubao account — live model menu and multipliers, quota and check-in, image reading, image generation and tool calls. Every request goes to Doubao only, and the session is sealed locally with DPAPI / AES-256-GCM.',
+  'about.feature.models': 'Models and multipliers come from the live Doubao menu, so new models and price changes need no plugin update.',
+  'about.feature.quota': 'Quota, check-in and credits, with account switching straight from the composer.',
+  'about.feature.tools': 'DSH tool declarations travel in the prompt, so Doubao can drive local reads, writes and commands.',
+  'about.feature.desktop': 'An optional real desktop-client bridge as a lower-risk alternative channel.',
+  'about.star.title': 'If it saved you time',
+  'about.star.body': 'A star on the repository is the most direct way to help — and it helps other people find it too.',
+  'about.star.action': 'Star on GitHub',
+  'about.repo': 'Open the repository',
+  'about.issues': 'Report an issue',
+  'about.group.title': 'QQ group',
+  'about.group.body': 'Scan the code or search the group number: setup, risk-control handling and new features are all discussed there.',
+  'about.group.number': 'Group number',
+  'about.group.copy': 'Copy number',
+  'about.group.copied': 'Copied',
+  'about.group.qrAlt': 'QQ group QR code, group {number}',
+  'about.group.qrFailed': 'The QR code could not load. Searching for group {number} still works.',
+  'about.version': 'Version {version}',
+  'about.license': 'MIT licensed',
+  'about.footer': 'The Plus fork of Wahwayhale/dsh-connect-doubao, maintained independently.',
 }
 
 /** Locale namespace registered by the browser-plugin entry. */
