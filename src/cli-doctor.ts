@@ -416,12 +416,33 @@ async function runCli(): Promise<void> {
       return
     }
     if (mode === 'desktop') {
+      // The environment wins over the file at request time, so writing the file
+      // while `DSH_DOUBAO_DESKTOP_BRIDGE=0` is set would report a switch that
+      // cannot take effect — and would have already turned the page relay off.
+      if (process.env.DSH_DOUBAO_DESKTOP_BRIDGE === '0') {
+        process.stderr.write(
+          '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=0 会强制关闭桌面桥接；请先删除该变量再执行 --relay desktop。\n'
+          + '本次未修改任何配置。\n',
+        )
+        process.exitCode = 2
+        return
+      }
       const path = setDesktopBridgeEnabled(true)
       writeRelayEnabled(false)
       const status = desktopBridgeStatus()
       process.stdout.write(status.available
         ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-doctor --desktop-login 在专属窗口完成一次登录。\n`
         : `已写入 ${path}，但还没找到豆包工作 / 豆包桌面客户端。请安装客户端或设置 DSH_DOUBAO_DESKTOP_APP；在此之前请求会明确报错，不会偷偷回退直连。\n`)
+      return
+    }
+    // `=1` forces the bridge on regardless of this file, so `off`/`on` would
+    // claim a switch it cannot make. Say so instead of writing a dead value.
+    if (process.env.DSH_DOUBAO_DESKTOP_BRIDGE === '1') {
+      process.stderr.write(
+        '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=1 会强制开启桌面桥接；请先删除该变量再切换回直连或官方页面。\n'
+        + '本次未修改任何配置。\n',
+      )
+      process.exitCode = 2
       return
     }
     setDesktopBridgeEnabled(false)

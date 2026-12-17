@@ -14,7 +14,8 @@
  * download and OpenAI-compatible response shaping.
  */
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import net from 'node:net'
@@ -73,8 +74,28 @@ export function desktopBridgeEnabled(): boolean {
 export function setDesktopBridgeEnabled(enabled: boolean): string {
   const path = configPath()
   mkdirSync(join(homeDir(), '.dsh'), { recursive: true })
-  writeFileSync(path, JSON.stringify({ ...readConfig(), enabled }, null, 2) + '\n', 'utf8')
+  writeJsonAtomic(path, { ...readConfig(), enabled })
   return path
+}
+
+/**
+ * Replace a shared JSON file without ever exposing a truncated one.
+ *
+ * Both this file and `pause.json` are read by the running host on every request.
+ * A plain `writeFileSync` truncates first, so a request that lands inside that
+ * window reads an empty file and concludes the bridge is off (or that no pause
+ * exists) — a wrong routing decision, not a cosmetic race.
+ */
+function writeJsonAtomic(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true })
+  const tmp = `${path}.${String(process.pid)}.${String(Date.now())}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, path)
+  } catch (error) {
+    try { unlinkSync(tmp) } catch { /* the rename may have consumed it */ }
+    throw error
+  }
 }
 
 function desktopDataDir(): string {
@@ -199,6 +220,17 @@ class DesktopPage {
   }>()
 
   private constructor(private readonly socket: SocketLike) {
+    // Normal `close` is the usual way a user ends a session (they close the
+    // window). Handling only `error` left a dead page cached: the next turn
+    // reused it and waited for a command timeout instead of reconnecting.
+    const failPending = (reason: string): void => {
+      this.closed = true
+      for (const entry of this.pending.values()) {
+        entry.cleanup()
+        entry.reject(new DesktopBridgeError(reason, 'desktop_unreachable'))
+      }
+      this.pending.clear()
+    }
     socket.addEventListener('message', (raw: unknown) => {
       const data = (raw as { data?: unknown }).data
       if (typeof data !== 'string') return
@@ -212,22 +244,43 @@ class DesktopPage {
       if (message.error !== undefined) entry.reject(new Error(message.error.message ?? 'CDP error'))
       else entry.resolve(message.result ?? {})
     })
-    socket.addEventListener('error', () => {
-      this.closed = true
-      for (const entry of this.pending.values()) {
-        entry.cleanup()
-        entry.reject(new Error('CDP socket error'))
-      }
-      this.pending.clear()
-    })
+    socket.addEventListener('error', () => failPending('豆包桌面客户端连接出错，已断开。'))
+    socket.addEventListener('close', () => failPending('豆包桌面客户端连接已关闭。'))
   }
 
-  static async connect(url: string): Promise<DesktopPage> {
+  static async connect(
+    url: string,
+    options: { signal?: AbortSignal | undefined; timeout?: number | undefined } = {},
+  ): Promise<DesktopPage> {
     const socket = openSocket(url)
     if (socket === undefined) throw new DesktopBridgeError('当前 Node 没有 WebSocket，无法连接豆包桌面客户端。', 'desktop_unsupported')
+    // A handshake that never opens or errors would hang forever, and the caller
+    // waits for it INSIDE its own start deadline — so without this the 45 s
+    // budget could not interrupt it and a cancelled chat kept the queue busy.
+    const timeout = options.timeout ?? CALL_TIMEOUT_MS
     await new Promise<void>((resolve, reject) => {
-      socket.addEventListener('open', () => resolve())
-      socket.addEventListener('error', () => reject(new DesktopBridgeError('无法连接豆包桌面客户端调试端口。', 'desktop_unreachable')))
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const settle = (finish: () => void): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onAbort)
+        finish()
+      }
+      const onAbort = (): void => settle(() => reject(options.signal?.reason ?? abortError()))
+      throwIfAborted(options.signal)
+      socket.addEventListener('open', () => settle(resolve))
+      socket.addEventListener('error', () => settle(() =>
+        reject(new DesktopBridgeError('无法连接豆包桌面客户端调试端口。', 'desktop_unreachable'))))
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+      if (timeout > 0) {
+        timer = setTimeout(() => settle(() => reject(new DesktopBridgeError(
+          `连接豆包桌面客户端超过 ${Math.round(timeout / 1000)} 秒未完成。`, 'desktop_timeout', 504,
+        ))), timeout)
+      }
+    }).catch((error: unknown) => {
+      // A half-open socket must not stay in the process: the next attempt needs
+      // a fresh handshake against whatever page exists by then.
+      try { socket.close() } catch { /* already gone */ }
+      throw error
     })
     return new DesktopPage(socket)
   }
@@ -302,7 +355,7 @@ async function ensureDesktopPage(signal?: AbortSignal): Promise<DesktopPage> {
     if (Number.isInteger(saved) && saved > 0 && saved < 65536) {
       const existing = await findChatTarget(saved)
       if (existing?.webSocketDebuggerUrl !== undefined) {
-        desktopPage = await DesktopPage.connect(existing.webSocketDebuggerUrl)
+        desktopPage = await DesktopPage.connect(existing.webSocketDebuggerUrl, { signal, timeout: START_TIMEOUT_MS })
         return desktopPage
       }
     }
@@ -333,13 +386,16 @@ async function ensureDesktopPage(signal?: AbortSignal): Promise<DesktopPage> {
   } catch (error) {
     throw new DesktopBridgeError(`启动豆包桌面客户端失败：${(error as Error).message}`, 'desktop_launch')
   }
-  writeFileSync(portFile, String(port))
+  writeJsonAtomic(portFile, Number(port))
   const deadline = Date.now() + START_TIMEOUT_MS
   while (Date.now() < deadline) {
     throwIfAborted(signal)
     const target = await findChatTarget(port)
     if (target?.webSocketDebuggerUrl !== undefined) {
-      desktopPage = await DesktopPage.connect(target.webSocketDebuggerUrl)
+      desktopPage = await DesktopPage.connect(target.webSocketDebuggerUrl, {
+        signal,
+        timeout: Math.max(1_000, deadline - Date.now()),
+      })
       return desktopPage
     }
     await sleep(400, signal)
@@ -604,16 +660,34 @@ const effortName = (value: string | undefined): string | undefined => {
 
 function pausePath(): string { return join(desktopDataDir(), 'pause.json') }
 
+/**
+ * In-process copy of the persisted pause.
+ *
+ * The file is the cross-process record, but it is also the one thing that must
+ * not decide a turn's outcome: a full or read-only disk would otherwise replace
+ * a finished reply (or a 429 with its wait) with an unrelated EACCES. Keeping
+ * the deadline in memory means a failed write only loses the cross-restart
+ * persistence, not the turn.
+ */
+let desktopPauseUntil = 0
+
 function pausedUntil(): number {
+  const memory = desktopPauseUntil > Date.now() ? desktopPauseUntil : 0
   try {
     const value = JSON.parse(readFileSync(pausePath(), 'utf8')) as { until?: unknown }
-    return typeof value.until === 'number' ? value.until : 0
-  } catch { return 0 }
+    const persisted = typeof value.until === 'number' && value.until > Date.now() ? value.until : 0
+    return Math.max(memory, persisted)
+  } catch { return memory }
 }
 
+/** Record a pause. A failed write is reported, never thrown into the turn. */
 function setDesktopPause(until: number): void {
-  mkdirSync(desktopDataDir(), { recursive: true })
-  writeFileSync(pausePath(), JSON.stringify({ until }), 'utf8')
+  desktopPauseUntil = until > Date.now() ? until : 0
+  try {
+    writeJsonAtomic(pausePath(), { until })
+  } catch (error) {
+    process.stderr.write(`[desktop] 暂停记录未能写盘，仅在本进程生效：${(error as Error).message}\n`)
+  }
 }
 
 let desktopQueue: Promise<unknown> = Promise.resolve()
@@ -683,16 +757,26 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
       const filled = await page.eval(fillComposer(text), { signal })
       if (typeof filled !== 'number' || filled < 0) throw new DesktopBridgeError('没有找到豆包桌面客户端的输入框。', 'desktop_ui')
       if (filled === 0) throw new DesktopBridgeError('输入框为空，无法发送请求。', 'desktop_ui')
-      const sentClick = await page.eval(SEND, { signal })
-      if (sentClick !== true) await page.key('Enter', { keyCode: 13, text: '\r' })
-      const start = Date.now()
-      let changed = start
-      let sent = false
-      let awayAt = 0
-      let wait = 150
-      let last: DesktopRead | undefined
+      /**
+       * Everything from the FIRST submit attempt is inside the stop scope.
+       *
+       * The click can land and the CDP reply can then be lost to a cancellation,
+       * which used to leave the try block before it started — so a task Doubao
+       * had already accepted kept running with nobody reading it. `mayHaveSent`
+       * marks the point after which a bounded STOP is attempted on every exit.
+       */
+      let mayHaveSent = false
       let done = false
       try {
+        mayHaveSent = true
+        const sentClick = await page.eval(SEND, { signal })
+        if (sentClick !== true) await page.key('Enter', { keyCode: 13, text: '\r' })
+        const start = Date.now()
+        let changed = start
+        let sent = false
+        let awayAt = 0
+        let wait = 150
+        let last: DesktopRead | undefined
         for (;;) {
           await sleep(wait, signal)
           let read: DesktopRead | undefined
@@ -741,6 +825,15 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
             wait = Math.min(900, Math.max(150, Math.round(wait * 1.5)))
           }
           if (read.finished) {
+            // Quota first: a spent-allowance notice is a complete reply with no
+            // pictures. Checking "no image" before it reported a plain 502 and
+            // skipped the pause, so the next turn hit the same wall immediately.
+            const notice = spentNotice(read.text)
+            if (notice !== undefined) {
+              const wait = quotaNoticeBackoffMs(notice)
+              setDesktopPause(Date.now() + wait)
+              throw new DesktopBridgeError(`豆包：${notice.words}`, 'desktop_quota', 429, wait)
+            }
             if (options.images === true && read.images.length === 0) {
               throw new DesktopBridgeError(read.text.trim() !== '' ? `豆包这次没有生成图片：${read.text.trim().slice(0, 300)}` : '豆包这次没有生成图片。', 'desktop_no_image', 502)
             }
@@ -754,7 +847,7 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
           if (now - start > TOTAL_TIMEOUT_MS) throw new DesktopBridgeError('豆包的回复超过了 15 分钟。', 'desktop_timeout', 504)
         }
       } finally {
-        if (!done) {
+        if (!done && mayHaveSent) {
           try { await page.eval(STOP, { timeout: 5_000 }) } catch { /* the task may already be done */ }
         }
       }
@@ -768,13 +861,8 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
   })
 }
 
+/** A turn that ended as real output proves the allowance is back. */
 function finalizeDesktopRead(read: DesktopRead): DesktopRead {
-  const notice = spentNotice(read.text)
-  if (notice !== undefined) {
-    const wait = quotaNoticeBackoffMs(notice)
-    setDesktopPause(Date.now() + wait)
-    throw new DesktopBridgeError(`豆包：${notice.words}`, 'desktop_quota', 429, wait)
-  }
   setDesktopPause(0)
   return read
 }

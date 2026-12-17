@@ -266,6 +266,8 @@ describe('per-account throttle survives host restart', () => {
     const state = JSON.parse(readFileSync(statePath, 'utf8')) as {
       accounts?: Record<string, { throttleUntil?: number }>
     }
-    expect(state.accounts?.[keyFor('expired-pause')]?.throttleUntil).toBeUndefined()
+    // An EXPLICIT zero, not a missing field: a running host must be able to tell
+    // "a successful turn / --resume cleared this" from "the write never landed".
+    expect(state.accounts?.[keyFor('expired-pause')]?.throttleUntil).toBe(0)
   })
 })

@@ -1078,7 +1078,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       ? classifyDoubaoFailure(error)
       : 'network'
     const message = (error as Error)?.message ?? 'Doubao upstream failed'
-    const status = KIND_STATUS[kind]
+    // A desktop-bridge failure describes the CLIENT (400 oversized prompt, 401
+    // signed-out window, 504 stalled UI). Collapsing it into the kind's generic
+    // status would tell a caller "502 upstream" for a request it can fix itself.
+    const status = error instanceof DoubaoUpstreamError && error.desktop && error.httpStatus !== undefined
+      ? error.httpStatus
+      : KIND_STATUS[kind]
     // The retry flag is decided by the failure, not by its class: a transport
     // error before any byte is worth retrying, while an HTTP 400 or a truncated
     // stream is not. Only genuinely transient failures may carry a retryable
@@ -1616,6 +1621,15 @@ function createTurnStopper(): {
           flushEmulatedText()
         }
       },
+      // The desktop bridge has no thread id, so it reports acceptance itself.
+      // Without this an emulated desktop turn held its prose until the task
+      // finished, even though the text was already rendered and safe to stream.
+      onAccepted: () => {
+        if (!turnAccepted) {
+          turnAccepted = true
+          flushEmulatedText()
+        }
+      },
     }
     // Rebound when the turn moves to another account: see `freshTurnFor`.
     let attemptPrompt = prompt
@@ -1646,9 +1660,13 @@ function createTurnStopper(): {
         // A spent-allowance notice is held before reaching the client, so it
         // leaves nothing duplicated if a healthy pool member serves the turn.
         // Reasoning or real prose would still block failover as before.
+        //
+        // The ACK alone is not "started" for THIS case: the notice arrives as a
+        // finished reply (SSE_ACK → notice → SSE_REPLY_END), and the notice was
+        // held, so the thread is done and nothing the user can see exists yet.
         const heldQuotaNotice = failureKind === 'quota_exhausted' && !visibleContentSent && !sawVisibleReasoning
         if (switchAccountForRetry(accounting, error, attempt, {
-          started: turnAccepted,
+          started: turnAccepted && !heldQuotaNotice,
           output: sawUpstreamOutput && !heldQuotaNotice,
         })) {
           // The thread belongs to the account that just failed. Resending its id
@@ -1667,6 +1685,11 @@ function createTurnStopper(): {
           quotaNoticePending = ''
           sawUpstreamOutput = false
           sawVisibleReasoning = false
+          // The new account opens its own thread: the old ACK and stopper state
+          // describe a turn that no longer exists, and leaving them set would
+          // suppress this account's own acceptance flush and stop request.
+          turnAccepted = false
+          stopper.reset()
           continue
         }
         // Nothing visible has gone out, so a relabel is still safe: an oversized
