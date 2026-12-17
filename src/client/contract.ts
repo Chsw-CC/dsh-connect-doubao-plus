@@ -527,3 +527,19 @@ export const DOUBAO_QQ_GROUP_URL = 'https://qm.qq.com/q/BIzP9pJOwM'
 export const DOUBAO_REPO_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'
 export const DOUBAO_REPO_STAR_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus'
 export const DOUBAO_REPO_ISSUES_URL = 'https://github.com/Chsw-CC/dsh-connect-doubao-plus/issues'
+
+/* ------------------------------------------------------------------ *
+ * Desktop bridge
+ * ------------------------------------------------------------------ */
+
+/** Desktop-bridge switch: GET reports state, POST flips it. */
+export const DOUBAO_DESKTOP_PATH = '/plugins/dsh-connect-doubao-plus/desktop'
+
+export interface DoubaoDesktopView {
+  ok: boolean
+  enabled: boolean
+  available: boolean
+  appPath: string | null
+  /** Set when an environment variable overrides the file. */
+  envOverride: 'on' | 'off' | null
+}

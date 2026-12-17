@@ -63,6 +63,7 @@ const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
+import { DoubaoDesktopSection } from './DoubaoDesktopSection.tsx'
 import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
 import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
 
@@ -1291,6 +1292,13 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
       </div>
+
+      {/*
+        The desktop bridge sits after the tool switch because it REPLACES the
+        transport everything above describes — a reader who turns it on should
+        have already seen what the plugin does on its own channel.
+      */}
+      <DoubaoDesktopSection t={t} />
 
       <DoubaoImagegenSection t={t} />
       </div>

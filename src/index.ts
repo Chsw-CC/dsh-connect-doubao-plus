@@ -30,9 +30,16 @@ import {
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
   registerDoubaoAboutImageRoute,
+  registerDoubaoDesktopRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
+import {
+  desktopBridgeAppPath,
+  desktopBridgeEnabled,
+  desktopBridgeEnvOverride,
+  setDesktopBridgeEnabled,
+} from './doubao-desktop.ts'
 import type { WebServerLike } from './doubao-status.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
@@ -146,11 +153,13 @@ export {
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
   registerDoubaoAboutImageRoute,
+  registerDoubaoDesktopRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_ACCOUNTS_PATH,
   DOUBAO_ACTIVITY_PATH,
   DOUBAO_QQ_GROUP_IMAGE_PATH,
   DOUBAO_QQ_GROUP_NUMBER,
+  DOUBAO_DESKTOP_PATH,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
@@ -591,6 +600,22 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
         }))
         routes.push(registerDoubaoActivityRoute(routeCtx))
         routes.push(registerDoubaoAboutImageRoute(routeCtx))
+        routes.push(registerDoubaoDesktopRoute(routeCtx, {
+          status: () => {
+            const appPath = desktopBridgeAppPath()
+            return {
+              ok: true,
+              enabled: desktopBridgeEnabled(),
+              available: appPath !== undefined,
+              appPath: appPath ?? null,
+              envOverride: desktopBridgeEnvOverride(),
+            }
+          },
+          setEnabled: (enabled) => { setDesktopBridgeEnabled(enabled) },
+          // The switch is read per request, so no restart is needed; clearing
+          // the activity trail is enough to make the change visible.
+          onChanged: () => { onSettingsChanged() },
+        }))
         routes.push(registerDoubaoImagegenRoute(routeCtx, {
           status: () => ({
             enabled: shim?.imagesEnabled() === true,

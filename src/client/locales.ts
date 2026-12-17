@@ -236,6 +236,22 @@ export const zh = {
   'about.version': '版本 {version}',
   'about.license': 'MIT 许可',
   'about.footer': '基于 Wahwayhale/dsh-connect-doubao 的 Plus 分支，独立维护。',
+
+  // ---- desktop bridge switch ----
+  'desktop.title': '真实桌面客户端桥接',
+  'desktop.note': '开启后，对话与生图改由真实豆包工作 / 豆包桌面客户端发出：每轮新建「工作任务」，切到云电脑，按模型与推理强度发送完整上下文，再读取页面回复。用它自己的登录，不读取扫码 Cookie，也不参与账号池。失败时直接报错，不会偷偷改走直连。',
+  'desktop.toggle': '对话走桌面客户端',
+  'desktop.enabled': '已开启',
+  'desktop.disabled': '已关闭',
+  'desktop.on': '已开启：对话与生图由豆包桌面客户端发出。',
+  'desktop.off': '已关闭：对话回到插件直连通道。',
+  'desktop.unavailable': '未找到豆包工作 / 豆包桌面客户端。请安装客户端，或设置 DSH_DOUBAO_DESKTOP_APP 指向可执行文件。',
+  'desktop.appPath': '客户端：{path}',
+  'desktop.envOff': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=0 正在强制关闭，此开关不会生效。',
+  'desktop.envOn': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=1 正在强制开启，此开关不会生效。',
+  'desktop.textOnly': '桌面桥接只接收文本：带图片的会话请先关闭它，再走直连或官方页面。',
+  'desktop.loginHint': '首次使用请运行 dsh-connect-doubao-plus-doctor --desktop-login，在专属窗口完成一次登录。',
+  'desktop.failed': '切换失败：{reason}',
 } as const
 
 /** Every key the card can ask for. */
@@ -468,6 +484,22 @@ export const en: Record<DoubaoCardKey, string> = {
   'about.version': 'Version {version}',
   'about.license': 'MIT licensed',
   'about.footer': 'The Plus fork of Wahwayhale/dsh-connect-doubao, maintained independently.',
+
+  // ---- desktop bridge switch ----
+  'desktop.title': 'Real desktop-client bridge',
+  'desktop.note': 'When on, chat and image generation go through the real Doubao Work / Doubao desktop app: every turn opens a new 工作任务, switches to 云电脑, sends the full context with the model and reasoning effort, then reads the rendered reply. It uses the client’s own sign-in, never reads the QR cookies, and stays out of the account pool. A failure is reported as such instead of silently falling back to direct.',
+  'desktop.toggle': 'Send chat through the desktop client',
+  'desktop.enabled': 'On',
+  'desktop.disabled': 'Off',
+  'desktop.on': 'On: chat and image generation are sent by the Doubao desktop client.',
+  'desktop.off': 'Off: chat is back on the plugin’s direct channel.',
+  'desktop.unavailable': 'No Doubao Work / Doubao desktop app was found. Install it, or point DSH_DOUBAO_DESKTOP_APP at the executable.',
+  'desktop.appPath': 'Client: {path}',
+  'desktop.envOff': 'DSH_DOUBAO_DESKTOP_BRIDGE=0 in the host environment forces this off, so the switch cannot take effect.',
+  'desktop.envOn': 'DSH_DOUBAO_DESKTOP_BRIDGE=1 in the host environment forces this on, so the switch cannot take effect.',
+  'desktop.textOnly': 'The desktop bridge accepts text only: turn it off before sending image attachments, then use direct or the official page.',
+  'desktop.loginHint': 'First run: dsh-connect-doubao-plus-doctor --desktop-login, then sign in once in the dedicated window.',
+  'desktop.failed': 'Could not switch: {reason}',
 }
 
 /** Locale namespace registered by the browser-plugin entry. */

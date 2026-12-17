@@ -146,6 +146,20 @@ export function desktopBridgeStatus(): { enabled: boolean; available: boolean; a
   }
 }
 
+/**
+ * The environment override, if one is set.
+ *
+ * `desktopBridgeEnabled()` lets the environment win at request time, so a panel
+ * toggle that only writes the file would appear to work and change nothing. The
+ * card needs this value to say so instead of lying.
+ */
+export function desktopBridgeEnvOverride(): 'on' | 'off' | null {
+  const env = process.env.DSH_DOUBAO_DESKTOP_BRIDGE
+  if (env === '0') return 'off'
+  if (env === '1') return 'on'
+  return null
+}
+
 const abortError = (): Error => {
   const error = new Error('The operation was aborted')
   error.name = 'AbortError'
