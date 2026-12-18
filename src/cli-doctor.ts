@@ -44,6 +44,9 @@ import {
   desktopBridgeStatus,
   openDesktopWindow,
   describeDesktopTaskList,
+  tidyDesktopConversations,
+  DESKTOP_TIDY_PROJECT,
+  closeDesktopBridgePage,
   setDesktopBridgeEnabled,
 } from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -467,6 +470,7 @@ async function runCli(): Promise<void> {
     } catch (error) {
       process.stderr.write(`打开真实桌面客户端失败：${error instanceof Error ? error.message : String(error)}\n`)
       process.exitCode = 1
+      closeDesktopBridgePage()
       return
     }
     process.stdout.write(
@@ -476,6 +480,7 @@ async function runCli(): Promise<void> {
         : '窗口尚未登录。请在这个独立窗口完成一次豆包登录；登录后回到 DSH 发消息即可，不需要重新扫码。\n')
       + `窗口：${opened.url}\n`,
     )
+    closeDesktopBridgePage()
     return
   }
   if (process.argv.includes('--desktop-dom')) {
@@ -487,6 +492,27 @@ async function runCli(): Promise<void> {
       process.stderr.write(`读取桌面客户端任务列表失败：${error instanceof Error ? error.message : String(error)}\n`)
       process.exitCode = 1
     }
+    closeDesktopBridgePage()
+    return
+  }
+  if (process.argv.includes('--desktop-tidy')) {
+    // Bulk tidy: file every conversation still under 最近 into the project.
+    // The per-turn hook only handles the conversation that turn created, so this
+    // catches up conversations that existed before the hook was installed.
+    try {
+      const done = await tidyDesktopConversations()
+      process.stdout.write(
+        `已收纳 ${String(done.moved)} 个对话到项目「${DESKTOP_TIDY_PROJECT}」。\n`
+        + (done.failed.length === 0
+          ? ''
+          : `有 ${String(done.failed.length)} 个没有移动成功（菜单结构可能变了）：${done.failed.join(', ')}\n`),
+      )
+      if (done.failed.length > 0) process.exitCode = 1
+    } catch (error) {
+      process.stderr.write(`收纳桌面客户端对话失败：${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = 1
+    }
+    closeDesktopBridgePage()
     return
   }
   if (process.argv.includes('--fingerprint')) {

@@ -6,7 +6,7 @@
  * "this account has no activity", and a scheduler must not retry a dead session
  * into a loop. None of that is visible in a happy-path test.
  */
-import { rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -22,6 +22,7 @@ import {
   startDoubaoAutoCheckin,
 } from '../src/doubao-checkin.ts'
 import { CheckinBrowserError } from '../src/doubao-checkin-browser.ts'
+import { listActivities, resetActivityCache } from '../src/doubao-activity.ts'
 
 /**
  * While the check-in surface is SEALED the module refuses before touching the
@@ -95,11 +96,18 @@ function jsonResponse(payload: unknown, status = 200): Response {
 let calls: string[]
 /** Per-test cooldown file, so no test inherits another's refusal. */
 let statePath: string
+/** Per-test HOME, so `recordActivity` never appends to the maintainer's own log. */
+let home: string
+const originalHome = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }
 
 beforeEach(() => {
   calls = []
   authState.session = 'test'
   browserClaim.impl.mockReset()
+  home = mkdtempSync(join(tmpdir(), 'dsh-doubao-checkin-home-'))
+  process.env.USERPROFILE = home
+  process.env.HOME = home
+  resetActivityCache()
   statePath = join(tmpdir(), `checkin-state-${String(process.pid)}-${String(Math.random()).slice(2)}.json`)
   process.env.DSH_DOUBAO_CHECKIN_STATE = statePath
   rmSync(statePath, { force: true })
@@ -111,6 +119,11 @@ afterEach(() => {
   invalidateCheckinCache()
   delete process.env.DSH_DOUBAO_CHECKIN_STATE
   rmSync(statePath, { force: true })
+  rmSync(home, { recursive: true, force: true })
+  if (originalHome.USERPROFILE === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = originalHome.USERPROFILE
+  if (originalHome.HOME === undefined) delete process.env.HOME
+  else process.env.HOME = originalHome.HOME
 })
 
 describe('beijingDayKey', () => {
@@ -297,6 +310,9 @@ describe.skipIf(CHECKIN_SEALED)('claimDoubaoCheckin', () => {
 describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
   it('stops after the daily attempt budget instead of launching a browser every tick', async () => {
     browserClaim.impl.mockRejectedValue(new CheckinBrowserError('上游暂时失败', 'CHECKIN_UPSTREAM_ERROR'))
+    // The scheduler reads the panel first; make that read fail so the browser
+    // path is the one exercised (and no real network request is made).
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed') }))
     const seen: string[] = []
     const handle = startDoubaoAutoCheckin({
       enabled: () => true,
@@ -316,6 +332,7 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
 
   it('leaves an hour between failed attempts', async () => {
     browserClaim.impl.mockRejectedValue(new CheckinBrowserError('上游暂时失败', 'CHECKIN_UPSTREAM_ERROR'))
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed') }))
     const handle = startDoubaoAutoCheckin({
       enabled: () => true,
       tickMs: 60_000,
@@ -345,8 +362,9 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
   })
 
   it('claims once and then leaves the day settled', async () => {
-    browserClaim.impl.mockResolvedValue({ status: 'claimed', reward: 200 })
-    const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: true })))
+    let claimed = false
+    browserClaim.impl.mockImplementation(async () => { claimed = true; return { status: 'claimed', reward: 200 } })
+    const fetchMock = vi.fn(async () => jsonResponse(panelBody({ checked: claimed })))
     vi.stubGlobal('fetch', fetchMock)
     const seen: string[] = []
     const handle = startDoubaoAutoCheckin({
@@ -360,11 +378,18 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
     handle.stop()
     expect(seen).toEqual(['claimed'])
     expect(second).toBeNull()
+    // Exactly one success row for the day, written only when the grant landed.
+    expect(listActivities().filter((e) => e.category === 'checkin')).toHaveLength(1)
+    expect(listActivities()[0]?.title).toBe('自动签到成功')
   })
 
   it('settles each account independently after an automatic account switch', async () => {
-    browserClaim.impl.mockResolvedValue({ status: 'claimed', reward: 200 })
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: true }))))
+    const claimedSessions = new Set<string>()
+    browserClaim.impl.mockImplementation(async () => {
+      claimedSessions.add(authState.session)
+      return { status: 'claimed', reward: 200 }
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: claimedSessions.has(authState.session) }))))
     const seen: string[] = []
     const handle = startDoubaoAutoCheckin({
       enabled: () => true,
@@ -384,4 +409,47 @@ describe.skipIf(CHECKIN_SEALED)('startDoubaoAutoCheckin', () => {
     expect(seen).toEqual(['claimed', 'claimed'])
     expect(browserClaim.impl).toHaveBeenCalledTimes(2)
   }, 10_000)
+
+  it('does not relaunch the browser or log a row when a restart finds today already claimed', async () => {
+    // Reproduces the repeated "自动签到已领取" wall: `settledDayByAccount` is
+    // in-memory, so a host restart forgot the day. The old sweep went straight
+    // to a browser claim, got the idempotent 'already' answer, and recorded a
+    // fresh success row each time.
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(panelBody({ checked: true }))))
+    const seen: string[] = []
+    const handle = startDoubaoAutoCheckin({
+      enabled: () => true,
+      onResult: (view) => seen.push(view.outcome),
+      tickMs: 60_000,
+      firstTickMs: 60_000,
+    })
+    const first = await handle.runNow()
+    const second = await handle.runNow()
+    handle.stop()
+    expect(first).toBeNull()
+    expect(second).toBeNull()
+    expect(browserClaim.impl).not.toHaveBeenCalled()
+    expect(seen).toEqual([])
+    expect(listActivities().filter((e) => e.category === 'checkin')).toEqual([])
+  })
+
+  it('does not log an already-claimed outcome as a new check-in success', async () => {
+    // Panel read failed (not decisive) → browser claim runs, but between the
+    // two reads another device claimed: the browser answers 'already'. That is
+    // not a grant this process landed, so no success row may be written.
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValue(jsonResponse(panelBody({ checked: true })))
+    vi.stubGlobal('fetch', fetchMock)
+    browserClaim.impl.mockResolvedValue({ status: 'already', reward: 200 })
+    const handle = startDoubaoAutoCheckin({
+      enabled: () => true,
+      tickMs: 60_000,
+      firstTickMs: 60_000,
+    })
+    const result = await handle.runNow()
+    handle.stop()
+    expect(result?.outcome).toBe('already')
+    expect(listActivities().filter((e) => e.category === 'checkin')).toEqual([])
+  })
 })
