@@ -1770,7 +1770,7 @@ async function streamOnce(
   // identity is the mismatch that invites 710022004, and the fix is one command.
   if (!isTask && identity === null && !warnedMissingFingerprint) {
     warnedMissingFingerprint = true
-    process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-doctor --fingerprint\n')
+    process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-plus-doctor --fingerprint\n')
   }
   const url = buildQueryUrl(CHAT_ENDPOINT, msToken, identity)
   const headers = buildHeaders(credentials, {
@@ -2576,7 +2576,7 @@ export async function streamChat(
   if (isRiskChallengeFailure(lastError) && plan.reason === 'risk-rescue') {
     throw new DoubaoUpstreamError(
       '豆包风控在两条路径上都要求验证（插件直连与官方页面都被要求过滑块），这是账号级风控，只能由人完成验证。'
-      + '运行 dsh-connect-doubao-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
+      + '运行 dsh-connect-doubao-plus-doctor --verify 打开官方页面过滑块，再 --resume 解除本地冷却。',
       CODE_RATE_LIMITED,
       true,
       { kind: 'rate_limited' },
@@ -3254,7 +3254,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       if (rateLimited) {
         throw new DoubaoUpstreamError(
           '豆包要求滑块人机验证（710022004）。请在官方页面人工完成验证后重试——插件不会也无法绕过。'
-          + '如果随后被本地冷却拦住，完成验证后运行 dsh-connect-doubao-doctor --resume 立即解除。',
+          + '如果随后被本地冷却拦住，完成验证后运行 dsh-connect-doubao-plus-doctor --resume 立即解除。',
           code,
           true,
         )
@@ -3711,7 +3711,7 @@ export const DOUBAO_ERROR_HINTS: Readonly<Record<DoubaoErrorKind, string>> = {
   throttled: '上游限流，请等待冷却结束后再试。',
   rate_limited:
     '豆包返回了滑块人机验证判定（710022004 + extra.decision 的 verify/slide）—— 插件不会也无法绕过。'
-    + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-doctor --fingerprint，'
+    + '先对齐网页身份（多数情况就是它引起的）：dsh-connect-doubao-plus-doctor --fingerprint，'
     + '再 --resume 解除本地冷却；仍被要求验证时用 --verify 打开官方页面人工过滑块；'
     + '想彻底避开就用 --relay on 让对话请求走真实浏览器。',
   quota_exhausted:
@@ -3792,10 +3792,10 @@ export function describeDoubaoFailure(error: unknown): string {
     // not exist; the only useful next step is the local reset.
     if (error.local && error.kindHint === 'throttled') return error.message
     if (error.local && error.kindHint === 'quota_exhausted') {
-      return `${error.message}（本地已按账号暂停直连；额度恢复后会自动放行，若已升级订阅可运行 dsh-connect-doubao-doctor --resume 解除本地暂停。）`
+      return `${error.message}（本地已按账号暂停直连；额度恢复后会自动放行，若已升级订阅可运行 dsh-connect-doubao-plus-doctor --resume 解除本地暂停。）`
     }
     if (error.local) {
-      return `${error.message}（如果已经在官方页面完成过人机验证，运行 dsh-connect-doubao-doctor --resume 立即解除本地冷却。）`
+      return `${error.message}（如果已经在官方页面完成过人机验证，运行 dsh-connect-doubao-plus-doctor --resume 立即解除本地冷却。）`
     }
     return `${DOUBAO_ERROR_HINTS[classifyDoubaoFailure(error)]}（${error.message}）`
   }

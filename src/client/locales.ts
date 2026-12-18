@@ -254,6 +254,8 @@ export const zh = {
   'desktop.envOn': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=1 正在强制开启，此开关不会生效。',
   'desktop.textOnly': '桌面桥接只接收文本：带图片的会话请先关闭它，再走直连或官方页面。',
   'desktop.loginHint': '首次使用请运行 dsh-connect-doubao-plus-doctor --desktop-login，在专属窗口完成一次登录。',
+  'desktop.localFiles': '要处理本机文件（Word、PDF、表格等）时，豆包会把云电脑切换到这台电脑，从真实磁盘读取你指定的文件，再在本地完成编辑。这期间它会短暂接管桌面，请不要同时手动操作。',
+  'desktop.localFilesWarn': '这意味着桌面桥接能读写本机文件：只在你信任当前任务时开启，并在任务结束后关闭。',
   'desktop.failed': '切换失败：{reason}',
 } as const
 
@@ -502,6 +504,8 @@ export const en: Record<DoubaoCardKey, string> = {
   'desktop.envOn': 'DSH_DOUBAO_DESKTOP_BRIDGE=1 in the host environment forces this on, so the switch cannot take effect.',
   'desktop.textOnly': 'The desktop bridge accepts text only: turn it off before sending image attachments, then use direct or the official page.',
   'desktop.loginHint': 'First run: dsh-connect-doubao-plus-doctor --desktop-login, then sign in once in the dedicated window.',
+  'desktop.localFiles': 'To work on files that live on this machine (Word, PDF, spreadsheets), Doubao switches the cloud computer to this PC, reads the files you named from the real disk and edits them locally. It briefly takes over the desktop, so avoid working in it by hand meanwhile.',
+  'desktop.localFilesWarn': 'That means the bridge can read and write local files: enable it only for a task you trust, and turn it off when the task is done.',
   'desktop.failed': 'Could not switch: {reason}',
 }
 

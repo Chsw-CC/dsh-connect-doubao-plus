@@ -138,13 +138,13 @@ export async function runDoctor(): Promise<DoctorReport> {
       checks.push({
         name: 'identity',
         status: 'fail',
-        detail: '还没有网页身份，直连会以桌面端身份发请求（容易触发 710022004）；运行 dsh-connect-doubao-doctor --fingerprint',
+        detail: '还没有网页身份，直连会以桌面端身份发请求（容易触发 710022004）；运行 dsh-connect-doubao-plus-doctor --fingerprint',
       })
     } else if (/SamanthaDoubao/i.test(fingerprint.userAgent)) {
       checks.push({
         name: 'identity',
         status: 'fail',
-        detail: '记录的仍是桌面端身份（UA 带 SamanthaDoubao）；重新运行 dsh-connect-doubao-doctor --fingerprint',
+        detail: '记录的仍是桌面端身份（UA 带 SamanthaDoubao）；重新运行 dsh-connect-doubao-plus-doctor --fingerprint',
       })
     } else {
       checks.push({
@@ -411,7 +411,7 @@ async function runCli(): Promise<void> {
   if (relayFlag !== -1) {
     const mode = process.argv[relayFlag + 1]
     if (mode !== 'on' && mode !== 'off' && mode !== 'desktop') {
-      process.stdout.write('用法：dsh-connect-doubao-doctor --relay on|off|desktop\n')
+      process.stdout.write('用法：dsh-connect-doubao-plus-doctor --relay on|off|desktop\n')
       process.exitCode = 2
       return
     }
@@ -431,7 +431,7 @@ async function runCli(): Promise<void> {
       writeRelayEnabled(false)
       const status = desktopBridgeStatus()
       process.stdout.write(status.available
-        ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-doctor --desktop-login 在专属窗口完成一次登录。\n`
+        ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-plus-doctor --desktop-login 在专属窗口完成一次登录。\n`
         : `已写入 ${path}，但还没找到豆包工作 / 豆包桌面客户端。请安装客户端或设置 DSH_DOUBAO_DESKTOP_APP；在此之前请求会明确报错，不会偷偷回退直连。\n`)
       return
     }
@@ -450,7 +450,7 @@ async function runCli(): Promise<void> {
     if (mode === 'on' && !browserRelayAvailable()) {
       process.stdout.write(
         `已写入 ${relayConfigPath()}，但还没找到可用的浏览器配置。\n`
-        + '先运行 dsh-connect-doubao-doctor --verify 打开官方页面完成一次登录，之后对话才会走真实浏览器。\n',
+        + '先运行 dsh-connect-doubao-plus-doctor --verify 打开官方页面完成一次登录，之后对话才会走真实浏览器。\n',
       )
       return
     }
@@ -505,7 +505,7 @@ async function runCli(): Promise<void> {
     process.stdout.write(
       `已打开官方页面：${url}\n`
       + '如果页面出现滑块/人机验证，请在这一个人工浏览器里完成它（插件不会绕过）。\n'
-      + '验证完成后运行：dsh-connect-doubao-doctor --resume\n',
+      + '验证完成后运行：dsh-connect-doubao-plus-doctor --resume\n',
     )
     return
   }

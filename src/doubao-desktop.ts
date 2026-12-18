@@ -28,7 +28,6 @@ const START_TIMEOUT_MS = 45_000
 const QUERY_TIMEOUT_MS = 15_000
 const REPLY_TIMEOUT_MS = 180_000
 const TOTAL_TIMEOUT_MS = 900_000
-const SETTLE_MS = 5_000
 const MAX_PROMPT_CHARS = 900_000
 
 export class DesktopBridgeError extends Error {
@@ -587,6 +586,64 @@ const ACTS: Record<number, string> = {
   10063: '读写本地文件', 10066: '申请权限', 10068: '操作电脑', 10069: '操作浏览器',
   10071: '调用工具', 10083: '运行代码', 10086: '调用 MCP', 10087: '改代码', 10100: '操作电脑',
 }
+
+/**
+ * Put finished work tasks away so the client's list stays readable.
+ *
+ * Every bridge turn opens a NEW 工作任务 (there is no way to reuse one: each
+ * turn must not see the previous turn's rendering). Without tidying, a day of
+ * use leaves dozens of "工作任务" rows in the sidebar, which is the clutter this
+ * exists to prevent.
+ *
+ * Deliberately conservative:
+ *   * only touches rows that are FINISHED — a running task is never hidden;
+ *   * only acts when the client exposes a per-row "more" menu, so a layout
+ *     change degrades to "nothing happened" instead of clicking something
+ *     unknown;
+ *   * never deletes. It collapses/archives, so the transcript is still there if
+ *     the user opens the archive;
+ *   * best effort. A failure here must never fail the turn the user asked for.
+ */
+const TIDY = js(`
+  const norm = (s) => String(s || "").replace(/\\s+/g, "").trim();
+  const visible = (e) => {
+    if (!e || e.isConnected === false) return false;
+    const cls = String(e.getAttribute("class") || "");
+    if (cls.split(/\\s+/).includes("!hidden")) return false;
+    const r = e.getBoundingClientRect && e.getBoundingClientRect();
+    return !r || (r.width > 0 && r.height > 0);
+  };
+  const rows = $$("[data-testid=office_task_item], [data-testid=task_item], [data-testid=conversation_item]").filter(visible);
+  if (rows.length === 0) return { found: 0, tidied: 0 };
+  const running = (row) => /处理中|进行中|运行中|生成中/.test(row.innerText || "");
+  let tidied = 0;
+  for (const row of rows) {
+    if (running(row)) continue;
+    const more = $$("[role=button], button", row).find((b) => {
+      const t = norm(b.innerText);
+      const label = norm(b.getAttribute("aria-label"));
+      return t === "" || t === "…" || t === "..." || /更多|菜单/.test(label);
+    });
+    if (!more) continue;
+    more.click();
+    await wait(120);
+    const item = $$("[role=menuitem]").find((m) => {
+      const t = norm(m.innerText);
+      return t === "收起" || t === "归档" || t === "移入归档" || t === "收起任务";
+    });
+    if (item) { item.click(); tidied++; await wait(120); }
+    else { document.body.click(); await wait(80); }
+  }
+  return { found: rows.length, tidied };
+`)
+
+/**
+ * The tidying script, exposed for assertions only.
+ *
+ * Running it needs a live page; the tests use it to pin the two properties that
+ * matter (a running task is never hidden, and nothing is ever deleted).
+ */
+export const DESKTOP_TIDY_SCRIPT = TIDY
 const FULL_SIZE = [['image_ori', 'url'], ['image_preview', 'url'], ['image_preview_resize', 'url'], ['imageOri', 'url'], ['imagePreview', 'url'], ['imagePreviewResize', 'url']]
 
 const READ = js(`
@@ -754,7 +811,7 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
       const state = await page.eval(STATE, { signal })
       if (state?.signedIn !== true) {
         throw new DesktopBridgeError(
-          '豆包桌面客户端尚未登录。请运行 dsh-connect-doubao-doctor --desktop-login 打开专属窗口完成一次登录。',
+          '豆包桌面客户端尚未登录。请运行 dsh-connect-doubao-plus-doctor --desktop-login 打开专属窗口完成一次登录。',
           'desktop_signed_out', 401,
         )
       }
@@ -788,7 +845,6 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
         const start = Date.now()
         let changed = start
         let sent = false
-        let awayAt = 0
         let wait = 150
         let last: DesktopRead | undefined
         for (;;) {
@@ -808,18 +864,12 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
             continue
           }
           const now = Date.now()
-          if (read.runtime !== '') awayAt = 0
-          else if (read.mode === '' || read.mode.includes('云')) awayAt = 0
-          else awayAt ||= now
-          if (read.acts.length > 0 || read.runtime === 'local' || (read.runtime === '' && awayAt > 0 && now - awayAt >= SETTLE_MS)) {
-            if (options.images === true && read.images.length > 0) {
-              done = true
-              return finalizeDesktopRead(read)
-            }
-            throw new DesktopBridgeError(
-              `豆包的智能体没有只回复文字，而是开始自己动手（${read.acts.length > 0 ? read.acts.join('、') : read.runtime === 'local' ? '切到本地电脑' : '离开云电脑'}）。任务已停止，这次回复没有采用。`,
-              'desktop_acted', 502,
-            )
+          // Local-computer work keeps polling: see `desktopReadAbortReason`.
+          const abortReason = desktopReadAbortReason(read, options)
+          if (abortReason !== undefined) throw new DesktopBridgeError(abortReason, 'desktop_acted', 502)
+          if (options.images === true && read.acts.length > 0 && read.images.length > 0) {
+            done = true
+            return finalizeDesktopRead(read)
           }
           if (!sent) {
             if (read.sends > 0) sent = true
@@ -864,6 +914,13 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
         if (!done && mayHaveSent) {
           try { await page.eval(STOP, { timeout: 5_000 }) } catch { /* the task may already be done */ }
         }
+        /**
+         * Tidy AFTER the turn, never before the reply is read.
+         *
+         * Best effort on purpose: a layout change that hides the menu must not
+         * turn a successful answer into a failure, so the result is ignored.
+         */
+        try { await page.eval(TIDY, { timeout: 8_000 }) } catch { /* tidying is cosmetic */ }
       }
     } catch (error) {
       if (error instanceof DesktopBridgeError && (error.code === 'desktop_unreachable' || error.code === 'desktop_timeout')) {
@@ -904,6 +961,37 @@ function drawPrompt(prompt: string, n: number, size: string): string {
  */
 export async function desktopChat(prompt: string, options: DesktopChatOptions = {}): Promise<DesktopRead> {
   return askDesktop(prompt, options)
+}
+
+/**
+ * Whether a poll snapshot should end the task with an error.
+ *
+ * Extracted so the rule is testable without a live CDP page: the poll loop needs
+ * a browser, but the DECISION it makes on each snapshot does not.
+ *
+ * Local-computer work is deliberately NOT an abort. A task told to use files on
+ * this machine switches the cloud computer to the local one and reads them from
+ * the real disk, which is exactly what the user asked for — treating it as
+ * misbehaviour stopped the one turn it was meant to serve. Time bounds the turn
+ * instead: the caller's stall and total timers end a task that wanders off.
+ */
+export function desktopReadAbortReason(read: {
+  acts: readonly string[]
+  runtime: string
+  images: readonly string[]
+}, options: { images?: boolean } = {}): string | undefined {
+  // An image turn that already produced pictures is done, whatever it clicked on
+  // the way (the image tool itself registers as an act).
+  if (options.images === true && read.acts.length > 0 && read.images.length > 0) return undefined
+  // Local-computer work is the requested behaviour, so it is never an abort.
+  if (read.runtime === 'local') return undefined
+  // Cloud-side tool use IS still an abort: the user asked for an answer, not for
+  // Doubao to operate the virtual machine, and a task-mode turn has its own
+  // channel for real local work (see `desktop.localFiles` in the card).
+  if (read.acts.length > 0) {
+    return `豆包的智能体没有只回复文字，而是开始在云电脑上自己动手（${read.acts.join('、')}）。任务已停止，这次回复没有采用。`
+  }
+  return undefined
 }
 
 /** Ask Doubao's own Seedream image tool through a desktop 工作任务. */

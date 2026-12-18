@@ -15,3 +15,13 @@ process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '0'
 process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
 // A test must never drive (or spawn) a real browser.
 process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
+/**
+ * …and never drive the real desktop client either.
+ *
+ * The desktop bridge is a persisted switch in `~/.dsh`, so on a machine where
+ * the user has it ON, every test that reaches a turn would try to launch the
+ * Doubao desktop app and time out instead of exercising the code under test.
+ * A suite must not depend on the state of the machine it runs on. The tests that
+ * DO cover the bridge mock the module or set this variable themselves.
+ */
+process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
