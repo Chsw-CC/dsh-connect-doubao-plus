@@ -43,6 +43,7 @@ import { browserRelayAvailable, openOfficialChat } from './doubao-browser-relay.
 import {
   desktopBridgeStatus,
   openDesktopWindow,
+  describeDesktopTaskList,
   setDesktopBridgeEnabled,
 } from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -475,6 +476,17 @@ async function runCli(): Promise<void> {
         : '窗口尚未登录。请在这个独立窗口完成一次豆包登录；登录后回到 DSH 发消息即可，不需要重新扫码。\n')
       + `窗口：${opened.url}\n`,
     )
+    return
+  }
+  if (process.argv.includes('--desktop-dom')) {
+    // Read-only: see `describeDesktopTaskList`. Exists so task tidying can be
+    // verified against the real client instead of shipped on a guessed selector.
+    try {
+      process.stdout.write(`${await describeDesktopTaskList()}\n`)
+    } catch (error) {
+      process.stderr.write(`读取桌面客户端任务列表失败：${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = 1
+    }
     return
   }
   if (process.argv.includes('--fingerprint')) {

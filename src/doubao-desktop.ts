@@ -428,6 +428,72 @@ export async function openDesktopWindow(signal?: AbortSignal): Promise<{ url: st
   }
 }
 
+/**
+ * Print what the task list ACTUALLY looks like, without changing anything.
+ *
+ * Task tidying (`TIDY`) depends on selectors that could only be guessed from
+ * other parts of this file. Guessing wrong is safe — the script skips what it
+ * cannot recognise — but it is also invisible, so the feature would look broken
+ * with no explanation. This command replaces the guess with the real structure:
+ * it reports the rows the sidebar offers and the menu items their "more" button
+ * opens.
+ *
+ * Read-only by contract: it opens the menu, reads it, and closes it again. It
+ * never clicks an item and never deletes anything.
+ */
+export async function describeDesktopTaskList(signal?: AbortSignal): Promise<string> {
+  const page = await ensureDesktopPage(signal)
+  const probe = js(`
+    const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim().slice(0, 40);
+    const testid = (e) => (e && e.getAttribute && e.getAttribute("data-testid")) || "";
+    const visible = (e) => {
+      if (!e || e.isConnected === false) return false;
+      const cls = String(e.getAttribute("class") || "");
+      if (cls.split(/\\s+/).includes("!hidden")) return false;
+      const r = e.getBoundingClientRect && e.getBoundingClientRect();
+      return !r || (r.width > 0 && r.height > 0);
+    };
+    const candidates = $$("[data-testid]").filter((e) => {
+      const id = testid(e);
+      return visible(e) && /task|conversation|office|history|session/i.test(id);
+    });
+    const rows = candidates.map((e) => ({ id: testid(e), tag: e.tagName.toLowerCase(), text: norm(e.innerText) }));
+    let menu = [];
+    const first = candidates.find((e) => /task|conversation/i.test(testid(e)));
+    if (first) {
+      const more = $$("[role=button], button", first).find((b) => {
+        const t = norm(b.innerText);
+        const label = norm(b.getAttribute("aria-label"));
+        return t === "" || t === "…" || t === "..." || /更多|菜单/.test(label);
+      });
+      if (more) {
+        more.click();
+        await wait(250);
+        menu = $$("[role=menuitem]").map((m) => norm(m.innerText)).filter((t) => t !== "");
+        document.body.click();
+      }
+    }
+    return { rows, menu, url: location.href };
+  `)
+  const result = await page.eval(probe, { signal }) as {
+    rows?: Array<{ id: string; tag: string; text: string }>
+    menu?: string[]
+    url?: string
+  } | undefined
+  const rows = result?.rows ?? []
+  const menu = result?.menu ?? []
+  return [
+    `窗口：${String(result?.url ?? '')}`,
+    `候选任务行：${rows.length} 个`,
+    ...rows.slice(0, 20).map(row => `  - data-testid="${row.id}" <${row.tag}> ${row.text}`),
+    menu.length === 0
+      ? '未读到「更多」菜单（该行可能没有菜单按钮，或选择器需要调整）'
+      : `「更多」菜单项：${menu.join(' / ')}`,
+    '',
+    '以上仅为读取结果，未点击任何菜单项，也未删除任何任务。',
+  ].join('\n')
+}
+
 /** Close only this process's CDP socket; never kills the app. */
 export function closeDesktopBridgeForTests(): void {
   desktopPage?.close()
