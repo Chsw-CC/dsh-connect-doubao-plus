@@ -13,7 +13,7 @@
  * owns the full transcript, account/session policy, tool emulation, image
  * download and OpenAI-compatible response shaping.
  */
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { homedir } from 'node:os'
@@ -443,12 +443,101 @@ async function ensureDesktopPage(signal?: AbortSignal): Promise<DesktopPage> {
 export async function openDesktopWindow(signal?: AbortSignal): Promise<{ url: string; signedIn: boolean; name: string; appPath: string }> {
   const page = await ensureDesktopPage(signal)
   const state = await page.eval(STATE, { signal })
+  // This window is where a human signs in, so make sure it is visible even if
+  // an earlier bridge call had minimized it.
+  await restoreDesktopWindow()
   return {
     url: String(state?.url ?? ''),
     signedIn: state?.signedIn === true,
     name: String(state?.name ?? ''),
     appPath: desktopBridgeAppPath() ?? '',
   }
+}
+
+/** CDP port the bridge wrote for its dedicated client, if it has one. */
+function desktopDebugPort(): number | undefined {
+  try {
+    const port = Number(readFileSync(join(desktopDataDir(), 'port'), 'utf8').trim())
+    return Number.isInteger(port) && port > 0 && port < 65_536 ? port : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Minimize / restore the dedicated client window.
+ *
+ * The bridge runs the client in the background for the user; a full window
+ * popping up on every message is noise. Once a turn is admitted (and the
+ * account is signed in) the window is minimized. Sign-in is the exception:
+ * `openDesktopWindow` (--desktop-login) and the signed-out path in `askDesktop`
+ * restore it instead, so the login surface stays visible.
+ *
+ * CDP's Browser.getWindowForTarget answers "Browser window not found" on this
+ * Electron client, so on Windows the window is minimized through Win32
+ * ShowWindow. The process is selected by the bridge's own
+ * `--remote-debugging-port=<port>` (read from our port file): unique to the
+ * dedicated bridge instance, so the user's own 豆包 window is never touched.
+ * Elsewhere this is a best-effort no-op.
+ */
+async function controlDesktopWindow(action: 'minimize' | 'restore'): Promise<boolean> {
+  if (process.platform !== 'win32') return false
+  const port = desktopDebugPort()
+  if (port === undefined) return false
+  // Encoded as UTF-16LE (PowerShell -EncodedCommand) so no quoting can break
+  // the embedded C# or the port.
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class DshDoubaoWindow {
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+}
+"@
+$hit = $false
+$procs = Get-CimInstance Win32_Process -Filter "Name='Doubao.exe' OR Name='DoubaoWork.exe'"
+foreach ($p in $procs) {
+  if (-not $p.CommandLine) { continue }
+  if (-not $p.CommandLine.Contains('--remote-debugging-port=${String(port)}')) { continue }
+  if ($p.CommandLine.Contains('--type=')) { continue }
+  $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+  if (-not $proc -or $proc.MainWindowHandle -eq 0) { continue }
+  $ptr = [IntPtr]$proc.MainWindowHandle
+  if ('${action}' -eq 'minimize') {
+    if (-not [DshDoubaoWindow]::IsIconic($ptr)) { [DshDoubaoWindow]::ShowWindow($ptr, 6) | Out-Null }
+    if ([DshDoubaoWindow]::IsIconic($ptr)) { $hit = $true }
+  } else {
+    [DshDoubaoWindow]::ShowWindow($ptr, 9) | Out-Null
+    $hit = $true
+  }
+}
+if ($hit) { [Console]::Out.WriteLine('ok') } else { [Console]::Out.WriteLine('miss') }
+`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return await new Promise<boolean>((resolve) => {
+    try {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { windowsHide: true, timeout: 15_000 },
+        (error, stdout) => { resolve(error === null && String(stdout).includes('ok')) },
+      )
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+/** Put the dedicated client window out of the way for a chat turn. */
+export async function minimizeDesktopWindow(): Promise<boolean> {
+  return await controlDesktopWindow('minimize')
+}
+
+/** Bring the window back when the client needs the user to sign in. */
+export async function restoreDesktopWindow(): Promise<boolean> {
+  return await controlDesktopWindow('restore')
 }
 
 /**
@@ -1017,11 +1106,16 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
     try {
       const state = await page.eval(STATE, { signal })
       if (state?.signedIn !== true) {
+        // Signing in needs a visible window: undo a minimize from an earlier call.
+        await restoreDesktopWindow()
         throw new DesktopBridgeError(
           '豆包桌面客户端尚未登录。请运行 dsh-connect-doubao-plus-doctor --desktop-login 打开专属窗口完成一次登录。',
           'desktop_signed_out', 401,
         )
       }
+      // Signed in, so the bridge can work in the background: get the dedicated
+      // window out of the user's way for this call (best effort; never fails a turn).
+      await minimizeDesktopWindow()
       await step(page, NEW_TASK, '新建任务', signal)
       await step(page, CLOUD, '切换到云电脑', signal)
       const selectedModel = await pickModelWithFallback(page, options.model ?? '自动', signal)
