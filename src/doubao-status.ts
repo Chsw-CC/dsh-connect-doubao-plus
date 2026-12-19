@@ -703,8 +703,10 @@ export function registerDoubaoAuthRoute(
         return
       }
       const payload = (body ?? {}) as { action?: unknown }
-      if (payload.action !== 'login') {
-        json(res, 400, { error: 'action must be "login"' })
+      const action = payload.action
+      const addAccount = action === 'add-account'
+      if (action !== 'login' && !addAccount) {
+        json(res, 400, { error: 'action must be "login" or "add-account"' })
         return
       }
 
@@ -720,7 +722,9 @@ export function registerDoubaoAuthRoute(
         // button is easy to double-click and two windows are enough to trigger
         // it, so the second caller joins the first instead of fighting it.
         if (loginInFlight === undefined) {
-          loginInFlight = browserLogin().finally(() => { loginInFlight = undefined })
+          // add-account is the pool's QR entry: force a clean QR scan instead of
+          // returning whatever account the login browser already holds.
+          loginInFlight = browserLogin(addAccount ? { fresh: true } : {}).finally(() => { loginInFlight = undefined })
         }
         result = await loginInFlight
       } catch (error: unknown) {
@@ -735,11 +739,16 @@ export function registerDoubaoAuthRoute(
         return
       }
       try {
-        saveBrowserCredentials(result.pairs)
+        // Adding another account must not replace the active one's legacy
+        // session file; the registry is the source of truth once it exists.
+        if (!addAccount) saveBrowserCredentials(result.pairs)
         // Mirror the same scan into the multi-account registry. A failure here
         // must not lose a session the legacy file already holds, so it is
         // reported but the route still answers "signed in".
-        const registered = await registerLoggedInAccount(result.pairs)
+        const registered = await registerLoggedInAccount(
+          result.pairs,
+          addAccount ? { makeActive: false, joinPool: true } : {},
+        )
         if (registered.ok !== true) {
           recordActivity({
             category: 'account',
@@ -761,7 +770,18 @@ export function registerDoubaoAuthRoute(
         invalidateQuotaCache()
         invalidateDiscovery()
         deps.onSignedIn?.()
-        json(res, 200, authView())
+        json(res, 200, addAccount
+          ? {
+              ...authView(),
+              added: {
+                ok: registered.ok,
+                id: registered.id ?? null,
+                label: registered.label ?? null,
+                created: registered.created === true,
+                ...(registered.error === undefined ? {} : { error: registered.error }),
+              },
+            }
+          : authView())
       } catch (error: unknown) {
         json(res, 200, {
           ...authView(), signedIn: false,

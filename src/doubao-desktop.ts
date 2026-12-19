@@ -13,7 +13,7 @@
  * owns the full transcript, account/session policy, tool emulation, image
  * download and OpenAI-compatible response shaping.
  */
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { homedir } from 'node:os'
@@ -28,7 +28,6 @@ const START_TIMEOUT_MS = 45_000
 const QUERY_TIMEOUT_MS = 15_000
 const REPLY_TIMEOUT_MS = 180_000
 const TOTAL_TIMEOUT_MS = 900_000
-const SETTLE_MS = 5_000
 const MAX_PROMPT_CHARS = 900_000
 
 export class DesktopBridgeError extends Error {
@@ -224,6 +223,16 @@ async function findChatTarget(port: number): Promise<DesktopTarget | undefined> 
   return list?.find(target => target.type === 'page' && isChatUrl(target.url) && target.webSocketDebuggerUrl !== undefined)
 }
 
+/**
+ * The part of {@link DesktopPage} that task tidying uses.
+ *
+ * Declared separately so the tidy flow can be tested against a fake page: the
+ * real one needs a live browser, but the script it evaluates can be inspected.
+ */
+export interface DesktopTidyPage {
+  eval(expression: string, options?: { signal?: AbortSignal | undefined; timeout?: number | undefined }): Promise<any>
+}
+
 class DesktopPage {
   private nextId = 0
   private closed = false
@@ -359,6 +368,19 @@ class DesktopPage {
 
 let desktopPage: DesktopPage | undefined
 
+/**
+ * Drop the cached CDP connection.
+ *
+ * The client process keeps running; only our socket closes. CLI commands need
+ * this before returning: an open WebSocket keeps Node's event loop alive, so
+ * `doctor --desktop-login` / `--desktop-dom` / `--desktop-tidy` printed their
+ * output and then hung forever instead of exiting.
+ */
+export function closeDesktopBridgePage(): void {
+  desktopPage?.close()
+  desktopPage = undefined
+}
+
 async function ensureDesktopPage(signal?: AbortSignal): Promise<DesktopPage> {
   if (desktopPage !== undefined && !desktopPage.isClosed) return desktopPage
   desktopPage = undefined
@@ -421,12 +443,173 @@ async function ensureDesktopPage(signal?: AbortSignal): Promise<DesktopPage> {
 export async function openDesktopWindow(signal?: AbortSignal): Promise<{ url: string; signedIn: boolean; name: string; appPath: string }> {
   const page = await ensureDesktopPage(signal)
   const state = await page.eval(STATE, { signal })
+  // This window is where a human signs in, so make sure it is visible even if
+  // an earlier bridge call had minimized it.
+  await restoreDesktopWindow()
   return {
     url: String(state?.url ?? ''),
     signedIn: state?.signedIn === true,
     name: String(state?.name ?? ''),
     appPath: desktopBridgeAppPath() ?? '',
   }
+}
+
+/** CDP port the bridge wrote for its dedicated client, if it has one. */
+function desktopDebugPort(): number | undefined {
+  try {
+    const port = Number(readFileSync(join(desktopDataDir(), 'port'), 'utf8').trim())
+    return Number.isInteger(port) && port > 0 && port < 65_536 ? port : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Minimize / restore the dedicated client window.
+ *
+ * The bridge runs the client in the background for the user; a full window
+ * popping up on every message is noise. Once a turn is admitted (and the
+ * account is signed in) the window is minimized. Sign-in is the exception:
+ * `openDesktopWindow` (--desktop-login) and the signed-out path in `askDesktop`
+ * restore it instead, so the login surface stays visible.
+ *
+ * CDP's Browser.getWindowForTarget answers "Browser window not found" on this
+ * Electron client, so on Windows the window is minimized through Win32
+ * ShowWindow. The process is selected by the bridge's own
+ * `--remote-debugging-port=<port>` (read from our port file): unique to the
+ * dedicated bridge instance, so the user's own 豆包 window is never touched.
+ * Elsewhere this is a best-effort no-op.
+ */
+async function controlDesktopWindow(action: 'minimize' | 'restore'): Promise<boolean> {
+  if (process.platform !== 'win32') return false
+  const port = desktopDebugPort()
+  if (port === undefined) return false
+  // Encoded as UTF-16LE (PowerShell -EncodedCommand) so no quoting can break
+  // the embedded C# or the port.
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class DshDoubaoWindow {
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+}
+"@
+$hit = $false
+$procs = Get-CimInstance Win32_Process -Filter "Name='Doubao.exe' OR Name='DoubaoWork.exe'"
+foreach ($p in $procs) {
+  if (-not $p.CommandLine) { continue }
+  if (-not $p.CommandLine.Contains('--remote-debugging-port=${String(port)}')) { continue }
+  if ($p.CommandLine.Contains('--type=')) { continue }
+  $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+  if (-not $proc -or $proc.MainWindowHandle -eq 0) { continue }
+  $ptr = [IntPtr]$proc.MainWindowHandle
+  if ('${action}' -eq 'minimize') {
+    if (-not [DshDoubaoWindow]::IsIconic($ptr)) { [DshDoubaoWindow]::ShowWindow($ptr, 6) | Out-Null }
+    if ([DshDoubaoWindow]::IsIconic($ptr)) { $hit = $true }
+  } else {
+    [DshDoubaoWindow]::ShowWindow($ptr, 9) | Out-Null
+    $hit = $true
+  }
+}
+if ($hit) { [Console]::Out.WriteLine('ok') } else { [Console]::Out.WriteLine('miss') }
+`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return await new Promise<boolean>((resolve) => {
+    try {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { windowsHide: true, timeout: 15_000 },
+        (error, stdout) => { resolve(error === null && String(stdout).includes('ok')) },
+      )
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+/** Put the dedicated client window out of the way for a chat turn. */
+export async function minimizeDesktopWindow(): Promise<boolean> {
+  return await controlDesktopWindow('minimize')
+}
+
+/** Bring the window back when the client needs the user to sign in. */
+export async function restoreDesktopWindow(): Promise<boolean> {
+  return await controlDesktopWindow('restore')
+}
+
+/**
+ * Print what the task list ACTUALLY looks like, without changing anything.
+ *
+ * Task tidying (`TIDY`) depends on selectors that could only be guessed from
+ * other parts of this file. Guessing wrong is safe — the script skips what it
+ * cannot recognise — but it is also invisible, so the feature would look broken
+ * with no explanation. This command replaces the guess with the real structure:
+ * it reports the rows the sidebar offers and the menu items their "more" button
+ * opens.
+ *
+ * Read-only by contract: it opens the menu, reads it, and closes it again. It
+ * never clicks an item and never deletes anything.
+ */
+export async function describeDesktopTaskList(signal?: AbortSignal): Promise<string> {
+  const page = await ensureDesktopPage(signal)
+  const probe = `(() => {
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const active = /\\/chat\\/([0-9A-Za-z_-]+)/.exec(location.href);
+    const recent = Array.from(document.querySelectorAll('[data-testid=conversation-section] [data-testid=conversation-list-v2-item]'))
+      .map((e) => ({ id: e.getAttribute('data-conversation-id') || '', text: norm(e.innerText).slice(0, 60) }));
+    const projectSection = document.querySelector('[data-testid=project-grouped-section]');
+    return {
+      url: location.href,
+      activeId: active ? active[1] : '',
+      recent,
+      projectsText: projectSection ? norm(projectSection.innerText).slice(0, 200) : '',
+    };
+  })()`
+  const result = await page.eval(probe, { signal, timeout: 4_000 }) as {
+    url?: string
+    activeId?: string
+    recent?: Array<{ id: string; text: string }>
+    projectsText?: string
+  } | undefined
+  const recent = result?.recent ?? []
+  // Also read the first row's menu: opened with a synthetic mouse PointerEvent
+  // (the same way tidying opens it), labels read, then Escape closes it. No
+  // menu item is activated.
+  let menu: string[] = []
+  const firstId = recent[0]?.id
+  if (firstId) {
+    try {
+      const labels = await page.eval(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const row = Array.from(document.querySelectorAll('[data-testid=conversation-section] [data-testid=conversation-list-v2-item]')).find((e) => e.getAttribute('data-conversation-id') === ${JSON.stringify(firstId)});
+        if (!row) return [];
+        const more = row.querySelector('[data-testid=chat_list_item_more_button]');
+        if (!more) return [];
+        more.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false }));
+        await wait(400);
+        const items = Array.from(document.querySelectorAll('[role=menuitem]')).map((e) => String(e.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+        await wait(200);
+        return items;
+      })()`, { signal, timeout: 8_000 }) as unknown
+      if (Array.isArray(labels)) menu = labels.filter((v): v is string => typeof v === 'string')
+    } catch { /* diagnostics are best effort */ }
+  }
+  return [
+    `窗口：${String(result?.url ?? '')}`,
+    `当前对话：${String(result?.activeId ?? '')}`,
+    `「最近」中的对话：${recent.length} 个`,
+    ...recent.slice(0, 20).map(row => `  - ${row.id}  ${row.text}`),
+    `侧栏项目区：${String(result?.projectsText ?? '')}`,
+    menu.length === 0
+      ? '未读到「更多」菜单（该行可能没有菜单按钮，或菜单结构需要调整）'
+      : `「更多」菜单项：${menu.join(' / ')}`,
+    '',
+    '以上仅为读取结果，未点击任何菜单项，也未删除或移动任何对话。',
+  ].join('\n')
 }
 
 /** Close only this process's CDP socket; never kills the app. */
@@ -587,6 +770,154 @@ const ACTS: Record<number, string> = {
   10063: '读写本地文件', 10066: '申请权限', 10068: '操作电脑', 10069: '操作浏览器',
   10071: '调用工具', 10083: '运行代码', 10086: '调用 MCP', 10087: '改代码', 10100: '操作电脑',
 }
+
+/**
+ * Project that bridge-created conversations are filed into.
+ *
+ * The desktop client's sidebar keeps a 项目 (project) section above 最近
+ * (recent). Moving a conversation into a project takes it OUT of 最近, which is
+ * what keeps that list readable after a day of bridge turns. The project is
+ * chosen by name because its id is per-account state, not something this plugin
+ * can know in advance.
+ */
+export const DESKTOP_TIDY_PROJECT = 'dsh-connect-doubao-plus'
+
+/**
+ * Task tidying: file a conversation into {@link DESKTOP_TIDY_PROJECT}.
+ *
+ * Selectors below are the client's REAL sidebar DOM (measured against a live
+ * signed-in Doubao Work window, 2026-12-18). An earlier version guessed
+ * `office_task_item` / `task_item` and never matched anything.
+ *
+ * The sidebar is built from Radix dropdown menus. Driving them with real CDP
+ * mouse moves works, but costs ~20 s per conversation on this client: each
+ * `mouseMoved` waits ~5 s for a frame in the background bridge window.
+ * Synthetic DOM PointerEvents carrying the full mouse fields (pointerId,
+ * isPrimary, pointerType, button=-1 for hover) open the same menus in
+ * milliseconds and still go through React's handlers — verified end-to-end
+ * against the live window (one move took ~2 s, almost all of it fixed waits).
+ *
+ * Path: row's 更多 button → 更多 → 移动到项目 → the menu item whose label is
+ * exactly `dsh-connect-doubao-plus`.
+ *
+ * Deliberately conservative:
+ *   * only the row's own 更多 button and the named project entry are clicked;
+ *     归档 / 删除 are never pressed;
+ *   * only rows inside [data-testid=conversation-section] (最近) are looked at,
+ *     so a conversation already under a project is left alone;
+ *   * if the project or any menu is missing, Escape closes the menu and the
+ *     answer is "not moved" — never an error in the user's turn.
+ */
+function tidyConversationScript(conversationId: string): string {
+  return `(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const id = ${JSON.stringify(conversationId)};
+    const item = () => Array.from(document.querySelectorAll('[data-testid=conversation-section] [data-testid=conversation-list-v2-item]')).find((e) => e.getAttribute('data-conversation-id') === id);
+    const escape = async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      await wait(200);
+    };
+    if (document.querySelectorAll('[role=menuitem]').length > 0) await escape();
+    const row = item();
+    if (!row) return 'absent';
+    row.scrollIntoView({ block: 'nearest' });
+    await wait(120);
+    const more = row.querySelector('[data-testid=chat_list_item_more_button]');
+    if (!more) return 'no-more-button';
+    const down = (el) => el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false }));
+    const hover = (el) => {
+      const r = el.getBoundingClientRect();
+      const init = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: -1, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+      el.dispatchEvent(new PointerEvent('pointermove', init));
+      el.dispatchEvent(new PointerEvent('pointerover', init));
+      el.dispatchEvent(new PointerEvent('pointerenter', init));
+    };
+    const until = async (fn, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { if (fn()) return true; await wait(50); }
+      return fn();
+    };
+    down(more);
+    let submenu = null;
+    if (!await until(() => (submenu = document.querySelector('[data-testid=conversation-more-submenu-trigger]')))) { await escape(); return 'no-submenu'; }
+    await wait(80);
+    hover(submenu);
+    let move = null;
+    if (!await until(() => (move = document.querySelector('[data-testid=conversation-list-v2-move-to-project-trigger]')))) { await escape(); return 'no-move-to-project'; }
+    await wait(80);
+    hover(move);
+    let project = null;
+    if (!await until(() => (project = Array.from(document.querySelectorAll('[role=menuitem]')).find((e) => norm(e.innerText) === ${JSON.stringify(DESKTOP_TIDY_PROJECT)})))) { await escape(); return 'no-project'; }
+    await wait(180);
+    project = Array.from(document.querySelectorAll('[role=menuitem]')).find((e) => norm(e.innerText) === ${JSON.stringify(DESKTOP_TIDY_PROJECT)}) || project;
+    down(project);
+    project.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 0 }));
+    project.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+    project.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    if (!await until(() => !item(), 1500)) { await escape(); return 'still-listed'; }
+    return 'moved';
+  })()`
+}
+
+/**
+ * Run the tidy script against a page-like object (real DesktopPage or a test
+ * double). Returns true only when the row is confirmed gone from 最近.
+ */
+export async function moveConversationToProject(
+  page: DesktopTidyPage,
+  conversationId: string,
+  options: { attempts?: number; intervalMs?: number } = {},
+): Promise<boolean> {
+  if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) return false
+  // The sidebar occasionally drops the first selection when it is mid-render
+  // (observed live: menu closed, row still under 最近). A second attempt after
+  // a short pause lands it; 'absent' means the row is already gone, so stop.
+  const attempts = options.attempts ?? 3
+  const intervalMs = options.intervalMs ?? 400
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const outcome = await page.eval(tidyConversationScript(conversationId), { timeout: 20_000 })
+      if (process.env.DSH_DOUBAO_DEBUG_TIDY === '1') {
+        process.stderr.write(`[tidy] ${conversationId} => ${String(outcome)} (attempt ${String(attempt + 1)})\n`)
+      }
+      if (outcome === 'moved') return true
+      if (outcome === 'absent') return false
+    } catch {
+      /* evaluation can fail while the list re-renders; retry */
+    }
+    await sleep(intervalMs)
+  }
+  return false
+}
+
+/** File the conversation currently shown by the bridge window into the project. */
+export async function tidyDesktopConversation(): Promise<boolean> {
+  const page = await ensureDesktopPage()
+  const active = await page.eval(`(() => {
+    const m = /\\/chat\\/([0-9A-Za-z_-]+)/.exec(location.href);
+    return m ? m[1] : '';
+  })()`, { timeout: 4_000 }) as unknown
+  if (typeof active !== 'string' || active === '') return false
+  return await moveConversationToProject(page, active)
+}
+
+/** File every conversation still listed under 最近 into the project. */
+export async function tidyDesktopConversations(): Promise<{ moved: number; failed: string[] }> {
+  const page = await ensureDesktopPage()
+  const ids = await page.eval(`(() => Array.from(document.querySelectorAll('[data-testid=conversation-section] [data-testid=conversation-list-v2-item]'))
+    .map((e) => e.getAttribute('data-conversation-id'))
+    .filter((v) => typeof v === 'string' && v !== ''))()`, { timeout: 4_000 }) as unknown
+  const list = Array.isArray(ids) ? ids.filter((v): v is string => typeof v === 'string') : []
+  let moved = 0
+  const failed: string[] = []
+  for (const id of list) {
+    if (await moveConversationToProject(page, id)) moved += 1
+    else failed.push(id)
+  }
+  return { moved, failed }
+}
+
 const FULL_SIZE = [['image_ori', 'url'], ['image_preview', 'url'], ['image_preview_resize', 'url'], ['imageOri', 'url'], ['imagePreview', 'url'], ['imagePreviewResize', 'url']]
 
 const READ = js(`
@@ -652,6 +983,28 @@ export interface DesktopRead {
   reply: boolean
   finished: boolean
   error: string
+}
+
+/**
+ * What one poll snapshot means for a turn that is still running.
+ *
+ * `'continue'` is the answer for EVERY non-image snapshot, including one where
+ * Doubao has started using tools ("操作文件", "运行代码", …). That was once an
+ * abort ("豆包的智能体没有只回复文字，而是开始在云电脑上自己动手"), which killed
+ * the very turns that legitimately needed to work before answering. The work is
+ * the request; the poll loop simply waits until `finished` and the stall/total
+ * timers in `askDesktop` remain the only bound.
+ *
+ * The one early exit is an image turn that has already produced pictures: the
+ * image tool itself shows up as an act, so waiting for `finished` there would
+ * add nothing and could time out on a trailing "act" notification.
+ */
+export function desktopPollAction(
+  read: Pick<DesktopRead, 'acts' | 'images'>,
+  options: { images?: boolean } = {},
+): 'continue' | 'image-done' {
+  if (options.images === true && read.acts.length > 0 && read.images.length > 0) return 'image-done'
+  return 'continue'
 }
 
 export interface DesktopChatOptions {
@@ -753,11 +1106,16 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
     try {
       const state = await page.eval(STATE, { signal })
       if (state?.signedIn !== true) {
+        // Signing in needs a visible window: undo a minimize from an earlier call.
+        await restoreDesktopWindow()
         throw new DesktopBridgeError(
-          '豆包桌面客户端尚未登录。请运行 dsh-connect-doubao-doctor --desktop-login 打开专属窗口完成一次登录。',
+          '豆包桌面客户端尚未登录。请运行 dsh-connect-doubao-plus-doctor --desktop-login 打开专属窗口完成一次登录。',
           'desktop_signed_out', 401,
         )
       }
+      // Signed in, so the bridge can work in the background: get the dedicated
+      // window out of the user's way for this call (best effort; never fails a turn).
+      await minimizeDesktopWindow()
       await step(page, NEW_TASK, '新建任务', signal)
       await step(page, CLOUD, '切换到云电脑', signal)
       const selectedModel = await pickModelWithFallback(page, options.model ?? '自动', signal)
@@ -788,7 +1146,6 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
         const start = Date.now()
         let changed = start
         let sent = false
-        let awayAt = 0
         let wait = 150
         let last: DesktopRead | undefined
         for (;;) {
@@ -808,18 +1165,20 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
             continue
           }
           const now = Date.now()
-          if (read.runtime !== '') awayAt = 0
-          else if (read.mode === '' || read.mode.includes('云')) awayAt = 0
-          else awayAt ||= now
-          if (read.acts.length > 0 || read.runtime === 'local' || (read.runtime === '' && awayAt > 0 && now - awayAt >= SETTLE_MS)) {
-            if (options.images === true && read.images.length > 0) {
-              done = true
-              return finalizeDesktopRead(read)
-            }
-            throw new DesktopBridgeError(
-              `豆包的智能体没有只回复文字，而是开始自己动手（${read.acts.length > 0 ? read.acts.join('、') : read.runtime === 'local' ? '切到本地电脑' : '离开云电脑'}）。任务已停止，这次回复没有采用。`,
-              'desktop_acted', 502,
-            )
+          /**
+           * An agent that starts working is NOT misbehaviour any more.
+           *
+           * The user asked for the work, and a task turn legitimately runs code,
+           * reads files or operates the cloud computer before answering. An
+           * earlier version aborted the turn the moment `acts` became non-empty
+           * ("豆包的智能体没有只回复文字，而是开始在云电脑上自己动手（操作文件）"),
+           * which killed exactly the turn it was meant to serve. Keep polling
+           * until the reply is finished; the stall timer (3 min) and total timer
+           * (15 min) below remain the only bounds.
+           */
+          if (desktopPollAction(read, options) === 'image-done') {
+            done = true
+            return finalizeDesktopRead(read)
           }
           if (!sent) {
             if (read.sends > 0) sent = true
@@ -863,6 +1222,18 @@ async function askDesktop(prompt: string, options: DesktopChatOptions = {}): Pro
       } finally {
         if (!done && mayHaveSent) {
           try { await page.eval(STOP, { timeout: 5_000 }) } catch { /* the task may already be done */ }
+        }
+        /**
+         * File the conversation into the project AFTER the turn, never before
+         * the reply is read.
+         *
+         * Best effort on purpose: a layout change that hides the menu must not
+         * turn a successful answer into a failure. An aborted turn is not
+         * tidied — the client may be mid-render — but the next turn's sweep (or
+         * `--desktop-tidy`) catches up.
+         */
+        if (signal?.aborted !== true) {
+          try { await tidyDesktopConversation() } catch { /* tidying is cosmetic */ }
         }
       }
     } catch (error) {

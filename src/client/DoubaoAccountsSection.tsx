@@ -14,10 +14,12 @@ import type { Translate } from './locales.ts'
 import {
   DOUBAO_ACCOUNTS_PATH,
   DOUBAO_ACTIVITY_PATH,
+  DOUBAO_AUTH_PATH,
   DOUBAO_QUOTA_PATH,
   type DoubaoAccountsView,
   type DoubaoAccountView,
   type DoubaoActivityView,
+  type DoubaoAuthView,
   type DoubaoImportResult,
 } from './contract.ts'
 
@@ -60,6 +62,8 @@ export function DoubaoAccountsSection({ t, canWrite, revision = 0, onChanged }: 
   const [accountsError, setAccountsError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [addError, setAddError] = useState<string | null>(null)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [activity, setActivity] = useState<DoubaoActivityView[] | undefined>(undefined)
@@ -129,6 +133,44 @@ export function DoubaoAccountsSection({ t, canWrite, revision = 0, onChanged }: 
       setBusy(null)
     }
   }, [canWrite, loadAccounts, loadActivity, onChanged, onlyErrors, post])
+
+  /**
+   * QR sign-in for ANOTHER account.
+   *
+   * The ordinary 「重新登录」 can reuse the login browser's current session,
+   * which is fine for renewing but cannot add a second account. This action
+   * tells the server to clear that browser first (action "add-account"), so the
+   * official page offers the QR scan again; the scanned account joins the pool
+   * without becoming the active one.
+   */
+  const onAddAccount = useCallback(async (): Promise<void> => {
+    if (!canWrite) return
+    setAdding(true)
+    setAddError(null)
+    setNotice(null)
+    try {
+      const response = await fetch(DOUBAO_AUTH_PATH, {
+        method: 'POST',
+        headers: { ...WRITE_HEADERS, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add-account' }),
+      })
+      const body = await response.json().catch(() => ({})) as DoubaoAuthView & { error?: unknown }
+      if (!response.ok) {
+        throw new Error(typeof body.error === 'string' ? body.error : `HTTP ${String(response.status)}`)
+      }
+      if (body.added?.ok !== true) {
+        throw new Error(body.added?.error ?? body.detail ?? (typeof body.error === 'string' ? body.error : 'unknown error'))
+      }
+      setNotice(t('accounts.addOk', { label: body.added.label ?? '' }))
+      await loadAccounts()
+      onChanged?.()
+      void loadActivity(onlyErrors)
+    } catch (error: unknown) {
+      setAddError(t('accounts.addFailed', { reason: (error as Error).message }))
+    } finally {
+      setAdding(false)
+    }
+  }, [canWrite, loadAccounts, loadActivity, onChanged, onlyErrors, t])
 
   const active = useMemo(
     () => accounts?.accounts.find((account) => account.active),
@@ -241,6 +283,19 @@ export function DoubaoAccountsSection({ t, canWrite, revision = 0, onChanged }: 
         <div className="dbq-note">{t('accounts.note')}</div>
         {accountsError !== null && <div className="dbq-note dbq-warn">{accountsError}</div>}
         {notice !== null && <div className="dbq-note">{notice}</div>}
+
+        <div className="dbq-actions dbq-account-add">
+          <button
+            type="button"
+            className="dbq-btn dbq-primary"
+            disabled={!canWrite || adding || busy !== null}
+            onClick={() => void onAddAccount()}
+          >
+            {adding ? t('accounts.adding') : t('accounts.add')}
+          </button>
+          {adding && <span className="dbq-note">{t('accounts.addScanNote')}</span>}
+        </div>
+        {addError !== null && <div className="dbq-note dbq-warn">{addError}</div>}
 
         {accounts === undefined ? (
           <div className="dbq-note">{t('accounts.loading')}</div>

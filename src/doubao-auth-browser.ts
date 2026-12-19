@@ -55,6 +55,13 @@ export interface BrowserLoginOptions {
   timeoutMs?: number
   /** Called with progress text; the route does not need it, the CLI does. */
   onProgress?: (message: string) => void
+  /**
+   * Adding another account: ignore whatever account the login browser is
+   * already signed in as. Cookies are cleared once at the start so the
+   * official page offers its QR scan again, and cleared again after the jar is
+   * captured so a later 「重新登录」 does not silently return this same account.
+   */
+  fresh?: boolean
 }
 
 export interface BrowserLoginResult {
@@ -580,7 +587,16 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
       // login screen instead of immediately sealing dead cookies.
       if (!checkedInitial) {
         checkedInitial = true
-        if (pairs.get('sessionid') !== undefined) {
+        if (options.fresh === true) {
+          // Adding another account: drop the login browser's current session so
+          // the page shows the QR scan again instead of the old account.
+          if (pairs.get('sessionid') !== undefined) {
+            say('正在退出登录浏览器里的旧账号，请扫码登录要新增的账号…')
+            await clearCookiesAndReload(wsUrl, activePort)
+            await sleep(1200)
+            continue
+          }
+        } else if (pairs.get('sessionid') !== undefined) {
           const missingCore = CORE_AUTH_COOKIE_NAMES.filter((name) => !pairs.get(name))
           const verdict = missingCore.length > 0 ? 'rejected' : await verifySessionOnline(buildCookieHeader(pairs))
           if (verdict === 'rejected') {
@@ -642,6 +658,12 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
           /* keep the already-valid cookie map */
         }
         const header = buildCookieHeader(pairs)
+        if (options.fresh === true) {
+          // Leave the login browser signed out again: a later normal 「重新登录」
+          // would otherwise find this account's cookie and return it instantly
+          // instead of offering the QR scan.
+          try { await clearCookiesAndReload(wsUrl, activePort) } catch { /* best effort */ }
+        }
         return { ok: true, pairs, header, ...(fingerprint === undefined ? {} : { fingerprint: 'captured' as const }) }
       }
       if (Date.now() - lastNote > 10_000) {

@@ -569,7 +569,7 @@ function mergeAccount(
  */
 export async function registerLoggedInAccount(
   pairs: Map<string, string>,
-  options: { label?: string } = {},
+  options: { label?: string; makeActive?: boolean; joinPool?: boolean } = {},
 ): Promise<{ ok: boolean; id?: string; label?: string; created?: boolean; error?: string }> {
   const read = readRegistry()
   if (!read.ok) return { ok: false, error: read.error }
@@ -587,8 +587,15 @@ export async function registerLoggedInAccount(
     nickname: identity.nickname,
     source: 'browser',
   })
-  registry.activeAccountId = merged.account.id
-  if (registry.autoSwitch || registry.accounts.length === 1) {
+  // Adding another pool account must not steal the user's current account. The
+  // ordinary QR sign-in (no option) still makes the scanned account active, and
+  // an empty registry has nobody else to keep.
+  if (options.makeActive !== false || registry.activeAccountId === null) {
+    registry.activeAccountId = merged.account.id
+  }
+  // joinPool forces membership for the dedicated 「扫码登录新账号」 flow;
+  // ordinary login keeps the existing auto-switch / first-account rule.
+  if (options.joinPool === true || registry.autoSwitch || registry.accounts.length === 1) {
     if (!registry.poolIds.includes(merged.account.id)) registry.poolIds.push(merged.account.id)
   }
   const written = writeRegistry(registry)

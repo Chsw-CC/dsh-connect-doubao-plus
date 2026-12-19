@@ -305,6 +305,14 @@ export interface DoubaoAuthView {
   expiresAt: number | null
   daysLeft: number | null
   detail: string | null
+  /** Present on the pool's 「扫码登录新账号」 response (POST action "add-account"). */
+  added?: {
+    ok: boolean
+    id: string | null
+    label: string | null
+    created: boolean
+    error?: string
+  }
 }
 
 /* ------------------------------------------------------------------ *

@@ -43,6 +43,10 @@ import { browserRelayAvailable, openOfficialChat } from './doubao-browser-relay.
 import {
   desktopBridgeStatus,
   openDesktopWindow,
+  describeDesktopTaskList,
+  tidyDesktopConversations,
+  DESKTOP_TIDY_PROJECT,
+  closeDesktopBridgePage,
   setDesktopBridgeEnabled,
 } from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
@@ -138,13 +142,13 @@ export async function runDoctor(): Promise<DoctorReport> {
       checks.push({
         name: 'identity',
         status: 'fail',
-        detail: '还没有网页身份，直连会以桌面端身份发请求（容易触发 710022004）；运行 dsh-connect-doubao-doctor --fingerprint',
+        detail: '还没有网页身份，直连会以桌面端身份发请求（容易触发 710022004）；运行 dsh-connect-doubao-plus-doctor --fingerprint',
       })
     } else if (/SamanthaDoubao/i.test(fingerprint.userAgent)) {
       checks.push({
         name: 'identity',
         status: 'fail',
-        detail: '记录的仍是桌面端身份（UA 带 SamanthaDoubao）；重新运行 dsh-connect-doubao-doctor --fingerprint',
+        detail: '记录的仍是桌面端身份（UA 带 SamanthaDoubao）；重新运行 dsh-connect-doubao-plus-doctor --fingerprint',
       })
     } else {
       checks.push({
@@ -411,7 +415,7 @@ async function runCli(): Promise<void> {
   if (relayFlag !== -1) {
     const mode = process.argv[relayFlag + 1]
     if (mode !== 'on' && mode !== 'off' && mode !== 'desktop') {
-      process.stdout.write('用法：dsh-connect-doubao-doctor --relay on|off|desktop\n')
+      process.stdout.write('用法：dsh-connect-doubao-plus-doctor --relay on|off|desktop\n')
       process.exitCode = 2
       return
     }
@@ -431,7 +435,7 @@ async function runCli(): Promise<void> {
       writeRelayEnabled(false)
       const status = desktopBridgeStatus()
       process.stdout.write(status.available
-        ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-doctor --desktop-login 在专属窗口完成一次登录。\n`
+        ? `已开启真实桌面客户端桥接：对话和生图将由豆包桌面客户端发出（已关闭官方浏览器中继）。\n配置：${path}\n先运行 dsh-connect-doubao-plus-doctor --desktop-login 在专属窗口完成一次登录。\n`
         : `已写入 ${path}，但还没找到豆包工作 / 豆包桌面客户端。请安装客户端或设置 DSH_DOUBAO_DESKTOP_APP；在此之前请求会明确报错，不会偷偷回退直连。\n`)
       return
     }
@@ -450,7 +454,7 @@ async function runCli(): Promise<void> {
     if (mode === 'on' && !browserRelayAvailable()) {
       process.stdout.write(
         `已写入 ${relayConfigPath()}，但还没找到可用的浏览器配置。\n`
-        + '先运行 dsh-connect-doubao-doctor --verify 打开官方页面完成一次登录，之后对话才会走真实浏览器。\n',
+        + '先运行 dsh-connect-doubao-plus-doctor --verify 打开官方页面完成一次登录，之后对话才会走真实浏览器。\n',
       )
       return
     }
@@ -466,6 +470,7 @@ async function runCli(): Promise<void> {
     } catch (error) {
       process.stderr.write(`打开真实桌面客户端失败：${error instanceof Error ? error.message : String(error)}\n`)
       process.exitCode = 1
+      closeDesktopBridgePage()
       return
     }
     process.stdout.write(
@@ -475,6 +480,39 @@ async function runCli(): Promise<void> {
         : '窗口尚未登录。请在这个独立窗口完成一次豆包登录；登录后回到 DSH 发消息即可，不需要重新扫码。\n')
       + `窗口：${opened.url}\n`,
     )
+    closeDesktopBridgePage()
+    return
+  }
+  if (process.argv.includes('--desktop-dom')) {
+    // Read-only: see `describeDesktopTaskList`. Exists so task tidying can be
+    // verified against the real client instead of shipped on a guessed selector.
+    try {
+      process.stdout.write(`${await describeDesktopTaskList()}\n`)
+    } catch (error) {
+      process.stderr.write(`读取桌面客户端任务列表失败：${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = 1
+    }
+    closeDesktopBridgePage()
+    return
+  }
+  if (process.argv.includes('--desktop-tidy')) {
+    // Bulk tidy: file every conversation still under 最近 into the project.
+    // The per-turn hook only handles the conversation that turn created, so this
+    // catches up conversations that existed before the hook was installed.
+    try {
+      const done = await tidyDesktopConversations()
+      process.stdout.write(
+        `已收纳 ${String(done.moved)} 个对话到项目「${DESKTOP_TIDY_PROJECT}」。\n`
+        + (done.failed.length === 0
+          ? ''
+          : `有 ${String(done.failed.length)} 个没有移动成功（菜单结构可能变了）：${done.failed.join(', ')}\n`),
+      )
+      if (done.failed.length > 0) process.exitCode = 1
+    } catch (error) {
+      process.stderr.write(`收纳桌面客户端对话失败：${error instanceof Error ? error.message : String(error)}\n`)
+      process.exitCode = 1
+    }
+    closeDesktopBridgePage()
     return
   }
   if (process.argv.includes('--fingerprint')) {
@@ -505,7 +543,7 @@ async function runCli(): Promise<void> {
     process.stdout.write(
       `已打开官方页面：${url}\n`
       + '如果页面出现滑块/人机验证，请在这一个人工浏览器里完成它（插件不会绕过）。\n'
-      + '验证完成后运行：dsh-connect-doubao-doctor --resume\n',
+      + '验证完成后运行：dsh-connect-doubao-plus-doctor --resume\n',
     )
     return
   }

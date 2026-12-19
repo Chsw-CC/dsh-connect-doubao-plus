@@ -92,6 +92,10 @@ export function DoubaoDesktopSection({ t }: { t: Translate }): ReactElement | nu
         <div className="dbq-note">{t('desktop.appPath', { path: view.appPath })}</div>
       )}
       {view.enabled && <div className="dbq-note">{t('desktop.textOnly')}</div>}
+      {/* Enabled-only: this is the behaviour a user is opting into, and it is
+          also the one that needs the warning below it. */}
+      {view.enabled && <div className="dbq-note">{t('desktop.localFiles')}</div>}
+      {view.enabled && <div className="dbq-note dbq-warn">{t('desktop.localFilesWarn')}</div>}
       {view.enabled && <div className="dbq-note">{t('desktop.loginHint')}</div>}
       {notice !== null && <div className="dbq-note">{notice}</div>}
       {error !== null && <span className="dbq-error">{error}</span>}

@@ -800,17 +800,42 @@ export function startDoubaoAutoCheckin(deps: {
     // Only a FAILED attempt is rate-limited; the first attempt of a fresh day
     // runs immediately even if yesterday ended in failure.
     if (lastFailed && Date.now() - lastAttemptAt < retryGapMs) return null
+
+    /**
+     * Ask the panel first (cheap HTTP, no browser).
+     *
+     * Without this, a host restart forgot `settledDayByAccount` and the next
+     * tick launched a disposable browser just to learn the day was already
+     * claimed. The replay is idempotent server-side, so no second grant was
+     * issued — but the scheduler then recorded "自动签到已领取" AGAIN, and every
+     * restart (this host restarts often) added another check-in row to 活动记录
+     * for the same day. Reading the panel turns that into a quiet no-op.
+     *
+     * A panel read that merely failed ('failed') is not decisive: fall through
+     * to the browser claim, which is the path that can actually confirm a grant.
+     */
+    const panel = await readDoubaoCheckin().catch(() => undefined)
+    if (panel !== undefined && (panel.outcome === 'already' || panel.outcome === 'needs_login'
+      || panel.outcome === 'no_task' || panel.outcome === 'sealed')) {
+      rememberAccountValue(settledDayByAccount, accountKey, day)
+      return null
+    }
+
     attempts += 1
     lastAttemptAt = Date.now()
 
     const result = await claimDoubaoCheckin().catch(
       () => view('failed', day, { error: 'claim threw' }),
     )
-    if (result.outcome === 'claimed' || result.outcome === 'already') {
+    // Only a grant THIS process landed is news worth a row. An 'already' here
+    // means the day was claimed elsewhere (e.g. the user pressed the button in
+    // the client) — recording it was what turned repeated restarts into a wall
+    // of identical check-in entries.
+    if (result.outcome === 'claimed') {
       recordActivity({
         category: 'checkin',
         outcome: 'success',
-        title: result.outcome === 'claimed' ? '自动签到成功' : '自动签到已领取',
+        title: '自动签到成功',
         detail: result.rewardAmount === null ? result.day : `${result.day} · +${result.rewardAmount}`,
         source: 'auto',
       })

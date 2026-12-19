@@ -68,12 +68,19 @@ function stubFetch(make: () => Response | Promise<Response>): void {
 
 beforeEach(() => {
   process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
+  // The desktop bridge is a real switch read from `~/.dsh` at request time. On a
+  // developer machine where it is ON, these direct-path tests silently launched
+  // the desktop client and timed out instead of exercising the stream. Pin it
+  // off: this file tests the DIRECT channel, and a test must not depend on the
+  // state of the machine it runs on.
+  process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
   process.env.DSH_DOUBAO_MIN_INTERVAL_MS = '0'
   process.env.DSH_DOUBAO_RISK_COOLDOWN_MS = '0'
   process.env.DSH_DOUBAO_RISK_STATE_PATH = join(tmpdir(), 'dsh-doubao-upstream-terminal-no-risk.json')
 })
 
 afterEach(() => {
+  delete process.env.DSH_DOUBAO_DESKTOP_BRIDGE
   delete process.env.DSH_DOUBAO_BROWSER_RELAY
   delete process.env.DSH_DOUBAO_MIN_INTERVAL_MS
   delete process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
