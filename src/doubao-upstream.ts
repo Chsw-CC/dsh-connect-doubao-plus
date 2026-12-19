@@ -49,6 +49,7 @@ import {
   browserRelayChat,
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
+import { gatewayEnabled, gatewayProbe, gatewayStreamChat } from './doubao-gateway.ts'
 import {
   DesktopBridgeError,
   desktopBridgeEnabled,
@@ -2468,6 +2469,9 @@ export async function streamChat(
     credentials?: DoubaoCredentials
   } = {},
 ): Promise<DoubaoChatResult> {
+  // doubao-gw mode: the local gateway owns identity, presets, fallback, accounts and
+  // the private wire; the plugin only translates the OpenAI-shaped stream back.
+  if (gatewayEnabled()) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
   let emittedText = false
   let acknowledged = false
   const wrapped: StreamCallbacks = {
@@ -2779,6 +2783,8 @@ export async function stopGeneration(
   credentials: DoubaoCredentials,
   ids: { conversationId: string; questionId: string },
 ): Promise<void> {
+  // doubao-gw turns are stateless; closing the local SSE connection is what aborts them.
+  if (gatewayEnabled()) return
   const msToken = credentials.pairs.get('msToken')
   const url = buildQueryUrl(BREAK_STREAM_ENDPOINT, msToken)
   const headers = buildHeaders(credentials, {
@@ -2903,6 +2909,7 @@ export async function listProjects(
   credentials: DoubaoCredentials,
   options: ProjectCallOptions = {},
 ): Promise<DoubaoProjectSummary[]> {
+  if (gatewayEnabled()) return []
   const body = await postImCommand(
     credentials,
     PROJECT_LIST_ENDPOINT,
@@ -2948,6 +2955,7 @@ export async function createProject(
   name: string,
   options: ProjectCallOptions = {},
 ): Promise<DoubaoProjectSummary> {
+  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持豆包「项目」绑定（网关为无状态会话，每次请求新建会话）。设 DSH_DOUBAO_UPSTREAM=direct 可恢复。')
   const trimmed = name.trim()
   if (trimmed === '') throw new Error('项目名不能为空。')
   const body = await postImCommand(
@@ -2976,6 +2984,7 @@ export async function deleteProject(
   projectId: string,
   options: ProjectCallOptions = {},
 ): Promise<void> {
+  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持删除豆包「项目」。')
   const body = await postImCommand(
     credentials,
     PROJECT_DELETE_ENDPOINT,
@@ -3001,6 +3010,7 @@ export async function ensureProject(
   name: string,
   options: ProjectCallOptions = {},
 ): Promise<{ project: DoubaoProjectSummary; created: boolean }> {
+  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持豆包「项目」绑定（网关为无状态会话）。')
   const trimmed = name.trim()
   if (trimmed === '') throw new Error('项目名不能为空。')
   const projects = await listProjects(credentials, options)
@@ -3805,6 +3815,7 @@ export function describeDoubaoFailure(error: unknown): string {
 
 /** Quick reachability probe that does not consume any inference quota. */
 export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok: boolean; detail: string }> {
+  if (gatewayEnabled()) return gatewayProbe()
   if (!credentials.ok) return { ok: false, detail: credentials.reason ?? 'no credentials' }
   const url = buildQueryUrl(ACCOUNT_ENDPOINT)
   const headers = buildHeaders(credentials)

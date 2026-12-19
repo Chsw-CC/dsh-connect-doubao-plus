@@ -3,6 +3,7 @@
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
 ## 未发布 — 放行桌面智能体动作、对话收纳进项目、修复重复签到记录
+- **反代逻辑替换为本机 `doubao-gw` 网关（1.8.1-verify.4）**：新增 `src/doubao-gateway.ts`，`streamChat` / `stopGeneration` / `ensureProject` 等在网关模式委托给 `http://127.0.0.1:18791`（配置 `~/.dsh/doubao-gw.json`）；模型发现改读网关 `/v1/models?include_keys=1`，只读额度改读 `/v1/quota`（原窗口解析器不变），`doctor` / `probe` 改查网关；Seedream 生图走 `x-doubao-skill: imageGen` + `doubao_images` 帧；`~/.dsh/doubao-accounts.json` 的浏览器登录仍保留给账号面板/签到。可用 `DSH_DOUBAO_UPSTREAM=direct`（或 `DSH_DOUBAO_GATEWAY=0`）回退原直连。网关模式为无状态对话：禁用会话延续、忽略项目绑定、图片附件明确拒绝。
 
 - **放行桌面智能体的动作**：豆包在回合中调用工具（操作文件、运行代码、操作云电脑，或切到本机读文件）不再被视为「智能体没有只回复文字」，不再抛出「任务已停止，这次回复没有采用」。继续轮询直到回复完成；停 3 分钟 / 共 15 分钟的超时边界不变。
 - **调用客户端时自动最小化**：桌面桥接的聊天 / 生图回合在确认已登录后会把豆包工作窗口最小化，不再每次调用都弹到前台；窗口已经最小化时保持不动。需要登录时反过来会把窗口恢复显示（未登录的提示路径和 `--desktop-login`）。Windows 用 Win32 `ShowWindow` 实现，按桥接自己的 `--remote-debugging-port` 选进程，不会动到你日常的豆包窗口；其他平台暂不处理。

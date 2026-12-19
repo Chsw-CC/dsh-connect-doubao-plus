@@ -1,0 +1,480 @@
+/**
+ * doubao-gw integration tests: the plugin's former direct reverse-proxy egress
+ * is replaced by the local OpenAI-compatible gateway. A real loopback HTTP
+ * server stands in for doubao-gw; no real Doubao upstream is contacted.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+
+import {
+  gatewayConfig,
+  gatewayCredentials,
+  gatewayEnabled,
+  gatewayListModels,
+  gatewayProbe,
+  gatewayQuotaFetch,
+  gatewayStreamChat,
+  invalidateGatewayConfig,
+} from '../src/doubao-gateway.ts'
+import {
+  DoubaoUpstreamError,
+  classifyDoubaoFailure,
+  ensureProject,
+  isRiskChallengeFailure,
+  probeAccount,
+  stopGeneration,
+  streamChat,
+} from '../src/doubao-upstream.ts'
+import { invalidateDiscovery, refreshDiscovery } from '../src/doubao-discovery.ts'
+import { fetchQuota, invalidateQuotaCache } from '../src/doubao-quota.ts'
+import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
+import { invalidateAccountCredentialCache, resetAccountsCache } from '../src/doubao-accounts.ts'
+import { resetRotationState } from '../src/doubao-rotation.ts'
+
+const TEST_KEY = 'gw-test-key'
+
+interface Recorded {
+  method: string
+  url: string
+  headers: Record<string, string | string[] | undefined>
+  body: Record<string, any> | undefined
+}
+
+let server: Server
+let gatewayUrl = ''
+let requests: Recorded[] = []
+let home = ''
+let shim: DoubaoShim | undefined
+const savedEnv: Record<string, string | undefined> = {}
+const ENV_KEYS = [
+  'DOUBAO_GW_CONFIG', 'DOUBAO_GW_URL', 'DOUBAO_GW_API_KEY', 'DOUBAO_GW_KEY_FILE',
+  'DSH_DOUBAO_UPSTREAM', 'DSH_DOUBAO_GATEWAY', 'HOME', 'USERPROFILE',
+  'DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_BROWSER_RELAY', 'DSH_DOUBAO_DESKTOP_BRIDGE',
+]
+
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+  const text = JSON.stringify(body)
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers })
+  res.end(text)
+}
+
+function sse(res: ServerResponse, frames: unknown[]): void {
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+  for (const frame of frames) res.write(`data: ${typeof frame === 'string' ? frame : JSON.stringify(frame)}\n\n`)
+  res.end()
+}
+
+function chunk(delta: Record<string, unknown>, finish: string | null = null): unknown {
+  return {
+    id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 1, model: 'gw',
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  }
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+  })
+}
+
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    void (async () => {
+      const url = req.url ?? '/'
+      const raw = await readBody(req)
+      let body: Record<string, any> | undefined
+      try {
+        body = raw === '' ? undefined : JSON.parse(raw) as Record<string, any>
+      } catch {
+        body = undefined
+      }
+      requests.push({ method: req.method ?? 'GET', url, headers: req.headers, body })
+      const path = url.split('?')[0] ?? '/'
+      if (path === '/healthz') {
+        sendJson(res, 200, {
+          ok: true, identity: { ok: true, source: 'test-cdp' }, catalog: { count: 3, work_count: 1, chat_count: 1 },
+          accounts: { count: 1, eligible: 1 },
+        })
+        return
+      }
+      if (req.headers.authorization !== `Bearer ${TEST_KEY}`) {
+        sendJson(res, 401, { error: { message: 'invalid or missing local API key', type: 'authentication_error', code: 'invalid_api_key' } })
+        return
+      }
+      if (path === '/v1/models') {
+        sendJson(res, 200, {
+          object: 'list',
+          data: [
+            {
+              id: 'doubao-glm-5.4', object: 'model', name: 'GLM 5.4', display_name: 'GLM 5.4', mode: 'work',
+              mode_id: '3', agent_mode: 1, menu_type: 'need_deep_think', task_only: true,
+              doubao_model_item_key: 'wk-key-1', rate: { text: '0.80x', kind: 'ratio' },
+              reasoning: { default: 5, options: [{ level: 3, name: '低' }, { level: 5, name: '高' }, { level: 7, name: '最高' }] },
+            },
+            {
+              id: 'doubao-fast', object: 'model', name: '快速', mode: 'chat', mode_id: '1', agent_mode: 2,
+              menu_type: 'use_deep_think', task_only: false, doubao_model_item_key: '0',
+              reasoning: { default: 3, options: [{ level: 3, name: '低' }, { level: 4, name: '中' }, { level: 5, name: '高' }] },
+            },
+            { id: 'gpt-4o', object: 'model', alias: true, root: 'doubao-glm-5.4' },
+          ],
+        })
+        return
+      }
+      if (path === '/v1/quota') {
+        sendJson(res, 200, {
+          code: 0,
+          data: {
+            current_subscription: { display: { short_name: '测试套餐' } },
+            member_info: { hasActiveSubscription: true },
+            window_limit_section: {
+              usage_exhausted: false,
+              window_limit_groups: [{
+                feature_group_name: '套餐',
+                window_limits: [{
+                  window_type: 4, used_percent: 40, start_time: 1000000, end_time: 20000000,
+                  total_amount: '1,000', used_amount: '400',
+                }],
+              }],
+            },
+            incentive_quota_section: {
+              usage_exhausted: false,
+              window_limit_groups: [{
+                feature_group_name: '活动赠送额度',
+                window_limits: [{ window_type: 3, used_percent: 10, end_time: 20000000, total_amount: '2,000', used_amount: '200' }],
+              }],
+            },
+          },
+        })
+        return
+      }
+      if (path === '/v1/chat/completions') {
+        const prompt = String(body?.messages?.[0]?.content ?? '')
+        if (prompt.includes('ERR_RATE')) {
+          sendJson(res, 429, {
+            error: { message: 'Trae gated', type: 'upstream_error', code: 'upstream_rate_limited', upstream: { kind: 'rate_limit' } },
+          }, { 'retry-after': '180' })
+          return
+        }
+        if (prompt.includes('ERR_VERIFY')) {
+          sendJson(res, 403, {
+            error: { message: 'verify required', type: 'upstream_error', code: 'upstream_verify_required', upstream: { kind: 'verify' } },
+          })
+          return
+        }
+        if (prompt.includes('ERR_AUTH')) {
+          sendJson(res, 502, {
+            error: { message: 'session rejected', type: 'upstream_error', code: 'upstream_auth_failed', upstream: { kind: 'auth' } },
+          })
+          return
+        }
+        if (prompt.includes('ERR_PARAM')) {
+          sendJson(res, 400, {
+            error: { message: 'invalid param', type: 'upstream_error', code: 'upstream_invalid_param', upstream: { kind: 'param' } },
+          })
+          return
+        }
+        if (prompt.includes('ERR_EMPTY')) {
+          sse(res, ['[DONE]'])
+          return
+        }
+        if (prompt.includes('IMAGE_GEN')) {
+          sse(res, [
+            { id: 'c', object: 'chat.completion.chunk', created: 1, model: 'gw', choices: [], doubao_images: ['https://img.test/a.png'] },
+            chunk({}, 'stop'),
+            '[DONE]',
+          ])
+          return
+        }
+        sse(res, [
+          chunk({ role: 'assistant', reasoning_content: 'think ' }),
+          chunk({ reasoning_content: 'more' }),
+          chunk({ content: 'Hel' }),
+          chunk({ content: 'lo' }),
+          chunk({}, 'stop'),
+          '[DONE]',
+        ])
+        return
+      }
+      sendJson(res, 404, { error: { message: 'not found', code: 'not_found' } })
+    })()
+  })
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const addr = server.address()
+  if (addr === null || typeof addr === 'string') throw new Error('fake gateway did not bind')
+  gatewayUrl = `http://127.0.0.1:${addr.port}`
+})
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+})
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
+  home = mkdtempSync(join(tmpdir(), 'doubao-gw-test-'))
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  writeFileSync(join(home, 'doubao-gw.json'), JSON.stringify({ url: gatewayUrl, apiKey: TEST_KEY }), 'utf8')
+  process.env.DOUBAO_GW_CONFIG = join(home, 'doubao-gw.json')
+  process.env.DSH_DOUBAO_UPSTREAM = 'gateway'
+  delete process.env.DOUBAO_GW_URL
+  delete process.env.DOUBAO_GW_API_KEY
+  delete process.env.DOUBAO_GW_KEY_FILE
+  process.env.DSH_DOUBAO_RISK_STATE_PATH = join(home, 'circuit.json')
+  process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
+  process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
+  requests = []
+  invalidateGatewayConfig()
+  invalidateDiscovery()
+  invalidateQuotaCache()
+  resetRotationState()
+  resetAccountsCache()
+  invalidateAccountCredentialCache()
+})
+
+afterEach(async () => {
+  await shim?.close()
+  shim = undefined
+  invalidateDiscovery()
+  invalidateQuotaCache()
+  resetRotationState()
+  resetAccountsCache()
+  invalidateAccountCredentialCache()
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+  invalidateGatewayConfig()
+  rmSync(home, { recursive: true, force: true })
+})
+
+describe('doubao-gateway config', () => {
+  it('is on by default, forced by DSH_DOUBAO_UPSTREAM=gateway, and restorable to direct', () => {
+    // beforeEach sets DSH_DOUBAO_UPSTREAM=gateway (wins over the suite's DSH_DOUBAO_GATEWAY=0).
+    expect(gatewayEnabled()).toBe(true)
+    // default install: no env at all → gateway mode unless explicitly killed.
+    delete process.env.DSH_DOUBAO_UPSTREAM
+    delete process.env.DSH_DOUBAO_GATEWAY
+    expect(gatewayEnabled()).toBe(true)
+    process.env.DSH_DOUBAO_GATEWAY = '0'
+    expect(gatewayEnabled()).toBe(false)
+    // an explicit "gateway" wins over the legacy kill switch (tests/tools)
+    process.env.DSH_DOUBAO_UPSTREAM = 'gateway'
+    expect(gatewayEnabled()).toBe(true)
+    process.env.DSH_DOUBAO_UPSTREAM = 'direct'
+    expect(gatewayEnabled()).toBe(false)
+    process.env.DSH_DOUBAO_UPSTREAM = 'gateway'
+    process.env.DSH_DOUBAO_GATEWAY = 'off'
+    expect(gatewayEnabled()).toBe(true)
+  })
+
+  it('reads url + apiKey from ~/.dsh/doubao-gw.json', () => {
+    expect(gatewayConfig()).toEqual({ url: gatewayUrl, apiKey: TEST_KEY })
+    const creds = gatewayCredentials()
+    expect(creds.ok).toBe(true)
+    expect(creds.pairs.size).toBe(0)
+  })
+})
+
+describe('gatewayStreamChat', () => {
+  it('maps OpenAI SSE deltas back to StreamCallbacks + DoubaoChatResult', async () => {
+    const seenText: string[] = []
+    const seenThinking: string[] = []
+    const seenIds: Array<{ conversationId?: string; questionId?: string }> = []
+    let accepted = 0
+    const result = await gatewayStreamChat('hello-gw', {
+      modelKey: 'wk-key-1',
+      reasoningLevel: 'mid',
+      deepThink: false,
+      callbacks: {
+        onText: (delta, source) => {
+          seenText.push(`${source ?? 'none'}:${delta}`)
+        },
+        onThinking: (delta) => {
+          seenThinking.push(delta)
+        },
+        onTurnIds: (ids) => {
+          seenIds.push(ids)
+        },
+        onAccepted: () => {
+          accepted += 1
+        },
+      },
+    }, DoubaoUpstreamError)
+    expect(result.text).toBe('Hello')
+    expect(result.reasoningText).toBe('think more')
+    expect(result.thinking).toBe(true)
+    expect(result.images).toEqual([])
+    expect(seenText).toEqual(['chunk:Hel', 'chunk:lo'])
+    expect(seenThinking).toEqual(['think ', 'more'])
+    expect(seenIds.length).toBe(1)
+    expect(seenIds[0]?.conversationId).toBe('doubao-gw')
+    expect(accepted).toBe(1)
+    const call = requests.find((r) => r.url === '/v1/chat/completions')
+    expect(call?.method).toBe('POST')
+    expect(call?.headers.authorization).toBe(`Bearer ${TEST_KEY}`)
+    expect(call?.body?.model).toBe('wk-key-1')
+    expect(call?.body?.stream).toBe(true)
+    expect(call?.body?.reasoning_effort).toBe('mid')
+    expect(call?.body?.messages).toEqual([{ role: 'user', content: 'hello-gw' }])
+    expect(call?.headers['x-doubao-deep-think']).toBe('0')
+    expect(call?.headers['x-doubao-skill']).toBeUndefined()
+  })
+
+  it('forwards skill + carrier model and collects doubao_images', async () => {
+    const result = await gatewayStreamChat('IMAGE_GEN a cat', {
+      modelKey: 'image-gen',
+      skill: 'imageGen',
+      deepThink: false,
+    }, DoubaoUpstreamError)
+    expect(result.text).toBe('')
+    expect(result.images).toEqual([{ url: 'https://img.test/a.png' }])
+    const call = requests.find((r) => r.url === '/v1/chat/completions')
+    expect(call?.body?.model).toBe('0') // image-gen alias → carrier model key
+    expect(call?.headers['x-doubao-skill']).toBe('imageGen')
+  })
+
+  it('maps gateway failures onto DoubaoUpstreamError kinds', async () => {
+    const cases: Array<[string, string, boolean?]> = [
+      ['ERR_RATE now', 'throttled'],
+      ['ERR_VERIFY now', 'rate_limited', true],
+      ['ERR_AUTH now', 'session_dead'],
+      ['ERR_PARAM now', 'upstream'],
+    ]
+    for (const [prompt, kind, rateLimited] of cases) {
+      let caught: unknown
+      try {
+        await gatewayStreamChat(prompt, {}, DoubaoUpstreamError)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+      const err = caught as DoubaoUpstreamError
+      expect(classifyDoubaoFailure(err)).toBe(kind)
+      if (rateLimited === true) expect(isRiskChallengeFailure(err)).toBe(true)
+    }
+    const rateCall = requests.find((r) => r.body?.messages?.[0]?.content === 'ERR_RATE now')
+    expect(rateCall).toBeDefined()
+    // Retry-After was mapped to retryAfterMs on the thrown error? Classification above already proved kind.
+    await expect(gatewayStreamChat('ERR_EMPTY now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ name: 'DoubaoUpstreamError' })
+    await expect(gatewayStreamChat('ERR_PARAM now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ code: 710020202 })
+  })
+})
+
+describe('doubao-upstream delegation in gateway mode', () => {
+  it('streamChat goes through doubao-gw, stopGeneration is local, projects are refused', async () => {
+    const result = await streamChat('hello-streamchat', { modelKey: 'wk-key-1', reasoningLevel: 'high' })
+    expect(result.text).toBe('Hello')
+    expect(result.reasoningText).toBe('think more')
+    const call = requests.find((r) => r.url === '/v1/chat/completions')
+    expect(call?.body?.messages?.[0]?.content).toBe('hello-streamchat')
+    expect(call?.body?.reasoning_effort).toBe('high')
+    await expect(stopGeneration(gatewayCredentials(), { conversationId: 'c', questionId: 'q' })).resolves.toBeUndefined()
+    await expect(ensureProject(gatewayCredentials(), 'proj')).rejects.toThrow(/doubao-gw/)
+    const probe = await probeAccount(gatewayCredentials())
+    expect(probe.ok).toBe(true)
+    expect(requests.some((r) => r.url === '/healthz')).toBe(true)
+    expect(requests.some((r) => r.url === '/v1/models')).toBe(true)
+  })
+
+  it('model discovery converts gateway /v1/models into DiscoveredEntry-preserving models', async () => {
+    const models = await refreshDiscovery({ force: true })
+    const ids = models.map((m) => m.id)
+    expect(ids).toContain('wk-key-1')
+    expect(ids).toContain('0')
+    expect(ids).not.toContain('gpt-4o') // aliases are not model presets
+    const work = models.find((m) => m.id === 'wk-key-1')
+    expect(work?.name).toBe('GLM 5.4')
+    expect(work?.taskMode).toBe(true)
+    expect(work?.reasoningOptions?.map((o) => o.level)).toEqual([3, 5, 7])
+    const listCall = requests.find((r) => r.url.startsWith('/v1/models'))
+    expect(listCall?.url).toContain('include_keys=1')
+    expect(listCall?.headers.authorization).toBe(`Bearer ${TEST_KEY}`)
+  })
+
+  it('quota reads from the gateway raw payload and parses windows/plan', async () => {
+    const quota = await fetchQuota({ force: true })
+    expect(quota.error).toBeUndefined()
+    expect(quota.plan).toBe('测试套餐')
+    expect(quota.windows.length).toBe(2)
+    const monthly = quota.windows.find((w) => w.type === 'monthly')
+    expect(monthly?.usedPercent).toBe(40)
+    expect(monthly?.totalAmount).toBe(1000)
+    expect(monthly?.usedAmount).toBe(400)
+    const incentive = quota.windows.find((w) => w.type === 'incentive')
+    expect(incentive?.label).toBe('活动赠送额度')
+    expect(requests.some((r) => r.url === '/v1/quota' && r.headers.authorization === `Bearer ${TEST_KEY}`)).toBe(true)
+  })
+
+  it('gateway helpers report failures cleanly', async () => {
+    const raw = await gatewayQuotaFetch()
+    expect(raw.ok).toBe(true)
+    const listed = await gatewayListModels()
+    expect(Array.isArray(listed)).toBe(true)
+    if (Array.isArray(listed)) expect((listed[0] as { doubao_model_item_key?: string }).doubao_model_item_key).toBe('wk-key-1')
+    // no API key configured → clear error, not an exception storm
+    writeFileSync(join(home, 'doubao-gw.json'), JSON.stringify({ url: gatewayUrl, apiKey: '' }), 'utf8')
+    invalidateGatewayConfig()
+    const bad = await gatewayProbe()
+    expect(bad.ok).toBe(false)
+    expect(bad.detail).toMatch(/no API key|API key/)
+  })
+})
+
+describe('shim end-to-end in gateway mode', () => {
+  it('serves stateless chat turns from doubao-gw without any browser login', async () => {
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const token = shim.token()
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` }
+    const nonstream = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: '3', stream: false, messages: [{ role: 'user', content: 'shim-hello' }] }),
+    })
+    expect(nonstream.status).toBe(200)
+    const body = await nonstream.json() as { choices?: Array<{ message?: { content?: string; reasoning_content?: string } }> }
+    expect(body.choices?.[0]?.message?.content).toContain('Hello')
+    expect(body.choices?.[0]?.message?.reasoning_content).toBe('think more')
+
+    const streaming = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: '3', stream: true, messages: [{ role: 'user', content: 'shim-stream' }] }),
+    })
+    expect(streaming.status).toBe(200)
+    const sseText = await streaming.text()
+    expect(sseText).toContain('Hel')
+    expect(sseText).toContain('lo')
+    expect(sseText).toContain('[DONE]')
+    expect(sseText).toContain('"reasoning_content":"think "')
+
+    // A multi-turn transcript is flattened and sent whole again every time: the gateway is
+    // stateless (no conversation ids, no delta continuation) in gateway mode.
+    const multi = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: '3', stream: false,
+        messages: [
+          { role: 'user', content: 'first-turn-marker' },
+          { role: 'assistant', content: 'first-answer-marker' },
+          { role: 'user', content: 'second-turn-marker' },
+        ],
+      }),
+    })
+    expect(multi.status).toBe(200)
+    const calls = requests.filter((r) => r.url === '/v1/chat/completions')
+    const lastPrompt = String(calls.at(-1)?.body?.messages?.[0]?.content ?? '')
+    expect(lastPrompt).toContain('first-turn-marker')
+    expect(lastPrompt).toContain('second-turn-marker')
+    expect(calls.at(-1)?.headers['x-doubao-deep-think']).toBe('1')
+  })
+})

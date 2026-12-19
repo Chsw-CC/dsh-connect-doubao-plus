@@ -1,0 +1,486 @@
+/**
+ * doubao-gw upstream adapter for dsh-connect-doubao-plus.
+ *
+ * Replaces the plugin's direct reverse-proxy egress (raw Doubao HTTP, desktop
+ * bridge, browser relay) with the local `doubao-gw` gateway
+ * (`../doubao-gateway`, default http://127.0.0.1:18791):
+ *
+ *   DSH ── shim (OpenAI) ── doubao-gateway.ts ── doubao-gw /v1/chat/completions
+ *                                                   │
+ *                                                   ├─ identity (.env / CDP) + account pool
+ *                                                   ├─ DoubaoModelPreset (work/chat, mode, effort)
+ *                                                   ├─ /chat/completion  → fallback /samantha/chat/completion
+ *                                                   └─ curl_cffi TLS/HTTP2 fingerprint
+ *
+ * Gateway URL / key resolution:
+ *   1. DOUBAO_GW_URL / DOUBAO_GW_API_KEY environment variables
+ *   2. ~/.dsh/doubao-gw.json  { "url": "http://127.0.0.1:18791", "apiKey": "sk-doubao-…" }
+ *   3. DOUBAO_GW_KEY_FILE     (file containing only the API key)
+ *
+ * Rollback: set DSH_DOUBAO_UPSTREAM=direct (or DSH_DOUBAO_GATEWAY=0) to use
+ * the original direct egress inside doubao-upstream.ts again.
+ *
+ * @module dsh-connect-doubao-plus/gateway
+ */
+import { existsSync, readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { homeDir } from './doubao-profile.ts'
+import { DOUBAO_DEFAULT_MODEL_ID, DOUBAO_IMAGE_MODEL_ID, SKILL_CARRIER_MODEL_ID } from './doubao-catalog.ts'
+import type { DoubaoCredentials } from './doubao-auth.ts'
+import type {
+  ChatRequestOptions,
+  DoubaoChatResult,
+  DoubaoErrorKind,
+  DoubaoImage,
+  DoubaoUpstreamError,
+  StreamCallbacks,
+} from './doubao-upstream.ts'
+
+export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18791'
+export const GATEWAY_CONFIG_PATH = (): string => process.env.DOUBAO_GW_CONFIG ?? join(homeDir(), '.dsh', 'doubao-gw.json')
+
+export interface GatewayConfig {
+  url: string
+  apiKey: string
+}
+
+interface GatewayFileShape {
+  url?: unknown
+  apiKey?: unknown
+  key?: unknown
+}
+
+let cachedFile: { at: number; value: GatewayFileShape } | undefined
+
+function readGatewayFile(): GatewayFileShape {
+  const now = Date.now()
+  if (cachedFile !== undefined && now - cachedFile.at < 3000) return cachedFile.value
+  let value: GatewayFileShape = {}
+  try {
+    const path = GATEWAY_CONFIG_PATH()
+    if (existsSync(path)) {
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed as GatewayFileShape
+    }
+  } catch {
+    value = {}
+  }
+  cachedFile = { at: now, value }
+  return value
+}
+
+/** Invalidate the 3 s config memo (tests / after rewriting ~/.dsh/doubao-gw.json). */
+export function invalidateGatewayConfig(): void {
+  cachedFile = undefined
+}
+
+export function gatewayConfig(): GatewayConfig {
+  const file = readGatewayFile()
+  const envUrl = (process.env.DOUBAO_GW_URL ?? '').trim()
+  const fileUrl = typeof file.url === 'string' ? file.url.trim() : ''
+  const url = (envUrl || fileUrl || DEFAULT_GATEWAY_URL).replace(/\/+$/, '') || DEFAULT_GATEWAY_URL
+  let apiKey = (process.env.DOUBAO_GW_API_KEY ?? '').trim()
+  if (apiKey === '') {
+    const fromFile = typeof file.apiKey === 'string' ? file.apiKey : (typeof file.key === 'string' ? file.key : '')
+    apiKey = fromFile.trim()
+  }
+  if (apiKey === '') {
+    const keyFile = (process.env.DOUBAO_GW_KEY_FILE ?? '').trim()
+    if (keyFile !== '' && existsSync(keyFile)) {
+      try {
+        apiKey = readFileSync(keyFile, 'utf8').trim()
+      } catch {
+        apiKey = ''
+      }
+    }
+  }
+  return { url, apiKey }
+}
+
+/**
+ * Whether the plugin's upstream egress goes through doubao-gw.
+ *
+ * ON by default (this is the replacement). `DSH_DOUBAO_UPSTREAM=direct` — or
+ * `DSH_DOUBAO_GATEWAY=0` — restores the original in-plugin direct egress.
+ */
+export function gatewayEnabled(): boolean {
+  const up = (process.env.DSH_DOUBAO_UPSTREAM ?? '').trim().toLowerCase()
+  // An explicit DSH_DOUBAO_UPSTREAM=gateway wins over DSH_DOUBAO_GATEWAY (useful for tests/tools).
+  if (up === 'gateway' || up === 'gw' || up === 'on' || up === '1') return true
+  if (up === 'direct' || up === 'native' || up === 'off' || up === '0') return false
+  const gw = (process.env.DSH_DOUBAO_GATEWAY ?? '').trim().toLowerCase()
+  if (gw === '0' || gw === 'false' || gw === 'off' || gw === 'no') return false
+  return true
+}
+
+/** Synthetic credentials so the shim's credential/roster checks pass without a plugin browser login. */
+export function gatewayCredentials(): DoubaoCredentials {
+  return { ok: true, header: '', pairs: new Map<string, string>() }
+}
+
+function authHeaders(cfg: GatewayConfig, extra: Record<string, string> = {}): Record<string, string> {
+  return { authorization: `Bearer ${cfg.apiKey}`, ...extra }
+}
+
+/** Cheap reachability + auth probe for doctor / cli. */
+export async function gatewayProbe(signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
+  const cfg = gatewayConfig()
+  try {
+    const health = await fetch(`${cfg.url}/healthz`, signal === undefined ? {} : { signal })
+    if (!health.ok) return { ok: false, detail: `doubao-gw HTTP ${health.status}` }
+    const body = (await health.json()) as {
+      ok?: boolean
+      identity?: { ok?: boolean; source?: string; cookie_count?: number }
+      catalog?: { count?: number; work_count?: number; chat_count?: number }
+      accounts?: { count?: number; eligible?: number }
+    }
+    if (body.ok !== true) return { ok: false, detail: 'doubao-gw health is not ok' }
+    if (cfg.apiKey === '') return { ok: false, detail: `doubao-gw reachable at ${cfg.url}, but no API key configured (${GATEWAY_CONFIG_PATH()})` }
+    const models = await fetch(`${cfg.url}/v1/models`, { headers: authHeaders(cfg), ...(signal === undefined ? {} : { signal }) })
+    if (!models.ok) return { ok: false, detail: `doubao-gw API key rejected (HTTP ${models.status})` }
+    return {
+      ok: true,
+      detail: `doubao-gw ${cfg.url} · 身份 ${body.identity?.ok === true ? `ok (${body.identity.source ?? '?'})` : 'missing'} · 模型 ${body.catalog?.count ?? 0}`
+        + ` · 账号 ${body.accounts?.eligible ?? 0}/${body.accounts?.count ?? 0}`,
+    }
+  } catch (error) {
+    return { ok: false, detail: `doubao-gw 不可达 (${cfg.url}): ${(error as Error).message}` }
+  }
+}
+
+export interface GatewayModelInfo {
+  id: string
+  name?: string
+  display_name?: string
+  mode?: string
+  mode_id?: string
+  agent_mode?: number
+  menu_type?: string
+  task_only?: boolean
+  alias?: boolean
+  root?: string
+  doubao_model_item_key?: string
+  rate?: { text?: string; kind?: string }
+  reasoning?: { default?: number; options?: Array<{ level?: number; name?: string }> }
+}
+
+/** Fetch `/v1/models?include_keys=1`; returns undefined on any failure (caller keeps the last catalog). */
+export async function gatewayListModels(signal?: AbortSignal): Promise<GatewayModelInfo[] | { error: string }> {
+  const cfg = gatewayConfig()
+  if (cfg.apiKey === '') return { error: 'doubao-gw API key 未配置' }
+  try {
+    const res = await fetch(`${cfg.url}/v1/models?include_keys=1`, { headers: authHeaders(cfg), ...(signal === undefined ? {} : { signal }) })
+    if (!res.ok) return { error: `doubao-gw /v1/models HTTP ${res.status}` }
+    const body = (await res.json()) as { data?: unknown }
+    if (!Array.isArray(body.data)) return { error: 'doubao-gw /v1/models returned no data' }
+    return body.data as GatewayModelInfo[]
+  } catch (error) {
+    return { error: (error as Error).message }
+  }
+}
+
+/** Raw quota payload from the gateway (/v1/quota) so doubao-quota's existing parser works unchanged. */
+export async function gatewayQuotaFetch(
+  options: { signal?: AbortSignal } = {},
+): Promise<{ ok: true; payload: unknown } | { ok: false; error: string }> {
+  const cfg = gatewayConfig()
+  if (cfg.apiKey === '') return { ok: false, error: 'doubao-gw API key 未配置' }
+  try {
+    const res = await fetch(`${cfg.url}/v1/quota`, {
+      headers: authHeaders(cfg),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      let detail = `HTTP ${res.status}`
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string } }
+        if (typeof parsed.error?.message === 'string' && parsed.error.message !== '') detail = parsed.error.message
+      } catch { /* keep HTTP status */ }
+      return { ok: false, error: `doubao-gw 额度接口失败: ${detail}` }
+    }
+    const payload: unknown = await res.json()
+    return { ok: true, payload }
+  } catch (error) {
+    return { ok: false, error: `doubao-gw 额度接口不可达: ${(error as Error).message}` }
+  }
+}
+
+/** Constructor shape of DoubaoUpstreamError (passed in to avoid a runtime import cycle). */
+export type GatewayErrorCtor = new (
+  message: string,
+  code?: number,
+  rateLimited?: boolean,
+  meta?: {
+    httpStatus?: number
+    transport?: boolean
+    truncated?: boolean
+    kind?: DoubaoErrorKind
+    local?: boolean
+    retryAfterMs?: number
+  },
+) => DoubaoUpstreamError
+
+interface GatewayErrorPayload {
+  error?: {
+    message?: unknown
+    code?: unknown
+    type?: unknown
+    upstream?: { kind?: unknown; http_status?: unknown; upstream_code?: unknown }
+  }
+}
+
+function gatewayFailure(
+  status: number,
+  bodyText: string,
+  ErrorCtor: GatewayErrorCtor,
+  retryAfterSeconds?: number,
+): DoubaoUpstreamError {
+  let code = ''
+  let kind = ''
+  let message = ''
+  try {
+    const parsed = JSON.parse(bodyText) as GatewayErrorPayload
+    if (parsed.error !== undefined) {
+      if (typeof parsed.error.message === 'string') message = parsed.error.message
+      if (typeof parsed.error.code === 'string') code = parsed.error.code
+      if (typeof parsed.error.upstream?.kind === 'string') kind = parsed.error.upstream.kind
+    }
+  } catch {
+    message = bodyText.slice(0, 300)
+  }
+  if (message === '') message = `doubao-gw HTTP ${status}${code === '' ? '' : ` (${code})`}`
+  const retry = retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+    ? { retryAfterMs: retryAfterSeconds * 1000 }
+    : {}
+  switch (code) {
+    case 'upstream_verify_required':
+      return new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited', ...retry })
+    case 'upstream_rate_limited':
+      return new ErrorCtor(message, 710022004, false, { httpStatus: status, kind: 'throttled', ...retry })
+    case 'upstream_auth_failed':
+    case 'identity_unavailable':
+    case 'all_accounts_cooling':
+    case 'session_account_conflict':
+      return new ErrorCtor(message, 710012001, false, { httpStatus: status, kind: 'session_dead', ...retry })
+    case 'upstream_quota_exceeded':
+    case 'upstream_plan_restricted':
+      return new ErrorCtor(message, undefined, true, { httpStatus: status, kind: 'quota_exhausted' })
+    case 'content_blocked':
+      return new ErrorCtor(message, undefined, false, { httpStatus: status, kind: 'content_blocked' })
+    case 'upstream_invalid_param':
+    case 'attachments_not_supported':
+    case 'invalid_reasoning_effort':
+    case 'model_disabled':
+    case 'unsupported_parameter':
+    case 'invalid_request_error':
+    case 'missing_model':
+    case 'invalid_messages':
+      return new ErrorCtor(message, 710020202, false, { httpStatus: status, kind: 'upstream' })
+    case 'upstream_unreachable':
+    case 'upstream_timeout':
+    case 'upstream_protocol_error':
+      return new ErrorCtor(message, undefined, false, { httpStatus: status, kind: 'network', ...retry })
+    default:
+      break
+  }
+  if (kind === 'verify') return new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited' })
+  if (kind === 'rate_limit') return new ErrorCtor(message, 710022004, false, { httpStatus: status, kind: 'throttled' })
+  if (kind === 'auth') return new ErrorCtor(message, 710012001, false, { httpStatus: status, kind: 'session_dead' })
+  if (status === 401 || status === 403) return new ErrorCtor(message, 710012001, false, { httpStatus: status, kind: 'session_dead' })
+  if (status === 429) return new ErrorCtor(message, 710022004, false, { httpStatus: status, kind: 'throttled' })
+  if (status === 504) return new ErrorCtor(message, undefined, false, { httpStatus: status, kind: 'network' })
+  return new ErrorCtor(message, undefined, false, { httpStatus: status, kind: 'upstream' })
+}
+
+interface StreamDelta {
+  role?: unknown
+  content?: unknown
+  reasoning_content?: unknown
+  tool_calls?: unknown
+}
+
+/**
+ * One gateway chat turn, translated back into the DoubaoChatResult / StreamCallbacks
+ * contract the shim consumes. Stateless: full prompt is sent every time; no
+ * conversation ids, no stop endpoint (closing the socket aborts the gateway turn).
+ */
+export async function gatewayStreamChat(
+  prompt: string,
+  options: ChatRequestOptions & {
+    signal?: AbortSignal
+    callbacks?: StreamCallbacks
+    credentials?: DoubaoCredentials
+  } = {},
+  ErrorCtor?: GatewayErrorCtor,
+): Promise<DoubaoChatResult> {
+  if (ErrorCtor === undefined) throw new Error('doubao-gw: missing upstream error constructor')
+  const cfg = gatewayConfig()
+  if (cfg.apiKey === '') {
+    throw new ErrorCtor(
+      `doubao-gw API key 未配置：请写入 ${GATEWAY_CONFIG_PATH()}（{"url","apiKey"}）或设置 DOUBAO_GW_API_KEY`,
+      710012001,
+      false,
+      { kind: 'session_dead' },
+    )
+  }
+  const skill = options.skill
+  const rawModel = options.modelKey ?? (skill === 'imageGen' ? SKILL_CARRIER_MODEL_ID : DOUBAO_DEFAULT_MODEL_ID)
+  const model = rawModel === DOUBAO_IMAGE_MODEL_ID ? SKILL_CARRIER_MODEL_ID : rawModel
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...authHeaders(cfg),
+  }
+  if (skill !== undefined) headers['x-doubao-skill'] = skill
+  if (typeof options.deepThink === 'boolean') headers['x-doubao-deep-think'] = options.deepThink ? '1' : '0'
+
+  const requestBody: Record<string, unknown> = {
+    model,
+    stream: true,
+    messages: [{ role: 'user', content: prompt }],
+  }
+  if (options.reasoningLevel !== undefined) requestBody.reasoning_effort = options.reasoningLevel
+
+  let response: Response
+  try {
+    response = await fetch(`${cfg.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(requestBody),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+  } catch (error) {
+    if (options.signal?.aborted === true) throw error
+    throw new ErrorCtor(`doubao-gw 请求失败: ${(error as Error).message ?? String(error)}`, undefined, false, {
+      transport: true,
+      kind: 'network',
+    })
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    const retryHeader = response.headers.get('retry-after')
+    const retrySeconds = retryHeader === null ? undefined : Number(retryHeader)
+    throw gatewayFailure(response.status, text, ErrorCtor, retrySeconds)
+  }
+  const reader = response.body?.getReader()
+  if (reader === undefined) {
+    throw new ErrorCtor('doubao-gw returned an empty response body', undefined, false, { kind: 'upstream' })
+  }
+
+  let content = ''
+  let reasoning = ''
+  const images: DoubaoImage[] = []
+  const seenUrls = new Set<string>()
+  let accepted = false
+  const accept = (): void => {
+    if (accepted) return
+    accepted = true
+    options.callbacks?.onAccepted?.()
+    options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
+  }
+  const handleEvent = (raw: string): void => {
+    const dataLines: string[] = []
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trimEnd()
+      if (trimmed.startsWith('data:')) dataLines.push(trimmed.slice(5).trimStart())
+    }
+    if (dataLines.length === 0) return
+    const data = dataLines.join('\n').trim()
+    if (data === '' || data === '[DONE]') return
+    let payload: unknown
+    try {
+      payload = JSON.parse(data)
+    } catch {
+      return
+    }
+    if (payload === null || typeof payload !== 'object') return
+    const record = payload as {
+      error?: unknown
+      choices?: unknown
+      doubao_images?: unknown
+    }
+    if (record.error !== undefined) {
+      throw gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
+    }
+    if (Array.isArray(record.doubao_images)) {
+      let fresh = false
+      for (const url of record.doubao_images) {
+        if (typeof url === 'string' && url !== '' && !seenUrls.has(url)) {
+          seenUrls.add(url)
+          images.push({ url })
+          fresh = true
+        }
+      }
+      if (fresh) accept()
+    }
+    const choices = Array.isArray(record.choices) ? record.choices : []
+    const choice = choices[0]
+    if (choice === null || typeof choice !== 'object') return
+    const choiceRecord = choice as { delta?: unknown; finish_reason?: unknown }
+    const delta = choiceRecord.delta !== null && typeof choiceRecord.delta === 'object'
+      ? choiceRecord.delta as StreamDelta
+      : undefined
+    if (delta !== undefined) {
+      if (typeof delta.role === 'string' && delta.role !== '') accept()
+      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content !== '') {
+        accept()
+        reasoning += delta.reasoning_content
+        options.callbacks?.onThinking?.(delta.reasoning_content)
+      }
+      if (typeof delta.content === 'string' && delta.content !== '') {
+        accept()
+        content += delta.content
+        options.callbacks?.onText?.(delta.content, 'chunk')
+      }
+    }
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary = buffer.indexOf('\n\n')
+      while (boundary !== -1) {
+        const raw = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        handleEvent(raw)
+        boundary = buffer.indexOf('\n\n')
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim() !== '') handleEvent(buffer)
+  } catch (error) {
+    if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
+    if (options.signal?.aborted === true) throw error
+    throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, {
+      transport: true,
+      kind: 'network',
+    })
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      /* already released */
+    }
+  }
+
+  if (content === '' && reasoning === '' && images.length === 0) {
+    throw new ErrorCtor('doubao-gw 返回了空回复', undefined, false, { kind: 'upstream' })
+  }
+  return {
+    text: content,
+    ...(reasoning === '' ? {} : { reasoningText: reasoning }),
+    thinking: reasoning !== '',
+    images,
+  }
+}
+
+/** Test hook: reset the memoised config file read. */
+export function __resetGatewayConfigCacheForTests(): void {
+  cachedFile = undefined
+}

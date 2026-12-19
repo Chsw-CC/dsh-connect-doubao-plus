@@ -16,6 +16,7 @@
 import { loadDoubaoCredentials } from './doubao-auth.ts'
 import { installAccountProvider } from './doubao-accounts.ts'
 import { streamChat, probeAccount, listProjects, ensureProject, DoubaoUpstreamError, type ProjectBinding } from './doubao-upstream.ts'
+import { gatewayCredentials, gatewayEnabled, gatewayProbe } from './doubao-gateway.ts'
 import { readStoredSettings } from './doubao-store.ts'
 import { projectIdOf, projectNameOf } from './doubao-config.ts'
 import { fetchQuota, findWindow, millisUntilReset, formatDuration, quotaAmounts, quotaResetPhrase } from './doubao-quota.ts'
@@ -84,26 +85,40 @@ async function main(): Promise<number> {
   const out = options.json ? (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + '\n') : (v: unknown) => process.stdout.write(fmt(v) + '\n')
 
   installAccountProvider()
-  const credentials = loadDoubaoCredentials()
+  const viaGateway = gatewayEnabled()
+  const credentials = viaGateway ? gatewayCredentials() : loadDoubaoCredentials()
   if (!credentials.ok) {
     out(options.json
       ? { ok: false, stage: 'credentials', error: credentials.reason }
       : `FAIL credentials: ${credentials.reason}`)
     return 2
   }
-  // Only counts and names are ever surfaced — never values. The source is the
-  // sealed browser session, so there is no profile path to report: printing one
-  // here used to imply the cookies came from the desktop app and sent anyone
-  // debugging this down the wrong path.
-  out(options.json
-    ? { event: 'credentials', ok: true, cookieCount: credentials.pairs.size, source: 'browser' }
-    : `credentials: ${credentials.pairs.size} cookies in the sealed browser session`)
+  if (viaGateway) {
+    // doubao-gw mode: the gateway owns the Doubao login (CDP/.env identity); this probe
+    // checks gateway reachability + API key instead of the plugin's own browser login.
+    const probe = await gatewayProbe()
+    out(options.json
+      ? { event: 'credentials', ok: probe.ok, source: 'doubao-gw', detail: probe.detail }
+      : `credentials: doubao-gw (${probe.ok ? 'ok' : 'unavailable'}) — ${probe.detail}`)
+    if (!probe.ok) {
+      out(options.json ? { ok: false, stage: 'gateway', error: probe.detail } : `FAIL gateway: ${probe.detail}`)
+      return 2
+    }
+  } else {
+    // Only counts and names are ever surfaced — never values. The source is the
+    // sealed browser session, so there is no profile path to report: printing one
+    // here used to imply the cookies came from the desktop app and sent anyone
+    // debugging this down the wrong path.
+    out(options.json
+      ? { event: 'credentials', ok: true, cookieCount: credentials.pairs.size, source: 'browser' }
+      : `credentials: ${credentials.pairs.size} cookies in the sealed browser session`)
 
-  const account = await probeAccount(credentials)
-  out(options.json ? { event: 'account', ...account } : `account: ${account.ok ? 'signed in' : account.detail}`)
-  if (!account.ok) {
-    out(options.json ? { ok: false, stage: 'account', error: account.detail } : `FAIL account: ${account.detail}`)
-    return 3
+    const account = await probeAccount(credentials)
+    out(options.json ? { event: 'account', ...account } : `account: ${account.ok ? 'signed in' : account.detail}`)
+    if (!account.ok) {
+      out(options.json ? { ok: false, stage: 'account', error: account.detail } : `FAIL account: ${account.detail}`)
+      return 3
+    }
   }
 
   const quota = await fetchQuota({ force: true })

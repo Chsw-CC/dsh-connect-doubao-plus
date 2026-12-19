@@ -62,6 +62,7 @@ import {
 } from './doubao-catalog.ts'
 import { doubaoQuotaView, DOUBAO_QUOTA_PATH } from './doubao-status.ts'
 import { discoverAllCachedModels, liveModels, refreshDiscovery } from './doubao-discovery.ts'
+import { gatewayConfig, gatewayEnabled, gatewayListModels, gatewayProbe } from './doubao-gateway.ts'
 
 export type CheckStatus = 'ok' | 'fail' | 'skip'
 
@@ -95,8 +96,45 @@ function missingPeer(name: string): boolean {
   }
 }
 
+/**
+ * Gateway-mode doctor: the plugin's reverse-proxy egress is now doubao-gw, so the
+ * account/session/fingerprint checks of the direct path are replaced by gateway
+ * reachability, API-key validity, model menu and read-only quota.
+ */
+async function runGatewayDoctor(): Promise<DoctorReport> {
+  const checks: DoctorCheck[] = []
+  const cfg = gatewayConfig()
+  const probe = await gatewayProbe()
+  checks.push({
+    name: 'gateway',
+    status: probe.ok ? 'ok' : 'fail',
+    detail: probe.detail,
+    data: { url: cfg.url, apiKeyConfigured: cfg.apiKey !== '' },
+  })
+  if (probe.ok) {
+    const listed = await gatewayListModels()
+    if (!Array.isArray(listed)) {
+      checks.push({ name: 'models', status: 'fail', detail: listed.error })
+    } else {
+      const presets = listed.filter((m) => m.alias !== true)
+      const work = presets.filter((m) => m.mode === 'work' || m.mode_id === '3').length
+      checks.push({
+        name: 'models',
+        status: presets.length > 0 ? 'ok' : 'fail',
+        detail: `${presets.length} models via doubao-gw (${work} 工作 / ${presets.length - work} 对话)`,
+      })
+    }
+    const quota = await fetchQuota({ force: true })
+    checks.push(quota.error === undefined
+      ? { name: 'quota', status: 'ok', detail: `plan ${quota.plan ?? '—'}, ${quota.windows.length} windows via doubao-gw` }
+      : { name: 'quota', status: 'fail', detail: quota.error })
+  }
+  return { ok: checks.every((c) => c.status !== 'fail'), plugin: 'dsh-connect-doubao-plus', checks }
+}
+
 /** Run every check. Never throws: a failed check is data, not a crash. */
 export async function runDoctor(): Promise<DoctorReport> {
+  if (gatewayEnabled()) return runGatewayDoctor()
   const checks: DoctorCheck[] = []
 
   // ---- 1. credentials -------------------------------------------------

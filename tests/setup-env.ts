@@ -25,3 +25,6 @@ process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
  * DO cover the bridge mock the module or set this variable themselves.
  */
 process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
+// The legacy suite exercises the original in-plugin direct egress against mocked fetch.
+// Gateway-mode coverage lives in tests/doubao-gateway.test.ts (sets DSH_DOUBAO_UPSTREAM=gateway).
+process.env.DSH_DOUBAO_GATEWAY = '0'

@@ -22,6 +22,27 @@
 
 ---
 
+## 反代逻辑：默认改走本机 `doubao-gw` 网关（2026-12-19，本 fork 变更）
+
+插件原先在自身进程里直连豆包上游（`doubao-upstream.ts`：纯 HTTP 直连 / 桌面桥接 / 官方页面中继）。现在对话链路默认改为：
+
+```
+DSH ── 本插件 shim（127.0.0.1 OpenAI）── src/doubao-gateway.ts ──▶ doubao-gw（127.0.0.1:18791）
+                                                                  ├─ 身份：.env / data/identity.json（客户端 CDP 读出）
+                                                                  ├─ 模型预设：brief_list / Preferences 动态发现
+                                                                  ├─ 账号池 + 分级冷却 + 只读额度
+                                                                  └─ POST /chat/completion（自动回退 /samantha/chat/completion；curl_cffi 指纹）
+```
+
+- **配置**：网关地址与本地 API Key 放在 `~/.dsh/doubao-gw.json`：`{"url":"http://127.0.0.1:18791","apiKey":"sk-doubao-…"}`（也可用 `DOUBAO_GW_URL` / `DOUBAO_GW_API_KEY` / `DOUBAO_GW_KEY_FILE` 覆盖）。`~/.dsh/doubao-accounts.json` 里的浏览器登录态不再用于对话，仍用于卡片上的账号/签到等原有功能。
+- **随网关一起走的能力**：模型清单（`/v1/models?include_keys=1` 还原成菜单条目，保留原始 `model_item_key`、工作/对话模式、档位、倍率）、思考链/档位（`reasoning_content`、`reasoning_effort`）、Seedream 生图（`/v1/images/generations` 与「豆包 生图」走网关的 `x-doubao-skill: imageGen` + `doubao_images` 帧）、工具模拟（仍在 shim 侧把文本围栏转成 `tool_calls`）、只读额度看板（`/v1/quota` 返回上游原始负载，原解析器不变）、`doctor` / `probe`（改为检查网关可达性、Key、模型数、额度）。
+- **无状态**：网关每次新建会话，插件在网关模式禁用会话延续（不再携带 `conversationId` / 只发 delta），每轮发送完整压平后的对话。豆包「项目」绑定（`projectId` / `projectName`）在网关模式不生效；带图片附件的输入返回 `attachments_not_supported`（网关暂未接 10052 上传链路）。
+- **回滚到原先直连**：设 `DSH_DOUBAO_UPSTREAM=direct`（或 `DSH_DOUBAO_GATEWAY=0`）即恢复原 `doubao-upstream.ts` 直连/桌面桥接/官方页面中继路径；`DSH_DOUBAO_UPSTREAM=gateway` 可强制网关模式（覆盖 `DSH_DOUBAO_GATEWAY=0`）。
+- **错误分级**：网关的 `upstream_verify_required` / `upstream_rate_limited` / `upstream_auth_failed` / `upstream_invalid_param` 等被映射回 `DoubaoUpstreamError` 的原生 kind（rate_limited / throttled / session_dead / upstream），shim 的重试、电路阀与提示文案沿用原逻辑。
+- 网关侧代码与线协议记录见 `../doubao-gateway`（`README.md` / `WIRE.md`）。
+
+---
+
 ## 为什么装它
 
 | 你现在的状况 | 装上之后 |

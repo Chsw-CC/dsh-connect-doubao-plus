@@ -47,6 +47,7 @@ import {
   buildQueryUrl,
   DEFAULT_BOT_ID,
 } from './doubao-upstream.ts'
+import { gatewayEnabled, gatewayListModels } from './doubao-gateway.ts'
 import {
   DOUBAO_MODELS,
   DOUBAO_UNAVAILABLE_MODELS,
@@ -717,24 +718,61 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
 
   const promise = Promise.resolve().then(async (): Promise<DoubaoModelInfo[]> => {
     try {
-      const credentials = loadDoubaoCredentials()
-      if (credentials.ok) {
-        const response = await fetch(
-          buildQueryUrl(ACTION_BAR_BRIEF_LIST_ENDPOINT, credentials.pairs.get('msToken')),
-          {
-            method: 'POST',
-            headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
-            body: JSON.stringify({ language_code: 'zh', bot_id: DEFAULT_BOT_ID }),
-            signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS),
-          },
-        )
-        if (response.ok) {
-          const entries = parseBriefListResponse(await response.json())
-          if (entries.length > 0 && inFlightRefresh?.promise === promise) {
-            httpEntries = entries
-            httpFetchedAt = options.now ?? Date.now()
-            writeHttpCache(entries, httpFetchedAt)
-            memo = undefined
+      if (gatewayEnabled()) {
+        // doubao-gw mode: the gateway owns the live menu (brief_list → presets). Convert its
+        // public models back to the DiscoveredEntry shape so the picker stays byte-compatible.
+        const listed = await gatewayListModels()
+        if (!Array.isArray(listed)) throw new Error(listed.error)
+        const entries: DiscoveredEntry[] = []
+        const seen = new Set<string>()
+        for (const model of listed) {
+          if (model.alias === true) continue
+          const key = model.doubao_model_item_key
+          if (typeof key !== 'string' || key === '' || seen.has(key)) continue
+          seen.add(key)
+          const options = (model.reasoning?.options ?? [])
+            .filter((option): option is { level: number; name: string } =>
+              typeof option?.level === 'number' && typeof option?.name === 'string')
+            .map((option) => ({ level: option.level, name: option.name }))
+          entries.push({
+            key,
+            name: typeof model.name === 'string' && model.name !== ''
+              ? model.name
+              : (typeof model.display_name === 'string' && model.display_name !== '' ? model.display_name : model.id),
+            taskOnly: model.mode === 'work' || model.mode_id === '3' || model.menu_type === 'need_deep_think',
+            ...(typeof model.mode_id === 'string' ? { mode: model.mode_id } : {}),
+            ...(model.rate !== undefined && typeof model.rate.text === 'string' && model.rate.text !== ''
+              ? { rate: { text: model.rate.text, kind: model.rate.kind === 'promo' ? 'promo' as const : 'ratio' as const } }
+              : {}),
+            ...(options.length > 0 ? { reasoningOptions: options } : {}),
+          })
+        }
+        if (entries.length > 0 && inFlightRefresh?.promise === promise) {
+          httpEntries = entries
+          httpFetchedAt = options.now ?? Date.now()
+          writeHttpCache(entries, httpFetchedAt)
+          memo = undefined
+        }
+      } else {
+        const credentials = loadDoubaoCredentials()
+        if (credentials.ok) {
+          const response = await fetch(
+            buildQueryUrl(ACTION_BAR_BRIEF_LIST_ENDPOINT, credentials.pairs.get('msToken')),
+            {
+              method: 'POST',
+              headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
+              body: JSON.stringify({ language_code: 'zh', bot_id: DEFAULT_BOT_ID }),
+              signal: AbortSignal.timeout(DISCOVERY_REQUEST_TIMEOUT_MS),
+            },
+          )
+          if (response.ok) {
+            const entries = parseBriefListResponse(await response.json())
+            if (entries.length > 0 && inFlightRefresh?.promise === promise) {
+              httpEntries = entries
+              httpFetchedAt = options.now ?? Date.now()
+              writeHttpCache(entries, httpFetchedAt)
+              memo = undefined
+            }
           }
         }
       }

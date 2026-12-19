@@ -23,6 +23,7 @@
 import { loadDoubaoCredentials, type DoubaoCredentials } from './doubao-auth.ts'
 import { activeAccountId } from './doubao-accounts.ts'
 import { buildHeaders, buildQueryUrl, QUOTA_ENDPOINT } from './doubao-upstream.ts'
+import { gatewayConfig, gatewayEnabled } from './doubao-gateway.ts'
 
 /** Quota results are cached briefly so a chatty session does not hammer the API. */
 export const QUOTA_TTL_MS = 5 * 60 * 1000
@@ -327,8 +328,11 @@ async function requestQuota(
   options: { credentials?: DoubaoCredentials; signal?: AbortSignal },
   cache: QuotaCache,
 ): Promise<DoubaoQuota> {
-  const credentials = options.credentials ?? loadDoubaoCredentials()
-  if (!credentials.ok) {
+  // doubao-gw mode: quota comes from the gateway (/v1/quota proxies the raw upstream payload),
+  // so the existing window parser below runs unchanged and no plugin browser login is needed.
+  const viaGateway = gatewayEnabled()
+  const credentials = viaGateway ? undefined : (options.credentials ?? loadDoubaoCredentials())
+  if (!viaGateway && credentials !== undefined && !credentials.ok) {
     return rememberFailure({
       exhausted: false,
       windows: [],
@@ -346,12 +350,23 @@ async function requestQuota(
       ? AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS)
       : undefined
     const signal = combineSignals(options.signal, timeoutSignal)
-    const response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, credentials.pairs.get('msToken')), {
-      method: 'POST',
-      headers: buildHeaders(credentials, { 'content-type': 'application/json' }),
-      body: JSON.stringify({ product_line: 'membership' }),
-      ...(signal === undefined ? {} : { signal }),
-    })
+    let response: Response
+    if (viaGateway) {
+      const cfg = gatewayConfig()
+      response = await fetch(`${cfg.url}/v1/quota`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${cfg.apiKey}` },
+        ...(signal === undefined ? {} : { signal }),
+      })
+    } else {
+      const direct = credentials as DoubaoCredentials
+      response = await fetch(buildQueryUrl(QUOTA_ENDPOINT, direct.pairs.get('msToken')), {
+        method: 'POST',
+        headers: buildHeaders(direct, { 'content-type': 'application/json' }),
+        body: JSON.stringify({ product_line: 'membership' }),
+        ...(signal === undefined ? {} : { signal }),
+      })
+    }
     if (!response.ok) {
       const error = response.status === 401 || response.status === 403
         ? `HTTP ${response.status} (session rejected)`
