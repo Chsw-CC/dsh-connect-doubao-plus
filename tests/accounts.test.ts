@@ -123,6 +123,26 @@ describe('account registry', () => {
     expect(listAccounts().accounts).toHaveLength(1)
   })
 
+  it('adds a pool account without stealing the active one', async () => {
+    // The 「扫码登录新账号」 flow: the scanned account joins the pool but the
+    // account the user is currently using must not change.
+    const first = await registerLoggedInAccount(SESSION_A)
+    const second = await registerLoggedInAccount(SESSION_B, { makeActive: false, joinPool: true })
+    expect(second.created).toBe(true)
+    const view = listAccounts()
+    expect(view.accounts).toHaveLength(2)
+    expect(view.activeAccountId).toBe(first.id)
+    expect(view.accounts.find((account) => account.id === second.id)?.active).toBe(false)
+    expect(view.accounts.find((account) => account.id === second.id)?.inPool).toBe(true)
+    expect(view.poolIds).toContain(second.id)
+    expect(accountCandidates()[0]?.id).toBe(first.id)
+  })
+
+  it('lets the first scanned account become active even from the add-account flow', async () => {
+    const only = await registerLoggedInAccount(SESSION_A, { makeActive: false, joinPool: true })
+    expect(listAccounts().activeAccountId).toBe(only.id)
+  })
+
   it('does not fall back to the legacy file after the last account is removed', async () => {
     const first = await registerLoggedInAccount(SESSION_A)
     expect(activeAccountCredentials().ok).toBe(true)
