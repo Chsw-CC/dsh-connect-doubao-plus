@@ -39,3 +39,6 @@ awesome-dsh-plugin/
 # 依赖锁文件以 package-lock.json 为准（npm 发布链路）。
 # pnpm 只是本地安装器，每次运行都会重写它自己那份，两份并存会让解析结果取决于谁先跑。
 pnpm-lock.yaml
+
+# ACP integration-test session map (per-PID temp artifact).
+tests/.fake-acp-sessions-*.json

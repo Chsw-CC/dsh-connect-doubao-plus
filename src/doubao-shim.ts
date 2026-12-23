@@ -97,7 +97,8 @@ import { isDiscoveredTaskModel, isMenuTaskModel, peekModels } from './doubao-dis
 import { liveModels } from './doubao-discovery.ts'
 import { browserRelayAvailable, browserRelayEnabled } from './doubao-browser-relay.ts'
 import { desktopBridgeEnabled } from './doubao-desktop.ts'
-import { gatewayCredentials, gatewayEnabled } from './doubao-gateway.ts'
+import { gatewayCredentials } from './doubao-gateway.ts'
+import { managedEgress, transportMode } from './doubao-transport.ts'
 import {
   IMAGE_UPLOAD_UNAVAILABLE,
   lastUserImages,
@@ -640,6 +641,12 @@ async function quotaGate(
   options: { accountId?: string; credentials?: DoubaoCredentials } = {},
   budgetMs = QUOTA_GATE_BUDGET_MS,
 ): Promise<DoubaoQuota | undefined> {
+  // CodeRabbit: the synthetic ACP account's quota belongs to the CLI's own login,
+  // not the HTTP gateway account pool. Gating it on the gateway's quota would let
+  // an exhausted gateway account block a perfectly usable CLI account (a 429
+  // before the CLI is ever called). Skip the gate for the ACP account; the CLI
+  // surfaces its own quota errors when a turn actually fails.
+  if (options.accountId === 'acp') return undefined
   // `fetchQuota` de-duplicates in flight, never rejects, and returns the cached
   // reading synchronously when it has one — so this race costs nothing on the
   // hot path and only bounds the cold one.
@@ -664,7 +671,12 @@ async function quotaGate(
  * first; only healthy pool members follow (see `accountCandidates`).
  */
 function turnAccountRoster(resolveCredentials: () => DoubaoCredentials): AccountCandidate[] {
-  if (gatewayEnabled()) {
+  const mode = transportMode()
+  if (mode === 'acp') {
+    // The local Doubao CLI owns login + session history; the shim sees one synthetic account.
+    return [{ id: 'acp', label: '豆包 CLI (ACP · 零 Cookie)', credentials: gatewayCredentials() }]
+  }
+  if (mode === 'gateway') {
     // doubao-gw owns the account pool (identity from CDP/.env + cooldowns); the shim sees one synthetic account.
     return [{ id: 'gateway', label: '豆包本地网关 (doubao-gw)', credentials: gatewayCredentials() }]
   }
@@ -747,7 +759,7 @@ function switchAccountForRetry(
   attempt: number,
   progress: { started?: boolean; output?: boolean } = {},
 ): boolean {
-  if (gatewayEnabled()) return false
+  if (managedEgress()) return false
   if (progress.output || progress.started || !(error instanceof DoubaoUpstreamError)) return false
   const kind = classifyDoubaoFailure(error)
   const verdict = rotationFor(kind)
@@ -1226,7 +1238,7 @@ function createTurnStopper(): {
       return
     }
 
-    const desktopBridge = !gatewayEnabled() && desktopBridgeEnabled()
+    const desktopBridge = !managedEgress() && desktopBridgeEnabled()
     const resolved: DoubaoCredentials = desktopBridge
       ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
       : resolveCredentials()
@@ -1996,7 +2008,7 @@ function createTurnStopper(): {
         return
       }
 
-      const desktopBridge = !gatewayEnabled() && desktopBridgeEnabled()
+      const desktopBridge = !managedEgress() && desktopBridgeEnabled()
       const resolved: DoubaoCredentials = desktopBridge
         ? { ok: true, header: 'desktop-bridge', pairs: new Map<string, string>() }
         : resolveCredentials()
@@ -2018,7 +2030,7 @@ function createTurnStopper(): {
       const sessionKey = sessionKeyOf(parsed.messages)
       // A repeated opening, an image request or a browser relay is a fresh turn.
       if (desktopBridge) sessions.forget(sessionKey)
-      const canResume = !imageModel && !browserRelayEnabled() && !desktopBridge && !gatewayEnabled()
+      const canResume = !imageModel && !browserRelayEnabled() && !desktopBridge && !managedEgress()
       const binding = canResume
         ? sessions.get(sessionKey, Date.now(), parsed.messages)
         : undefined
@@ -2077,7 +2089,7 @@ function createTurnStopper(): {
        * ends at the user message. Without it the next turn would resend last
        * turn's answer as if it were new input.
        */
-      const delta = continuing && !gatewayEnabled() ? continuationDelta(parsed.messages ?? [], known) : []
+      const delta = continuing && !managedEgress() ? continuationDelta(parsed.messages ?? [], known) : []
       // A transcript that grew by only an assistant message leaves nothing to
       // send; fall back to the full prompt rather than 400-ing the request.
       const useDelta = delta.length > 0
@@ -2131,8 +2143,8 @@ function createTurnStopper(): {
       // a disconnected client leaves the official page uploading for minutes.
       const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
       const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
-      if (gatewayEnabled() && turnImages.length > 0) {
-        writeOpenAIError(res, 400, 'attachments_not_supported', 'doubao-gw 模式暂不支持图片附件输入（主端点 10052 上传链路未接）；关闭 DSH_DOUBAO_GATEWAY 可回到直连模式。')
+      if (managedEgress() && turnImages.length > 0) {
+        writeOpenAIError(res, 400, 'attachments_not_supported', 'ACP / 网关模式暂不支持图片附件输入；设 DSH_DOUBAO_UPSTREAM=direct 可回到直连模式发送图片。')
         return
       }
       if (desktopBridge && turnImages.length > 0) {
@@ -2193,6 +2205,12 @@ function createTurnStopper(): {
         // copy. A new request still reads the live switch.
         desktopBridge,
         ...isContinuationTurn && known !== undefined ? { conversationId: known.conversationId, continueConversation: true } : {},
+        // CodeRabbit: ACP keys its CLI session by conversation identity so two
+        // independent conversations sharing a cwd+model do not resume each other's
+        // history, while turns of the SAME conversation do. `sessionKey` hashes the
+        // opening user message, which is stable across a conversation's turns — a
+        // sound per-conversation identity for the ACP session map.
+        ...(transportMode() === 'acp' && sessionKey !== undefined ? { conversationId: sessionKey } : {}),
       }
       /** Record the thread id the server handed back, for the next turn. */
       const remember = (conversationId: string | undefined, accountId: string | undefined): void => {

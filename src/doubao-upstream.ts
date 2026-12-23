@@ -49,7 +49,9 @@ import {
   browserRelayChat,
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
-import { gatewayEnabled, gatewayProbe, gatewayStreamChat } from './doubao-gateway.ts'
+import { gatewayProbe, gatewayStreamChat } from './doubao-gateway.ts'
+import { managedEgress, transportMode } from './doubao-transport.ts'
+import { acpStreamChat } from './doubao-acp-chat.ts'
 import {
   DesktopBridgeError,
   desktopBridgeEnabled,
@@ -2469,9 +2471,16 @@ export async function streamChat(
     credentials?: DoubaoCredentials
   } = {},
 ): Promise<DoubaoChatResult> {
-  // doubao-gw mode: the local gateway owns identity, presets, fallback, accounts and
-  // the private wire; the plugin only translates the OpenAI-shaped stream back.
-  if (gatewayEnabled()) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+  // Managed egress owns identity, presets, fallback and accounts; the plugin only
+  // translates the stream back. ACP rides the local Doubao CLI (zero-cookie);
+  // gateway rides the companion HTTP gateway; direct keeps the raw wire below.
+  // CodeRabbit: ACP handles text chat only — the CLI does not implement the
+  // imageGen skill and would return no images, so image generation stays on the
+  // HTTP gateway path even when ACP is the default transport.
+  const mode = transportMode()
+  const isImageGen = options.skill === 'imageGen'
+  if (mode === 'acp' && !isImageGen) return acpStreamChat(prompt, options, DoubaoUpstreamError)
+  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
   let emittedText = false
   let acknowledged = false
   const wrapped: StreamCallbacks = {
@@ -2783,8 +2792,9 @@ export async function stopGeneration(
   credentials: DoubaoCredentials,
   ids: { conversationId: string; questionId: string },
 ): Promise<void> {
-  // doubao-gw turns are stateless; closing the local SSE connection is what aborts them.
-  if (gatewayEnabled()) return
+  // Managed-egress turns (ACP / gateway) are stateless from the shim's view;
+  // closing the local stream / aborting the signal is what stops them.
+  if (managedEgress()) return
   const msToken = credentials.pairs.get('msToken')
   const url = buildQueryUrl(BREAK_STREAM_ENDPOINT, msToken)
   const headers = buildHeaders(credentials, {
@@ -2909,7 +2919,7 @@ export async function listProjects(
   credentials: DoubaoCredentials,
   options: ProjectCallOptions = {},
 ): Promise<DoubaoProjectSummary[]> {
-  if (gatewayEnabled()) return []
+  if (managedEgress()) return []
   const body = await postImCommand(
     credentials,
     PROJECT_LIST_ENDPOINT,
@@ -2955,7 +2965,7 @@ export async function createProject(
   name: string,
   options: ProjectCallOptions = {},
 ): Promise<DoubaoProjectSummary> {
-  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持豆包「项目」绑定（网关为无状态会话，每次请求新建会话）。设 DSH_DOUBAO_UPSTREAM=direct 可恢复。')
+  if (managedEgress()) throw new Error('ACP / 网关模式不支持豆包「项目」绑定（托管传输为无状态会话，每次请求新建会话）。设 DSH_DOUBAO_UPSTREAM=direct 可恢复。')
   const trimmed = name.trim()
   if (trimmed === '') throw new Error('项目名不能为空。')
   const body = await postImCommand(
@@ -2984,7 +2994,7 @@ export async function deleteProject(
   projectId: string,
   options: ProjectCallOptions = {},
 ): Promise<void> {
-  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持删除豆包「项目」。')
+  if (managedEgress()) throw new Error('ACP / 网关模式不支持删除豆包「项目」。')
   const body = await postImCommand(
     credentials,
     PROJECT_DELETE_ENDPOINT,
@@ -3010,7 +3020,7 @@ export async function ensureProject(
   name: string,
   options: ProjectCallOptions = {},
 ): Promise<{ project: DoubaoProjectSummary; created: boolean }> {
-  if (gatewayEnabled()) throw new Error('doubao-gw 模式不支持豆包「项目」绑定（网关为无状态会话）。')
+  if (managedEgress()) throw new Error('ACP / 网关模式不支持豆包「项目」绑定（托管传输为无状态会话）。')
   const trimmed = name.trim()
   if (trimmed === '') throw new Error('项目名不能为空。')
   const projects = await listProjects(credentials, options)
@@ -3815,7 +3825,14 @@ export function describeDoubaoFailure(error: unknown): string {
 
 /** Quick reachability probe that does not consume any inference quota. */
 export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok: boolean; detail: string }> {
-  if (gatewayEnabled()) return gatewayProbe()
+  const mode = transportMode()
+  if (mode === 'acp') {
+    const { cliAvailable, cliVersion } = await import('./doubao-acp.ts')
+    if (!cliAvailable()) return { ok: false, detail: '未找到豆包 CLI（@bytedance/doubao-cli）；ACP 传输不可用' }
+    const version = cliVersion()
+    return { ok: true, detail: `doubao ACP CLI ${version ?? '已安装'} · 传输 acp（零 Cookie）` }
+  }
+  if (mode === 'gateway') return gatewayProbe()
   if (!credentials.ok) return { ok: false, detail: credentials.reason ?? 'no credentials' }
   const url = buildQueryUrl(ACCOUNT_ENDPOINT)
   const headers = buildHeaders(credentials)
