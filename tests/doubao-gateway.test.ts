@@ -377,7 +377,7 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(call?.body?.messages?.[0]?.content).toBe('hello-streamchat')
     expect(call?.body?.reasoning_effort).toBe('high')
     await expect(stopGeneration(gatewayCredentials(), { conversationId: 'c', questionId: 'q' })).resolves.toBeUndefined()
-    await expect(ensureProject(gatewayCredentials(), 'proj')).rejects.toThrow(/doubao-gw/)
+    await expect(ensureProject(gatewayCredentials(), 'proj')).rejects.toThrow(/不支持豆包「项目」/)
     const probe = await probeAccount(gatewayCredentials())
     expect(probe.ok).toBe(true)
     expect(requests.some((r) => r.url === '/healthz')).toBe(true)
