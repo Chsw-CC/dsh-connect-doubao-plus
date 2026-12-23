@@ -23,7 +23,7 @@
  * @module dsh-connect-doubao-plus/acp
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, realpathSync } from 'node:fs'
 import { isAbsolute, resolve, sep } from 'node:path'
 import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
@@ -165,6 +165,7 @@ export class AcpClient {
   private readonly env: Record<string, string> | undefined
 
   private child: ChildProcessWithoutNullStreams | null = null
+  private starting: Promise<void> | null = null
   private initialized = false
   private agentInfo: Record<string, unknown> | null = null
   private nextId = 1
@@ -253,12 +254,29 @@ export class AcpClient {
         503,
       )
     }
-    this.child = spawn(this.exe, this.args, {
+    // CodeRabbit: merge concurrent startups. Two turns for different models can
+    // reach ensureStarted() while the first process is still initializing; without
+    // this the second call would overwrite `this.child` and leak the first process
+    // (which keeps running but is no longer tracked, sharing `pending`/stdout).
+    if (this.starting !== null) {
+      await this.starting
+      return this
+    }
+    const start = this.#start().finally(() => {
+      if (this.starting === start) this.starting = null
+    })
+    this.starting = start
+    await start
+    return this
+  }
+
+  async #start(): Promise<void> {
+    const child = spawn(this.exe as string, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       ...(this.env === undefined ? {} : { env: { ...process.env, ...this.env } }),
     })
-    const child = this.child
+    this.child = child
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => this.onStdout(child, chunk))
     child.stdout.on('end', () => this.onGone(child, 'stdout end'))
@@ -282,10 +300,11 @@ export class AcpClient {
       this.logger(`[acp] initialized ${JSON.stringify(this.agentInfo)}`)
       this.touch()
     } catch (error) {
-      this.stop()
+      // CodeRabbit: only tear down if THIS process is still the current one, so a
+      // failed startup cannot kill a newer process that replaced it.
+      if (this.child === child) this.stop()
       throw error
     }
-    return this
   }
 
   private onStdout(child: ChildProcessWithoutNullStreams, chunk: string): void {
@@ -394,8 +413,18 @@ export class AcpClient {
 
   /**
    * Resolve and confine a CLI-requested path inside the workspace root.
-   * Component-boundary check (not a string prefix), so a sibling directory
-   * sharing a prefix cannot escape.
+   *
+   * Two layers (CodeRabbit security review, CWE-61):
+   *   1. Lexical component-boundary check — rejects `..` traversal and a sibling
+   *      directory that merely shares a string prefix with the root.
+   *   2. Realpath check — resolves symlinks so a `link` inside the workspace that
+   *      points outside cannot smuggle a read/write past the boundary. For a path
+   *      that does not exist yet (a new file), the nearest existing ancestor is
+   *      realpath-checked; its non-existent tail cannot itself contain a symlink.
+   *
+   * Residual limit: a symlink swapped between this check and the actual open (TOCTOU)
+   * is not covered — Node exposes no O_NOFOLLOW-style openat. The threat model is a
+   * local CLI the user installed, not an untrusted remote writer.
    */
   private sandboxPath(raw: string): string {
     const root = resolve(this.workspaceRoot)
@@ -403,6 +432,30 @@ export class AcpClient {
     const rootWithSep = root.endsWith(sep) ? root : root + sep
     if (resolved !== root && !resolved.startsWith(rootWithSep)) {
       throw new Error(`path ${raw} is outside the workspace root ${root}`)
+    }
+    let rootReal: string
+    try {
+      rootReal = realpathSync(root)
+    } catch {
+      // Workspace root itself is gone/unreadable; the lexical check above stands.
+      return resolved
+    }
+    const rootRealWithSep = rootReal.endsWith(sep) ? rootReal : rootReal + sep
+    // Walk up to the nearest existing ancestor and realpath it.
+    let candidate = resolved
+    while (!existsSync(candidate)) {
+      const parent = resolve(candidate, '..')
+      if (parent === candidate) break
+      candidate = parent
+    }
+    let candidateReal: string
+    try {
+      candidateReal = realpathSync(candidate)
+    } catch {
+      throw new Error(`path ${raw} could not be resolved inside the workspace root ${root}`)
+    }
+    if (candidateReal !== rootReal && !candidateReal.startsWith(rootRealWithSep)) {
+      throw new Error(`path ${raw} resolves outside the workspace root ${root} (symlink escape)`)
     }
     return resolved
   }

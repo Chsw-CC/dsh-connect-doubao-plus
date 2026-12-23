@@ -40,7 +40,11 @@ export function effortFromOptions(level: string | number | undefined | null): st
   if (level === undefined || level === null) return undefined
   if (typeof level === 'string') {
     const v = level.trim().toLowerCase()
-    if (v === 'low' || v === 'mid' || v === 'medium') return 'low'
+    if (v === 'low') return 'low'
+    // CodeRabbit: the shim maps a user-chosen `medium` to `mid`, and the catalog
+    // defines `mid` as level 4 — which effortToAcp renders as `medium`. Map both
+    // `mid` and `medium` to `medium` so the user actually gets the middle rung.
+    if (v === 'mid' || v === 'medium') return 'medium'
     if (v === 'high') return 'high'
     if (v === 'xhigh') return 'xhigh'
     if (v === 'max') return 'max'
@@ -152,10 +156,32 @@ export function workDirOf(candidates: ReadonlyArray<string | undefined>, fallbac
  */
 let sharedClient: AcpClient | null = null
 let sharedSession: AcpChatSession | null = null
+let sharedRoot: string | undefined
 
-export function sharedAcp(logger?: (m: string) => void): { client: AcpClient; session: AcpChatSession } {
-  if (sharedClient === null || sharedSession === null) {
-    sharedClient = new AcpClient({ logger: logger ?? (() => {}) })
+/**
+ * Process-wide shared ACP client + session manager.
+ *
+ * Spawning `doubao acp serve` costs 1-2 s, so one CLI subprocess is reused
+ * across turns (the client idle-reclaims it after ACP_IDLE_EXIT_MS). Tests and
+ * the doctor override this via {@link setSharedAcp}.
+ *
+ * CodeRabbit: the client's file sandbox is rooted at `workspaceRoot`, which must
+ * match the session working directory or the CLI's legitimate reads/writes to the
+ * project are rejected (or the sandbox is wider than the session). When the
+ * requested root changes, the shared client is rebuilt so sandbox and session stay
+ * aligned; a single client never serves two different roots.
+ */
+export function sharedAcp(
+  logger?: (m: string) => void,
+  workspaceRoot?: string,
+): { client: AcpClient; session: AcpChatSession } {
+  const root = workspaceRoot ?? process.cwd()
+  if (sharedClient === null || sharedSession === null || sharedRoot !== root) {
+    if (sharedClient !== null) {
+      try { sharedClient.stop() } catch { /* already gone */ }
+    }
+    sharedRoot = root
+    sharedClient = new AcpClient({ logger: logger ?? (() => {}), workspaceRoot: root })
     sharedSession = new AcpChatSession(sharedClient, logger)
   }
   return { client: sharedClient, session: sharedSession }
@@ -172,22 +198,28 @@ interface SessionLock {
 }
 
 /**
- * Per-`cwd|model` session manager: reuses CLI sessions across turns, keeps one
- * in-flight turn per key (serialisation), and persists the mapping so a DSH
- * restart resumes the same CLI history.
+ * Per-`cwd|model|conversation` session manager: reuses CLI sessions across turns
+ * of the SAME conversation, keeps one in-flight turn per key (serialisation), and
+ * persists the mapping so a DSH restart resumes the same CLI history.
+ *
+ * CodeRabbit: the conversation identity is part of the key. Two independent DSH
+ * conversations that happen to share a cwd and model must NOT resume each other's
+ * CLI history, so `conversationId` distinguishes them; when it is unknown the
+ * caller passes a per-turn token, which yields a fresh session rather than a
+ * blind model-only reuse.
  */
 export class AcpChatSession {
   private readonly locks = new Map<string, SessionLock>()
 
   constructor(private readonly client: AcpClient, private readonly logger: (m: string) => void = () => {}) {}
 
-  private keyOf(cwd: string, modelKey: string): string {
-    return `${cwd}|${modelKey}`
+  private keyOf(cwd: string, modelKey: string, conversationId: string): string {
+    return `${cwd}|${modelKey}|${conversationId}`
   }
 
   /** Run `fn` while holding the per-key lock; concurrent callers queue. */
-  async withLock<T>(cwd: string, modelKey: string, fn: () => Promise<T>): Promise<T> {
-    const key = this.keyOf(cwd, modelKey)
+  async withLock<T>(cwd: string, modelKey: string, conversationId: string, fn: () => Promise<T>): Promise<T> {
+    const key = this.keyOf(cwd, modelKey, conversationId)
     const prev = this.locks.get(key) ?? { tail: Promise.resolve() }
     let release: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -204,9 +236,9 @@ export class AcpChatSession {
   }
 
   /** Prepare (or revive) the CLI session for this turn. */
-  async prepare(cwd: string, modelKey: string, effort: string | undefined): Promise<string> {
+  async prepare(cwd: string, modelKey: string, conversationId: string, effort: string | undefined): Promise<string> {
     await this.client.ensureStarted()
-    const key = this.keyOf(cwd, modelKey)
+    const key = this.keyOf(cwd, modelKey, conversationId)
     const existing = this.client.getSession(key)
     if (existing !== undefined && existing !== '') {
       try {
@@ -251,8 +283,8 @@ export class AcpChatSession {
   }
 
   /** Forget a session mapping (used when a turn is cancelled mid-flight). */
-  forget(cwd: string, modelKey: string): void {
-    this.client.dropSession(this.keyOf(cwd, modelKey))
+  forget(cwd: string, modelKey: string, conversationId: string): void {
+    this.client.dropSession(this.keyOf(cwd, modelKey, conversationId))
   }
 }
 
@@ -272,10 +304,14 @@ export type AcpErrorCtor = new (
 
 function toUpstreamError(error: unknown, ErrorCtor: AcpErrorCtor): DoubaoUpstreamError {
   if (error instanceof AcpError) {
-    const kind = error.code === 'acp_login_required' ? 'session_dead'
-      : error.code === 'acp_cli_missing' || error.code === 'acp_unavailable' ? 'network'
+    // CodeRabbit: a CLI login failure is NOT a web-session death. Mapping
+    // `acp_login_required` to `session_dead` makes the streaming shim run
+    // revokeSession(), which seals away the current account's web credentials —
+    // collateral damage for what is purely a "run `doubao login`" condition.
+    // Keep it a plain, non-revoking upstream error and let the message (which
+    // already says to run `doubao login`) guide the user.
+    const kind = error.code === 'acp_cli_missing' || error.code === 'acp_unavailable' ? 'network'
       : error.code === 'acp_timeout' ? 'network'
-      : error.code === 'acp_invalid_params' ? 'upstream'
       : 'upstream'
     const rateLimited = error.code === 'acp_timeout'
     return new ErrorCtor(error.message, undefined, rateLimited, { kind, httpStatus: error.status })
@@ -296,6 +332,13 @@ export async function acpStreamChat(
     credentials?: DoubaoCredentials
     /** Working directory for the CLI session (tools run here). */
     workDir?: string
+    /**
+     * Stable identity of the DSH conversation this turn belongs to. Included in
+     * the session key so two independent conversations sharing a cwd+model do not
+     * resume each other's CLI history. When omitted, a per-turn token is used and
+     * the turn gets a fresh session (no cross-conversation reuse).
+     */
+    conversationId?: string
     /** Shared session manager (one per plugin instance). */
     session?: AcpChatSession
     /** Client to use (defaults to a fresh one). */
@@ -304,119 +347,159 @@ export async function acpStreamChat(
   ErrorCtor?: AcpErrorCtor,
 ): Promise<DoubaoChatResult> {
   if (ErrorCtor === undefined) throw new Error('acp: missing upstream error constructor')
-  const shared = sharedAcp(options.callbacks === undefined ? undefined : (m) => options.callbacks?.onEvent?.(m))
-  const client = options.client ?? shared.client
-  const manager = options.session ?? shared.session
-  const cwd = options.workDir ?? (process.env.DSH_DOUBAO_ACP_WORKDIR?.trim() || process.cwd())
-  const modelKey = options.modelKey ?? '9'
-  const effort = effortFromOptions(options.reasoningLevel)
-
   if (prompt.trim() === '') {
     throw new ErrorCtor('ACP 模式需要至少一条非空用户消息', 710020202, false, { kind: 'upstream' })
   }
-
-  let sid: string
-  try {
-    sid = await manager.withLock(cwd, modelKey, () => manager.prepare(cwd, modelKey, effort))
-  } catch (error) {
-    throw toUpstreamError(error, ErrorCtor)
+  // Read abort state through a helper: a direct `options.signal?.aborted === true`
+  // check would narrow the type for the rest of the function, but the signal can
+  // become aborted asynchronously between checks.
+  const isAborted = (): boolean => options.signal?.aborted === true
+  // CodeRabbit: reject an already-cancelled request before doing any work.
+  if (isAborted()) {
+    throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
   }
+
+  const cwd = options.workDir ?? (process.env.DSH_DOUBAO_ACP_WORKDIR?.trim() || process.cwd())
+  const modelKey = options.modelKey ?? '9'
+  const effort = effortFromOptions(options.reasoningLevel)
+  // A stable conversation id keeps a conversation's turns on one CLI session;
+  // without one, fall back to a per-turn token so the session is never reused
+  // across independent conversations (CodeRabbit: no blind model-only reuse).
+  const conversationId = options.conversationId ?? `ephemeral-${randomUUID()}`
+
+  const shared = sharedAcp(
+    options.callbacks === undefined ? undefined : (m) => options.callbacks?.onEvent?.(m),
+    cwd,
+  )
+  const client = options.client ?? shared.client
+  const manager = options.session ?? shared.session
 
   let content = ''
   let reasoning = ''
   let accepted = false
-  const accept = (): void => {
+  const cancelFlag = { cancelled: false }
+
+  const accept = (turnSid: string): void => {
     if (accepted) return
     accepted = true
     options.callbacks?.onAccepted?.()
-    options.callbacks?.onTurnIds?.({ conversationId: sid, questionId: `acp-${randomUUID()}` })
+    options.callbacks?.onTurnIds?.({ conversationId: turnSid, questionId: `acp-${randomUUID()}` })
   }
 
-  // Subscribe before prompting so no early chunk is missed.
-  let offUpdate: () => void = () => {}
-  let offActivity: () => void = () => {}
-  let idleTimer: NodeJS.Timeout | null = null
-  let lastActivity = Date.now()
-  const armIdle = (): void => { lastActivity = Date.now() }
-  const startIdleWatch = (): void => {
-    idleTimer = setInterval(() => {
-      if (Date.now() - lastActivity > ACP_TURN_IDLE_MS) {
+  // CodeRabbit: the lock must cover the WHOLE turn — prepare, subscribe, prompt,
+  // cancel and cleanup — so a second turn on the same key cannot interleave
+  // prompts/updates on the same session while the first is still running.
+  let result: DoubaoChatResult
+  try {
+    result = await manager.withLock(cwd, modelKey, conversationId, async (): Promise<DoubaoChatResult> => {
+      if (isAborted()) {
+        throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
+      }
+      const sid = await manager.prepare(cwd, modelKey, conversationId, effort)
+
+      let offUpdate: () => void = () => {}
+      let offActivity: () => void = () => {}
+      let idleTimer: NodeJS.Timeout | null = null
+      let lastActivity = Date.now()
+      const armIdle = (): void => { lastActivity = Date.now() }
+      const abort = (): void => {
+        cancelFlag.cancelled = true
         try { client.cancel(sid) } catch { /* best effort */ }
       }
-    }, 5_000)
-    idleTimer.unref?.()
-  }
 
-  offUpdate = client.onUpdate((params) => {
-    const paramsSession = params.sessionId
-    if (typeof paramsSession === 'string' && paramsSession !== sid) return
-    armIdle()
-    const update = (params.update as Record<string, unknown>) ?? {}
-    const kind = update.sessionUpdate
-    const content0 = (update.content as Record<string, unknown>) ?? {}
-    if (kind === 'agent_message_chunk') {
-      const piece = String(content0.text ?? '')
-      if (piece !== '') {
-        accept()
-        content += piece
-        options.callbacks?.onText?.(piece, 'chunk')
+      offUpdate = client.onUpdate((params) => {
+        const paramsSession = params.sessionId
+        if (typeof paramsSession === 'string' && paramsSession !== sid) return
+        armIdle()
+        const update = (params.update as Record<string, unknown>) ?? {}
+        const kind = update.sessionUpdate
+        const content0 = (update.content as Record<string, unknown>) ?? {}
+        if (kind === 'agent_message_chunk') {
+          const piece = String(content0.text ?? '')
+          if (piece !== '') {
+            accept(sid)
+            content += piece
+            options.callbacks?.onText?.(piece, 'chunk')
+          }
+        } else if (kind === 'agent_thought_chunk') {
+          const piece = String(content0.text ?? '')
+          if (piece !== '') {
+            accept(sid)
+            reasoning += piece
+            options.callbacks?.onThinking?.(piece)
+          }
+        } else if (typeof kind === 'string' && kind.includes('tool')) {
+          // Tool events are informational only — the CLI executes them locally.
+          options.callbacks?.onEvent?.(`[acp] ${kind}`)
+        }
+      })
+      offActivity = client.onActivity((activitySession) => {
+        // Only arm idle for our own session (or protocol-level activity).
+        if (activitySession === null || activitySession === sid) armIdle()
+      })
+
+      idleTimer = setInterval(() => {
+        if (Date.now() - lastActivity > ACP_TURN_IDLE_MS) {
+          cancelFlag.cancelled = true
+          try { client.cancel(sid) } catch { /* best effort */ }
+        }
+      }, 5_000)
+      idleTimer.unref?.()
+
+      if (options.signal !== undefined) {
+        options.signal.addEventListener('abort', abort, { once: true })
       }
-    } else if (kind === 'agent_thought_chunk') {
-      const piece = String(content0.text ?? '')
-      if (piece !== '') {
-        accept()
-        reasoning += piece
-        options.callbacks?.onThinking?.(piece)
+
+      // CodeRabbit: re-check cancellation right before submitting the prompt; a
+      // cancel arriving during prepare() must not be followed by a prompt.
+      if (isAborted() || cancelFlag.cancelled) {
+        throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
       }
-    } else if (typeof kind === 'string' && kind.includes('tool')) {
-      // Tool events are informational only — the CLI executes them locally.
-      options.callbacks?.onEvent?.(`[acp] ${kind}`)
-    }
-  })
-  offActivity = client.onActivity((activitySession) => {
-    // Only arm idle for our own session (or protocol-level activity).
-    if (activitySession === null || activitySession === sid) armIdle()
-  })
 
-  const abort = (): void => {
-    try { client.cancel(sid) } catch { /* best effort */ }
-  }
-  if (options.signal !== undefined) {
-    if (options.signal.aborted) abort()
-    else options.signal.addEventListener('abort', abort, { once: true })
-  }
-
-  startIdleWatch()
-  let completed = false
-  try {
-    const result = await client.prompt(sid, prompt, ACP_TURN_HARD_MS)
-    completed = true
-    const stopReason = result.stopReason
-    if (stopReason === 'max_tokens' && content === '' && reasoning === '') {
-      // Truncated to nothing: report it rather than an empty success.
-      throw new ErrorCtor('豆包 CLI 本轮因长度上限截断，没有产生内容', 710020202, false, { kind: 'upstream' })
-    }
-    if (content === '' && reasoning === '') {
-      throw new ErrorCtor('doubao ACP 返回了空回复', undefined, false, { kind: 'upstream' })
-    }
-    return {
-      text: content,
-      conversationId: sid,
-      ...(reasoning === '' ? {} : { reasoningText: reasoning }),
-      thinking: reasoning !== '',
-      images: [],
-    }
+      let completed = false
+      try {
+        const promptResult = await client.prompt(sid, prompt, ACP_TURN_HARD_MS)
+        const stopReason = promptResult.stopReason
+        // CodeRabbit: ACP v1 returns a normal prompt response with stopReason
+        // 'cancelled' when the turn was cancelled — not an RPC error. Treat it as
+        // an interruption, not a success: drop the mapping so the next turn does
+        // not resume a half-finished history.
+        if (stopReason === 'cancelled' || cancelFlag.cancelled) {
+          manager.forget(cwd, modelKey, conversationId)
+          throw new ErrorCtor('本轮生成已取消', undefined, false, { kind: 'upstream', local: true })
+        }
+        completed = true
+        if (stopReason === 'max_tokens' && content === '' && reasoning === '') {
+          throw new ErrorCtor('豆包 CLI 本轮因长度上限截断，没有产生内容', 710020202, false, { kind: 'upstream' })
+        }
+        if (content === '' && reasoning === '') {
+          throw new ErrorCtor('doubao ACP 返回了空回复', undefined, false, { kind: 'upstream' })
+        }
+        return {
+          text: content,
+          conversationId: sid,
+          ...(reasoning === '' ? {} : { reasoningText: reasoning }),
+          thinking: reasoning !== '',
+          images: [],
+        }
+      } finally {
+        // CodeRabbit: on any exit that is not a clean completion, cancel the CLI's
+        // running turn (the RPC timeout alone only rejects our Promise; the CLI
+        // would keep generating / running tools) and drop the session mapping.
+        if (!completed) {
+          try { client.cancel(sid) } catch { /* best effort */ }
+          manager.forget(cwd, modelKey, conversationId)
+        }
+        offUpdate()
+        offActivity()
+        if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
+        if (options.signal !== undefined) {
+          try { options.signal.removeEventListener('abort', abort) } catch { /* ignore */ }
+        }
+      }
+    })
   } catch (error) {
-    // CodeRabbit: a turn that did not complete must not be reused — drop the
-    // mapping so the next turn opens a fresh CLI session.
-    if (!completed) manager.forget(cwd, modelKey)
     throw toUpstreamError(error, ErrorCtor)
-  } finally {
-    offUpdate()
-    offActivity()
-    if (idleTimer !== null) clearInterval(idleTimer)
-    if (options.signal !== undefined) {
-      try { options.signal.removeEventListener('abort', abort) } catch { /* ignore */ }
-    }
   }
+  return result
 }

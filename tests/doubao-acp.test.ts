@@ -3,7 +3,7 @@
  * doubao-transport.ts). Pure-function coverage plus a fake CLI subprocess and a
  * mocked session manager — no real Doubao account or CLI login is contacted.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -79,7 +79,10 @@ describe('effort mapping', () => {
   })
   it('maps the shim string levels onto ACP effort values', () => {
     expect(effortFromOptions('low')).toBe('low')
-    expect(effortFromOptions('mid')).toBe('low')
+    // CodeRabbit: the shim maps a user-chosen `medium` to `mid`; both must render
+    // the middle rung `medium`, matching effortToAcp(4).
+    expect(effortFromOptions('mid')).toBe('medium')
+    expect(effortFromOptions('medium')).toBe('medium')
     expect(effortFromOptions('high')).toBe('high')
     expect(effortFromOptions('xhigh')).toBe('xhigh')
     expect(effortFromOptions('max')).toBe('max')
@@ -195,7 +198,7 @@ describe('AcpChatSession with a fake client', () => {
       setConfigOption: (async (sid: string, id: string, value: string) => { applied.push([id, value]); return {} }) as AcpClient['setConfigOption'],
     })
     const session = new AcpChatSession(client)
-    const sid = await session.prepare('/tmp', 'wk-1', 'high')
+    const sid = await session.prepare('/tmp', 'wk-1', 'conv-1', 'high')
     expect(typeof sid).toBe('string')
     expect(applied).toContainEqual(['model', 'wk-1'])
     expect(applied).toContainEqual(['effort', 'high'])
@@ -208,7 +211,7 @@ describe('AcpChatSession with a fake client', () => {
       loadSession: (async (sid: string) => { loaded = sid; return { sessionId: sid } }) as AcpClient['loadSession'],
     })
     const session = new AcpChatSession(client)
-    const sid = await session.prepare('/tmp', 'wk-1', undefined)
+    const sid = await session.prepare('/tmp', 'wk-1', 'conv-1', undefined)
     expect(sid).toBe('existing-sess')
     expect(loaded).toBe('existing-sess')
   })
@@ -217,7 +220,7 @@ describe('AcpChatSession with a fake client', () => {
     const client = fakeClient()
     const session = new AcpChatSession(client)
     const order: number[] = []
-    const run = (n: number, ms: number) => session.withLock('/tmp', 'wk-1', async () => {
+    const run = (n: number, ms: number) => session.withLock('/tmp', 'wk-1', 'conv-1', async () => {
       order.push(n)
       await new Promise((r) => setTimeout(r, ms))
       order.push(n + 100)
@@ -227,12 +230,27 @@ describe('AcpChatSession with a fake client', () => {
     expect(order).toEqual([1, 101, 2, 102])
   })
 
+  it('keys sessions by conversation identity, not just cwd+model', async () => {
+    // Two conversations sharing cwd+model must get different session keys, so
+    // neither resumes the other's CLI history (CodeRabbit finding).
+    const keys: string[] = []
+    const client = fakeClient({
+      newSession: (async () => ({ sessionId: 's' })) as AcpClient['newSession'],
+      setSession: ((k: string, v: string) => { keys.push(k) }) as AcpClient['setSession'],
+    })
+    const session = new AcpChatSession(client)
+    await session.prepare('/tmp', 'wk-1', 'conv-A', undefined)
+    await session.prepare('/tmp', 'wk-1', 'conv-B', undefined)
+    expect(new Set(keys).size).toBe(2)
+    expect(keys[0]).not.toBe(keys[1])
+  })
+
   it('a rejected model surfaces as an error, not a silent fallback', async () => {
     const client = fakeClient({
       setConfigOption: (async () => { throw new AcpError('Unknown model', 'acp_invalid_params', 400) }) as AcpClient['setConfigOption'],
     })
     const session = new AcpChatSession(client)
-    await expect(session.prepare('/tmp', 'nope', undefined)).rejects.toThrow(AcpError)
+    await expect(session.prepare('/tmp', 'nope', 'conv-1', undefined)).rejects.toThrow(AcpError)
   })
 })
 
@@ -255,6 +273,31 @@ describe('AcpClient path sandbox', () => {
       expect(() => sandbox.call(client, join(root, '..', '..', 'Windows'))).toThrow(/outside the workspace root/)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a symlink that points outside the workspace root (CWE-61)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'acp-symroot-'))
+    const outside = mkdtempSync(join(tmpdir(), 'acp-symout-'))
+    try {
+      const client = new AcpClient({ exe: 'nonexistent', workspaceRoot: root })
+      const sandbox = (AcpClient.prototype as unknown as {
+        sandboxPath(this: AcpClient, raw: string): string
+      }).sandboxPath
+      const link = join(root, 'link')
+      try {
+        symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir')
+      } catch {
+        // Symlink creation can be unavailable (Windows without developer mode);
+        // skip rather than fail the suite on a platform limitation.
+        return
+      }
+      // A file reached THROUGH the external symlink must be rejected even though
+      // its lexical path is inside the root.
+      expect(() => sandbox.call(client, join(link, 'existing.txt'))).toThrow(/outside the workspace root/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
     }
   })
 })

@@ -641,6 +641,12 @@ async function quotaGate(
   options: { accountId?: string; credentials?: DoubaoCredentials } = {},
   budgetMs = QUOTA_GATE_BUDGET_MS,
 ): Promise<DoubaoQuota | undefined> {
+  // CodeRabbit: the synthetic ACP account's quota belongs to the CLI's own login,
+  // not the HTTP gateway account pool. Gating it on the gateway's quota would let
+  // an exhausted gateway account block a perfectly usable CLI account (a 429
+  // before the CLI is ever called). Skip the gate for the ACP account; the CLI
+  // surfaces its own quota errors when a turn actually fails.
+  if (options.accountId === 'acp') return undefined
   // `fetchQuota` de-duplicates in flight, never rejects, and returns the cached
   // reading synchronously when it has one — so this race costs nothing on the
   // hot path and only bounds the cold one.
@@ -2199,6 +2205,12 @@ function createTurnStopper(): {
         // copy. A new request still reads the live switch.
         desktopBridge,
         ...isContinuationTurn && known !== undefined ? { conversationId: known.conversationId, continueConversation: true } : {},
+        // CodeRabbit: ACP keys its CLI session by conversation identity so two
+        // independent conversations sharing a cwd+model do not resume each other's
+        // history, while turns of the SAME conversation do. `sessionKey` hashes the
+        // opening user message, which is stable across a conversation's turns — a
+        // sound per-conversation identity for the ACP session map.
+        ...(transportMode() === 'acp' && sessionKey !== undefined ? { conversationId: sessionKey } : {}),
       }
       /** Record the thread id the server handed back, for the next turn. */
       const remember = (conversationId: string | undefined, accountId: string | undefined): void => {

@@ -2474,9 +2474,13 @@ export async function streamChat(
   // Managed egress owns identity, presets, fallback and accounts; the plugin only
   // translates the stream back. ACP rides the local Doubao CLI (zero-cookie);
   // gateway rides the companion HTTP gateway; direct keeps the raw wire below.
+  // CodeRabbit: ACP handles text chat only — the CLI does not implement the
+  // imageGen skill and would return no images, so image generation stays on the
+  // HTTP gateway path even when ACP is the default transport.
   const mode = transportMode()
-  if (mode === 'acp') return acpStreamChat(prompt, options, DoubaoUpstreamError)
-  if (mode === 'gateway') return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+  const isImageGen = options.skill === 'imageGen'
+  if (mode === 'acp' && !isImageGen) return acpStreamChat(prompt, options, DoubaoUpstreamError)
+  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
   let emittedText = false
   let acknowledged = false
   const wrapped: StreamCallbacks = {

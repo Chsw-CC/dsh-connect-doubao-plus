@@ -96,7 +96,8 @@ describe('acpStreamChat against a fake agent', () => {
 
   it('cancels an in-flight turn when the signal aborts', async () => {
     const client = makeClient({ FAKE_ACP_SLOW: '1' })
-    // The slow fake delays each chunk; aborting mid-turn must cancel and stop.
+    // The slow fake delays each chunk; aborting mid-turn must cancel the CLI turn
+    // and surface an interruption (CodeRabbit: a cancelled turn is not a success).
     liveClients.push(client)
     const session = new AcpChatSession(client)
     const controller = new AbortController()
@@ -106,9 +107,7 @@ describe('acpStreamChat against a fake agent', () => {
       DoubaoUpstreamError,
     )
     setTimeout(() => controller.abort(), 30)
-    // The fake agent stops emitting on cancel; the turn ends without a hard
-    // error (it resolves with whatever arrived, possibly empty).
-    await expect(promise).resolves.toMatchObject({ text: expect.any(String) })
+    await expect(promise).rejects.toThrow(DoubaoUpstreamError)
   }, 15_000)
 })
 

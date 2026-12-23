@@ -99,16 +99,25 @@ export function gatewayConfig(): GatewayConfig {
 }
 
 /**
- * Whether the plugin's upstream egress goes through doubao-gw.
+ * Whether the plugin's upstream egress is managed (goes through doubao-gw or the
+ * ACP CLI) rather than the original in-plugin direct path.
  *
- * ON by default (this is the replacement). `DSH_DOUBAO_UPSTREAM=direct` — or
- * `DSH_DOUBAO_GATEWAY=0` — restores the original in-plugin direct egress.
+ * ON by default. `DSH_DOUBAO_UPSTREAM=direct` — or `DSH_DOUBAO_GATEWAY=0` — or
+ * `DSH_DOUBAO_TRANSPORT=direct` restores the direct egress. Quota and model
+ * discovery consume this, so it must honour the SAME override variables as the
+ * chat dispatcher (CodeRabbit: a `DSH_DOUBAO_TRANSPORT=direct` switch that only
+ * chat obeys would leave the quota gate reading the gateway account). `acp` also
+ * counts as managed: quota/models still ride the gateway's HTTP endpoints, which
+ * the ACP CLI does not implement.
  */
 export function gatewayEnabled(): boolean {
   const up = (process.env.DSH_DOUBAO_UPSTREAM ?? '').trim().toLowerCase()
-  // An explicit DSH_DOUBAO_UPSTREAM=gateway wins over DSH_DOUBAO_GATEWAY (useful for tests/tools).
-  if (up === 'gateway' || up === 'gw' || up === 'on' || up === '1') return true
+  // An explicit DSH_DOUBAO_UPSTREAM wins over DSH_DOUBAO_GATEWAY (useful for tests/tools).
+  if (up === 'gateway' || up === 'gw' || up === 'on' || up === '1' || up === 'acp' || up === 'cli') return true
   if (up === 'direct' || up === 'native' || up === 'off' || up === '0') return false
+  const tr = (process.env.DSH_DOUBAO_TRANSPORT ?? '').trim().toLowerCase()
+  if (tr === 'gateway' || tr === 'gw' || tr === 'acp' || tr === 'cli' || tr === 'on' || tr === '1') return true
+  if (tr === 'direct' || tr === 'native' || tr === 'off' || tr === '0') return false
   const gw = (process.env.DSH_DOUBAO_GATEWAY ?? '').trim().toLowerCase()
   if (gw === '0' || gw === 'false' || gw === 'off' || gw === 'no') return false
   return true
