@@ -2,6 +2,16 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.9.0 — 2026-12-24
+
+- **传输式替换为原生 ACP（零 Cookie 风控暴露面）**：新增 `src/doubao-acp.ts`（`doubao acp serve` 的 JSON-RPC over stdio 客户端）与 `src/doubao-acp-chat.ts`（OpenAI → ACP 翻译）。对话回合改走字节官方豆包 CLI 的本地 Agent，不再携带网页 Cookie / 设备指纹 / `SamanthaDoubao` UA——这是 `710022004` 风控的主要触发条件。CLI 登录独立（`doubao login` 扫码一次），会话与工具执行全在 CLI 侧。
+- **三路传输可切换**：新增 `src/doubao-transport.ts`，`DSH_DOUBAO_UPSTREAM` 支持 `acp`（默认，CLI 可用时）/ `gateway`（本机 `doubao-gw` HTTP 网关）/ `direct`（原直连）。ACP 不可用时自动回退；图片附件 / 额度 / 签到 / 账号池仍走 HTTP 路径（ACP 未实现这些端点）。
+- **网关内容并入仓库交叉优化**：`doubao-gw` 的 Python 网关（含 ACP 加固：路径沙箱按组件边界判定、stderr 持续排空、看门狗不误杀在飞回合、按 `cwd|model` 串行化、完整多轮 prompt、异常退出取消并丢弃会话映射、1M 上下文 `memory_profile_key`）整体移入 `gateway/` 子目录，作为可选伴随服务保留；插件 TS 侧的 ACP 客户端与其共享同一套加固语义。
+- **1M 上下文**：模型清单对已开放 1M 的模型（DeepSeek V4.1 Flash / V4 Pro、GLM 5.3 / 5.3 Flash / 5.4、Kimi K3 系、Qwen 4 Max、MiMo V2.6 Flash）声明 `context_window: 1000000`；HTTP 路径按预设发 `model_config.memory_profile_key: "1m"`，ACP 路径上下文由 CLI 自管。
+- **会话持久化**：ACP 会话按 `工作目录|模型` 持久化到 `~/.dsh/doubao-acp-sessions.json`，DSH 重启后经 `session/load` 复活同一 CLI 历史。
+- **适配 DSH 0.4.0**：`@deepseek-ai/dsh-host-webserver` / `dsh-llm` / `dsh-llm-pi-ai` 的 peerDependencies 放宽到 `>=0.4.0-alpha.1 <0.5.0-0`；所用 API（`PiAiAdapter` / `PiAiAdapterOptions` / `ResolvedPiAiProviderProfile` / `resolveRetryPolicy`）经 0.4.0-alpha.1 类型核对兼容。
+- 新增 `tests/doubao-acp.test.ts`（25 项：模型 id 映射、错误翻译、档位映射、完整 prompt 渲染、工作目录、路径沙箱组件边界、会话串行化、传输选择器）；全量套件 86 文件 / 771 测试通过。
+
 ## 1.8.1 — 2026-12-19
 
 - **反代逻辑替换为本机 `doubao-gw` 网关**：新增 `src/doubao-gateway.ts`，`streamChat` / `stopGeneration` / `ensureProject` 等在网关模式委托给 `http://127.0.0.1:18791`（配置 `~/.dsh/doubao-gw.json`）；模型发现改读网关 `/v1/models?include_keys=1`，只读额度改读 `/v1/quota`（原窗口解析器不变），`doctor` / `probe` 改查网关；Seedream 生图走 `x-doubao-skill: imageGen` + `doubao_images` 帧；`~/.dsh/doubao-accounts.json` 的浏览器登录仍保留给账号面板/签到。可用 `DSH_DOUBAO_UPSTREAM=direct`（或 `DSH_DOUBAO_GATEWAY=0`）回退原直连。网关模式为无状态对话：禁用会话延续、忽略项目绑定、图片附件明确拒绝。
