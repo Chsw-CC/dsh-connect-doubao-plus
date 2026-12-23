@@ -1,0 +1,121 @@
+/**
+ * Fake ACP agent for integration tests.
+ *
+ * Speaks the subset of the ACP JSON-RPC stdio protocol that AcpClient drives,
+ * so tests/doubao-acp-integration.test.ts can exercise the real subprocess
+ * lifecycle, line framing, streaming updates, and cancellation without a real
+ * Doubao CLI or account. Spawned as `node fake-acp-agent.mjs`.
+ *
+ * Behaviour:
+ *   initialize            -> agentInfo + capabilities
+ *   session/new           -> a sessionId + a model list + config options
+ *   session/load          -> the same sessionId (already-open short-circuit)
+ *   session/set_config_option -> echo ok
+ *   session/prompt        -> emit a thought chunk immediately, then message
+ *                            chunks (slow mode delays each), then end_turn.
+ *   session/cancel        -> resolve the pending prompt with stopReason
+ *                            'cancelled' and stop emitting.
+ *
+ * Set FAKE_ACP_SLOW=1 to delay message chunks (cancellation tests).
+ */
+import { createInterface } from 'node:readline'
+
+const slow = process.env.FAKE_ACP_SLOW === '1'
+let cancelled = false
+let pendingPromptId = null
+
+const rl = createInterface({ input: process.stdin })
+rl.on('line', (line) => {
+  if (line.trim() === '') return
+  let msg
+  try {
+    msg = JSON.parse(line)
+  } catch {
+    return
+  }
+  const { id, method, params } = msg
+  const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`)
+  const notify = (method2, params2) => send({ jsonrpc: '2.0', method: method2, params: params2 })
+
+  if (id === undefined) {
+    // Client notification (e.g. session/cancel).
+    if (method === 'session/cancel') {
+      cancelled = true
+      if (pendingPromptId !== null) {
+        const pid = pendingPromptId
+        pendingPromptId = null
+        send({ jsonrpc: '2.0', id: pid, result: { stopReason: 'cancelled' } })
+      }
+    }
+    return
+  }
+
+  switch (method) {
+    case 'initialize':
+      send({ jsonrpc: '2.0', id, result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'fake-doubao', version: '0.0.0-test' },
+        agentCapabilities: { loadSession: true },
+        authMethods: [],
+      } })
+      break
+    case 'session/new':
+      send({ jsonrpc: '2.0', id, result: {
+        sessionId: 'fake-session-1',
+        models: {
+          currentModelId: '9',
+          availableModels: [
+            { modelId: '9', name: 'Auto' },
+            { modelId: 'person-deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+          ],
+        },
+        configOptions: [
+          { id: 'model', type: 'select', currentValue: '9' },
+          { id: 'effort', type: 'select', currentValue: 'high' },
+        ],
+      } })
+      break
+    case 'session/load':
+      send({ jsonrpc: '2.0', id, result: { sessionId: params?.sessionId ?? 'fake-session-1' } })
+      break
+    case 'session/set_config_option':
+    case 'session/set_mode':
+      send({ jsonrpc: '2.0', id, result: { configOptions: [] } })
+      break
+    case 'session/prompt': {
+      const sessionId = params?.sessionId
+      pendingPromptId = id
+      cancelled = false
+      const emit = async () => {
+        // Thought chunk arrives immediately (so a mid-turn abort still sees it).
+        notify('session/update', {
+          sessionId,
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking… ' } },
+        })
+        const steps = [
+          ['agent_message_chunk', 'Hello '],
+          ['agent_message_chunk', 'from '],
+          ['agent_message_chunk', 'the fake agent.'],
+        ]
+        for (const [kind, text] of steps) {
+          if (cancelled) return
+          if (slow) await new Promise((r) => setTimeout(r, 60))
+          if (cancelled) return
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: kind, content: { type: 'text', text } },
+          })
+        }
+      }
+      void emit().then(() => {
+        if (!cancelled && pendingPromptId === id) {
+          pendingPromptId = null
+          send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+        }
+      })
+      break
+    }
+    default:
+      send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })
+  }
+})

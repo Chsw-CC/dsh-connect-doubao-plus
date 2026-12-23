@@ -145,6 +145,8 @@ export interface AcpClientOptions {
   logger?: (message: string) => void
   /** Override the spawn args (tests substitute a fake agent). */
   args?: string[]
+  /** Extra environment for the subprocess (merged over process.env). */
+  env?: Record<string, string>
 }
 
 type UpdateListener = (params: Record<string, unknown>) => void
@@ -160,6 +162,7 @@ export class AcpClient {
   private readonly workspaceRoot: string
   private readonly sessionMapPath: string
   private readonly logger: (message: string) => void
+  private readonly env: Record<string, string> | undefined
 
   private child: ChildProcessWithoutNullStreams | null = null
   private initialized = false
@@ -184,6 +187,7 @@ export class AcpClient {
     this.sessionMapPath = options.sessionMapPath
       ?? join(homeDir(), '.dsh', 'doubao-acp-sessions.json')
     this.logger = options.logger ?? (() => {})
+    this.env = options.env
     this.sessionMap = this.loadSessionMap()
   }
 
@@ -252,6 +256,7 @@ export class AcpClient {
     this.child = spawn(this.exe, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(this.env === undefined ? {} : { env: { ...process.env, ...this.env } }),
     })
     const child = this.child
     child.stdout.setEncoding('utf8')
