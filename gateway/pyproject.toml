@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doubao-gw"
+version = "0.2.0"
+description = "Loopback OpenAI-compatible SSE gateway over the Doubao desktop private /chat/completion wire"
+requires-python = ">=3.10"
+dependencies = ["curl_cffi>=0.17"]
+
+[project.scripts]
+doubao-gw = "doubao_gw.cli:main"
+
+[tool.setuptools]
+packages = ["doubao_gw"]

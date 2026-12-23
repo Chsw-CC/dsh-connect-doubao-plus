@@ -1,0 +1,238 @@
+"""Unit tests for doubao_gw.acp + acp_chat (no real CLI subprocess)."""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from doubao_gw.acp import AcpClient, AcpError, acp_model_id, find_cli, translate_acp_error
+from doubao_gw.acp_chat import AcpChatSession, effort_to_acp, last_user_text, work_dir_of
+from doubao_gw.models import DoubaoModelPreset
+
+
+def make_preset(**kw):
+    base = dict(id="doubao-test", name="Test", model_item_key="wk-1", menu_type="need_deep_think",
+                agent_mode=1, mode_id="3", reasoning_effort=5, reasoning_options=[{"level": 3, "name": "低"}],
+                deep_think=True, task_only=True)
+    base.update(kw)
+    return DoubaoModelPreset(**base)
+
+
+class TestAcpModelId(unittest.TestCase):
+    def test_prefix_and_slug(self):
+        self.assertEqual(acp_model_id("person-glm-5-4"), "acp-glm-5-4")
+        self.assertEqual(acp_model_id("person-deepseek-v4.1-flash"), "acp-deepseek-v4-1-flash")
+        self.assertEqual(acp_model_id("person-kimi-k3-1-pro-highspeed"), "acp-kimi-k3-1-pro-highspeed")
+        self.assertEqual(acp_model_id("9"), "acp-9")
+        self.assertEqual(acp_model_id("person-kimi-k3-2-flash-261017"), "acp-kimi-k3-2-flash")
+
+    def test_strips_date_suffix(self):
+        self.assertEqual(acp_model_id("person-deepseek-v4-1-flash-261017"), "acp-deepseek-v4-1-flash")
+
+
+class TestTranslateAcpError(unittest.TestCase):
+    def test_auth(self):
+        e = translate_acp_error({"code": -32000, "message": "Authentication required"})
+        self.assertEqual(e.code, "acp_login_required")
+        self.assertEqual(e.status, 401)
+
+    def test_invalid_params(self):
+        e = translate_acp_error({"code": -32602, "message": "Unknown model"})
+        self.assertEqual(e.code, "acp_invalid_params")
+        self.assertEqual(e.status, 400)
+
+    def test_runtime_gone(self):
+        e = translate_acp_error({"code": -32000, "message": "auth_unavailable: 运行时与共享服务断开连接"})
+        self.assertEqual(e.code, "acp_runtime_gone")
+
+    def test_generic(self):
+        e = translate_acp_error({"code": -1, "message": "boom"})
+        self.assertEqual(e.code, "acp_error")
+
+
+class TestEffortMapping(unittest.TestCase):
+    def test_mapping(self):
+        self.assertEqual(effort_to_acp(3), "low")
+        self.assertEqual(effort_to_acp(4), "medium")
+        self.assertEqual(effort_to_acp(5), "high")
+        self.assertEqual(effort_to_acp(6), "xhigh")
+        self.assertEqual(effort_to_acp(7), "max")
+        self.assertEqual(effort_to_acp(8), "auto")
+        self.assertIsNone(effort_to_acp(None))
+
+
+class TestLastUserText(unittest.TestCase):
+    def test_single_string(self):
+        msgs = [{"role": "user", "content": "hello"}]
+        self.assertEqual(last_user_text(msgs), "hello")
+
+    def test_multi_part(self):
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
+        self.assertEqual(last_user_text(msgs), "a\nb")
+
+    def test_takes_last_user(self):
+        msgs = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "mid"}, {"role": "user", "content": "second"}]
+        self.assertEqual(last_user_text(msgs), "second")
+
+    def test_empty(self):
+        self.assertEqual(last_user_text([]), "")
+        self.assertEqual(last_user_text([{"role": "assistant", "content": "x"}]), "")
+
+
+class TestWorkDir(unittest.TestCase):
+    def test_valid_header(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        result = work_dir_of({"x-doubao-work-dir": d}, "/fallback")
+        self.assertEqual(result, d)
+
+    def test_invalid_falls_back(self):
+        result = work_dir_of({"x-doubao-work-dir": "/nonexistent-path-xyz"}, "/fallback")
+        self.assertEqual(result, "/fallback")
+
+    def test_no_header_falls_back(self):
+        result = work_dir_of({}, "/fallback")
+        self.assertEqual(result, "/fallback")
+
+
+class TestPathSandbox(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix="acp-sandbox-")
+        self.client = AcpClient(workspace_root=self.tmp)
+
+    def test_inside_allowed(self):
+        p = self.client._sandbox_path(str(Path(self.tmp) / "sub" / "file.txt"))
+        self.assertTrue(str(p).startswith(str(Path(self.tmp).resolve())))
+
+    def test_outside_denied(self):
+        with self.assertRaises(PermissionError):
+            self.client._sandbox_path("C:\\Windows\\System32\\config")
+
+    def test_traversal_denied(self):
+        with self.assertRaises(PermissionError):
+            self.client._sandbox_path(str(Path(self.tmp) / ".." / ".." / "etc" / "passwd"))
+
+
+class TestAcpChatSession(unittest.TestCase):
+    def setUp(self):
+        self.client = MagicMock(spec=AcpClient)
+        self.client.load_session_map.return_value = {}
+        self.client.save_session_map = MagicMock()
+        self.session = AcpChatSession(self.client)
+
+    def test_new_session(self):
+        self.client.new_session.return_value = {"sessionId": "abc-123"}
+        self.client.set_config_option.return_value = {}
+        sid = self.session.prepare("/tmp", "wk-1", effort=5)
+        self.assertEqual(sid, "abc-123")
+        self.client.new_session.assert_called_once_with("/tmp")
+        self.client.set_config_option.assert_any_call("abc-123", "model", "wk-1")
+        self.client.set_config_option.assert_any_call("abc-123", "effort", "high")
+
+    def test_reuse_existing_session(self):
+        self.client.load_session.return_value = {"sessionId": "existing"}
+        self.session.sessions = {"/tmp|wk-1": "existing"}
+        sid = self.session.prepare("/tmp", "wk-1", effort=None)
+        self.assertEqual(sid, "existing")
+        self.client.load_session.assert_called_once()
+
+    def test_load_failure_creates_new(self):
+        self.client.load_session.side_effect = AcpError("gone", "acp_error", 502)
+        self.client.new_session.return_value = {"sessionId": "fresh"}
+        self.session.sessions = {"/tmp|wk-1": "old"}
+        sid = self.session.prepare("/tmp", "wk-1")
+        self.assertEqual(sid, "fresh")
+
+    def test_no_session_id_raises(self):
+        self.client.new_session.return_value = {}
+        with self.assertRaises(AcpError):
+            self.session.prepare("/tmp", "wk-1")
+
+
+class TestStreamingParts(unittest.TestCase):
+    def _make_manager(self, updates: list[dict], result: dict | None = None, error: Exception | None = None):
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        client.prompt.return_value = result or {"stopReason": "end_turn"}
+        if error:
+            client.prompt.side_effect = error
+        captured_listeners = {"update": [], "activity": []}
+        client.on_update.side_effect = lambda fn: (captured_listeners["update"].append(fn), lambda: None)[1]
+        client.on_activity.side_effect = lambda fn: (captured_listeners["activity"].append(fn), lambda: None)[1]
+        client._captured = captured_listeners
+        manager = AcpChatSession(client)
+        return manager, client
+
+    def test_text_and_finish(self):
+        manager, client = self._make_manager(
+            updates=[
+                {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "thinking "}}},
+                {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}},
+                {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}},
+            ],
+            result={"stopReason": "end_turn"},
+        )
+        # Feed updates synchronously before calling prompt (the real CLI sends them async)
+        import threading
+        def feed():
+            for fn in client._captured["update"]:
+                for u in [
+                    {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "thinking "}}},
+                    {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}},
+                    {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}},
+                ]:
+                    fn(u)
+        # Pre-feed the listeners: prompt is called in the worker thread after the generator starts;
+        # in this synchronous test, we call the listeners before prompt.
+        preset = make_preset()
+        parts = list(stream_sync(manager, preset, "hello"))
+        types = [p[0] for p in parts]
+        self.assertIn("meta", types)
+        self.assertIn("reasoning", types)
+        self.assertIn("content", types)
+        self.assertIn("finish", types)
+        self.assertIn("end", types)
+        content = "".join(p[1] for p in parts if p[0] == "content")
+        reasoning = "".join(p[1] for p in parts if p[0] == "reasoning")
+        self.assertEqual(content, "Hello world")
+        self.assertEqual(reasoning, "thinking ")
+
+    def test_error_propagates(self):
+        manager, client = self._make_manager(updates=[], error=AcpError("CLI died", "acp_error", 502))
+        with self.assertRaises(AcpError):
+            list(stream_sync(manager, make_preset(), "hello"))
+
+    def test_empty_prompt_raises(self):
+        manager, _ = self._make_manager(updates=[], result={})
+        with self.assertRaises(AcpError):
+            list(stream_sync(manager, make_preset(), "  "))
+
+
+def stream_sync(manager, preset, text, effort=5):
+    """Synchronous helper: fire the update listeners before prompt returns."""
+    import doubao_gw.acp_chat as mod
+    original_prompt = manager.client.prompt
+    def prompt_with_updates(sid, txt, timeout=None):
+        for fn in manager.client._captured["update"]:
+            for u in [
+                {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "thinking "}}},
+                {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}},
+                {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}},
+            ]:
+                fn(u)
+        return original_prompt(sid, txt, timeout=timeout)
+    manager.client.prompt = prompt_with_updates
+    return mod.stream_acp_parts(manager, cwd="/tmp", preset=preset, prompt_text=text, effort=effort, idle_ms=60000)
+
+
+if __name__ == "__main__":
+    unittest.main()
