@@ -22,24 +22,24 @@
 
 ---
 
-## 反代逻辑：默认改走本机 `doubao-gw` 网关（2026-12-19，本 fork 变更）
+## 传输式：默认走原生 ACP（零 Cookie），可切网关 / 直连（2026-12-24，v1.9.0）
 
-插件原先在自身进程里直连豆包上游（`doubao-upstream.ts`：纯 HTTP 直连 / 桌面桥接 / 官方页面中继）。现在对话链路默认改为：
+对话链路默认改走字节官方豆包 CLI 的本地 ACP Agent（`doubao acp serve`，JSON-RPC over stdio）。对话回合**不再携带网页 Cookie / 设备指纹 / `SamanthaDoubao` UA**——这三样是豆包 `710022004` 风控的主要触发条件。CLI 登录独立（`doubao login` 扫码一次），会话与工具执行全在 CLI 侧：
 
 ```
-DSH ── 本插件 shim（127.0.0.1 OpenAI）── src/doubao-gateway.ts ──▶ doubao-gw（127.0.0.1:18791）
-                                                                  ├─ 身份：.env / data/identity.json（客户端 CDP 读出）
-                                                                  ├─ 模型预设：brief_list / Preferences 动态发现
-                                                                  ├─ 账号池 + 分级冷却 + 只读额度
-                                                                  └─ POST /chat/completion（自动回退 /samantha/chat/completion；curl_cffi 指纹）
+DSH ── 本插件 shim（127.0.0.1 OpenAI）── src/doubao-transport.ts 选择传输
+        ├─ acp（默认，CLI 可用时）── src/doubao-acp-chat.ts ──▶ doubao acp serve（本机 stdio，零 Cookie）
+        ├─ gateway ── src/doubao-gateway.ts ──▶ gateway/（本机 Python 网关 127.0.0.1:18791）
+        └─ direct ── doubao-upstream.ts（原直连 / 桌面桥接 / 官方页面中继）
 ```
 
-- **配置**：网关地址与本地 API Key 放在 `~/.dsh/doubao-gw.json`：`{"url":"http://127.0.0.1:18791","apiKey":"sk-doubao-…"}`（也可用 `DOUBAO_GW_URL` / `DOUBAO_GW_API_KEY` / `DOUBAO_GW_KEY_FILE` 覆盖）。`~/.dsh/doubao-accounts.json` 里的浏览器登录态不再用于对话，仍用于卡片上的账号/签到等原有功能。
-- **随网关一起走的能力**：模型清单（`/v1/models?include_keys=1` 还原成菜单条目，保留原始 `model_item_key`、工作/对话模式、档位、倍率）、思考链/档位（`reasoning_content`、`reasoning_effort`）、Seedream 生图（`/v1/images/generations` 与「豆包 生图」走网关的 `x-doubao-skill: imageGen` + `doubao_images` 帧）、工具模拟（仍在 shim 侧把文本围栏转成 `tool_calls`）、只读额度看板（`/v1/quota` 返回上游原始负载，原解析器不变）、`doctor` / `probe`（改为检查网关可达性、Key、模型数、额度）。
-- **无状态**：网关每次新建会话，插件在网关模式禁用会话延续（不再携带 `conversationId` / 只发 delta），每轮发送完整压平后的对话。豆包「项目」绑定（`projectId` / `projectName`）在网关模式不生效；带图片附件的输入返回 `attachments_not_supported`（网关暂未接 10052 上传链路）。
-- **回滚到原先直连**：设 `DSH_DOUBAO_UPSTREAM=direct`（或 `DSH_DOUBAO_GATEWAY=0`）即恢复原 `doubao-upstream.ts` 直连/桌面桥接/官方页面中继路径；`DSH_DOUBAO_UPSTREAM=gateway` 可强制网关模式（覆盖 `DSH_DOUBAO_GATEWAY=0`）。
-- **错误分级**：网关的 `upstream_verify_required` / `upstream_rate_limited` / `upstream_auth_failed` / `upstream_invalid_param` 等被映射回 `DoubaoUpstreamError` 的原生 kind（rate_limited / throttled / session_dead / upstream），shim 的重试、电路阀与提示文案沿用原逻辑。
-- 网关侧代码与线协议记录见 `../doubao-gateway`（`README.md` / `WIRE.md`）。
+- **安装 CLI（ACP 前置）**：`npm i -g @bytedance/doubao-cli && doubao login`（出二维码用豆包 App 扫）。`doubao --version` 出版本号即可。ACP 与网页 Cookie 是两套独立登录。
+- **三路传输**：`DSH_DOUBAO_UPSTREAM=acp|gateway|direct`（或 `DSH_DOUBAO_TRANSPORT`）切换；默认在 CLI 可用时为 `acp`，否则回退 `gateway`（已配置时）再回退 `direct`。`DSH_DOUBAO_GATEWAY=0` 强制 `direct`。
+- **ACP 能力边界**：文本对话、思考链、跨请求记忆（会话按 `工作目录|模型` 持久化到 `~/.dsh/doubao-acp-sessions.json`，重启经 `session/load` 复活）、1M 上下文（CLI 自管）。**不支持**图片附件（CLI 不接收图片输入）；生图 / 额度 / 签到 / 账号池仍走 HTTP 路径。
+- **gateway 模式**：本机 Python 网关（`gateway/`，随仓库一起分发）提供完整 HTTP 能力——Seedream 生图（`x-doubao-skill: imageGen` + `doubao_images`）、只读额度（`/v1/quota`）、账号池 + 分级冷却、签到。配置 `~/.dsh/doubao-gw.json`：`{"url":"http://127.0.0.1:18791","apiKey":"sk-doubao-…"}`（或 `DOUBAO_GW_URL` / `DOUBAO_GW_API_KEY` / `DOUBAO_GW_KEY_FILE`）。
+- **无状态短路的共享**：`acp` 与 `gateway` 都属「托管传输」，禁用会话延续 / 项目绑定，每轮发送完整压平后的对话；带图片附件返回 `attachments_not_supported`。
+- **错误分级**：网关与 ACP 的错误都映射回 `DoubaoUpstreamError` 的原生 kind（rate_limited / throttled / session_dead / upstream / network），shim 的重试、电路阀与提示文案沿用原逻辑。
+- 网关侧代码与线协议记录见 `gateway/`（`README.md` / `WIRE.md`）；ACP 协议细节见 `gateway/WIRE.md` 第 7 节。
 
 ---
 
