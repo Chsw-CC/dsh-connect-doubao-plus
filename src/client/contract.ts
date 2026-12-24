@@ -355,6 +355,10 @@ export interface DoubaoCliLoginView {
 export interface DoubaoCliView {
   status: DoubaoCliStatusView
   install: DoubaoCliInstallView
+  /** Human label for the current platform, e.g. "Windows x64". */
+  platform: string
+  /** Platform-aware install guidance (npm command + manual fallback + caveats). */
+  installHint: string
 }
 
 /* ------------------------------------------------------------------ *

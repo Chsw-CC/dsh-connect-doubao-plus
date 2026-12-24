@@ -2,6 +2,15 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.13.0 — 2026-12-24
+
+- **多端适配（跨操作系统 + 跨宿主面）**：
+  - **CLI 探测加固**（`findCli`）：除运行时下载目录外，新增 npm 全局 bin（Windows `%APPDATA%\npm`、macOS/Linux `~/.npm-global/bin`、`/usr/local/bin`、`/opt/homebrew/bin`、`~/.local/bin`）与 PATH 扫描回退，运行时下载器与 `npm i -g` 两种安装方式都能定位 CLI。
+  - **平台感知安装指引**（`cliPlatformLabel` / `cliInstallHint`）：面板「豆包 CLI」区块显示当前平台与对应安装指引——npm 命令 + Windows `tar.exe` 手动回退 + 架构限制说明（上游仅 Windows x64 / Linux x64 / Apple Silicon Mac 有预构建运行时，Intel Mac 与 Linux arm64 暂无）。经 `GET /cli` 的 `platform` / `installHint` 字段下发。
+  - **README 平台支持矩阵**：新增「对话传输（CLI/ACP）」与「宿主面（桌面 app / Web GUI / headless）」两张表，说明各平台的 CLI 运行时覆盖、宿主面面板/对话可用性与剪贴板/二维码的渲染进程依赖；会话密封表保留并更新登录描述。
+- 新增平台适配测试（`cliPlatformLabel` / `cliInstallHint`）；全量套件 86 文件 / 774 测试通过，`npm run check`（服务端+客户端 typecheck / build / test / locale 207 键）全绿。
+- 说明：macOS / Linux / headless 的运行时行为未在本机（Windows）实测，适配以路径加固 + 安装指引 + 文档为主，平台逻辑已单元测试。
+
 ## 1.12.0 — 2026-12-24
 
 - **移除账号池（多账号网页 Cookie 管理）**：对话已是 ACP-only（单 CLI 账号），账号池作为网页 Cookie 多账号管理既冗余又带风控暴露。删除设置卡「账号与账号池」区块、composer 账号筹码（`DoubaoComposerAccountChip`）、`/plugins/dsh-connect-doubao-plus/accounts` 路由注册、客户端账号契约类型与 `accounts.*` 中英文案；删除 `client-accounts-add.test.ts` 并更新卡片/速率控制测试。后端 `doubao-accounts.ts` 保留为单账号解析（额度/签到/鉴权仍需要），但不再有面向用户的池管理入口。

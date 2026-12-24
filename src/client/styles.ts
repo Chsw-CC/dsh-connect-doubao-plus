@@ -118,6 +118,9 @@ export const DOUBAO_CARD_CSS = `
 .dbq-model-desc { color: #9aa0a6; font-size: 11px; }
 .dbq-saved { color: #7fd18a; font-size: 12px; }
 .dbq-error { color: #ff9d99; font-size: 12px; }
+.dbq-install-hint { display: flex; flex-direction: column; gap: 4px; }
+.dbq-install-cmd { margin: 0; padding: 8px 10px; background: #161a20; border: 1px solid #262c35; border-radius: 6px; color: #cdd6e0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.dbq-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dbq-fill, .dbq-btn, .dbq-row, .dbq-model, .dbq-rate-trigger { transition: none; }

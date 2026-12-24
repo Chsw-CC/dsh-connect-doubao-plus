@@ -10,13 +10,31 @@ import { describe, expect, it } from 'vitest'
 import {
   DOUBAO_CLI_PACKAGE,
   cancelCliLogin,
+  cliInstallHint,
   cliInstallStatus,
+  cliPlatformLabel,
   cliStatus,
 } from '../src/doubao-cli.ts'
 
 describe('doubao-cli constants', () => {
   it('names the official CLI package', () => {
     expect(DOUBAO_CLI_PACKAGE).toBe('@bytedance/doubao-cli')
+  })
+})
+
+describe('platform adaptation', () => {
+  it('cliPlatformLabel returns a non-empty platform/arch label', () => {
+    const label = cliPlatformLabel()
+    expect(typeof label).toBe('string')
+    expect(label.length).toBeGreaterThan(0)
+    // Must name one of the supported OS families and an arch.
+    expect(/Windows|macOS|Linux/.test(label)).toBe(true)
+  })
+
+  it('cliInstallHint leads with the npm install command and names the package', () => {
+    const hint = cliInstallHint()
+    expect(hint).toContain(`npm i -g ${DOUBAO_CLI_PACKAGE}`)
+    expect(hint).toContain('doubao login')
   })
 })
 

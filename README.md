@@ -429,11 +429,38 @@ dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus"
 
 ## 平台支持
 
+### 对话传输（豆包 CLI / ACP）
+
+对话默认走本机豆包 CLI 的 ACP 通道（零 Cookie）。CLI（`@bytedance/doubao-cli`）的官方预构建运行时覆盖：
+
+| 平台 | CLI 运行时 | 状态 |
+| --- | --- | --- |
+| **Windows x64** | ✅ 预构建 | ✅ 实测验证（安装 + 扫码登录 + ACP 对话） |
+| **macOS arm64（Apple Silicon）** | ✅ 预构建 | 支持（路径与 npm 全局 bin 已适配；未在真机实测） |
+| **Linux x64** | ✅ 预构建 | 支持（同一套路径；未在真机实测） |
+| **macOS x64（Intel）/ Linux arm64** | ❌ 无预构建 | 上游暂无运行时；面板会显示平台提示 |
+
+CLI 可执行文件按「运行时下载目录 → npm 全局 bin → PATH 扫描」顺序探测（`src/doubao-acp.ts` 的 `findCli`），安装方式（运行时下载器或 `npm i -g`）都能找到。面板的「豆包 CLI」区块会显示当前平台与对应的安装指引（含 Windows `tar.exe` 手动回退与架构限制说明）。
+
+### 宿主面（DSH）
+
+| 宿主面 | 面板 | CLI 对话 | 说明 |
+| --- | --- | --- | --- |
+| **桌面 app** | ✅ | ✅ | 完整体验：面板渲染 + CLI 安装/登录/对话 |
+| **Web GUI** | ✅ | ✅ | 面板在浏览器渲染；CLI 由宿主进程驱动，对话正常 |
+| **headless** | —（无设置 UI） | ✅ | 无面板渲染；CLI 对话仍由宿主进程提供 |
+
+面板是注入设置 slots 的 React 组件，桌面与 Web 共用；「复制报错」依赖渲染进程的剪贴板 API（不可用时静默降级），二维码与安装指引仅在面板可见时呈现。后端路由与 CLI 传输在三种宿主面下一致。
+
+### 会话密封（网页辅助功能）
+
+额度 / 签到 / 生图等网页辅助功能仍用网页 Cookie 会话，密封方式按平台：
+
 | 平台 | 状态 | 会话密封 |
 | --- | --- | --- |
 | **Windows x64** | ✅ **实测验证** | Windows DPAPI（当前用户作用域） |
-| **macOS** | ✅ 实测验证（扫码 + 对话 + 赠送额度 + 客户端菜单模型发现） | AES-256-GCM + 本地 0600 密钥 |
-| **Linux** | ✅ 支持（同一套 AES-256-GCM 路径，未在真机实测） | AES-256-GCM + 本地 0600 密钥 |
+| **macOS** | ✅ 实测验证 | AES-256-GCM + 本地 0600 密钥 |
+| **Linux** | ✅ 支持（未在真机实测） | AES-256-GCM + 本地 0600 密钥 |
 
 **登录态**只有一个来源（`src/doubao-auth.ts` + `src/doubao-auth-browser.ts`）：
 
