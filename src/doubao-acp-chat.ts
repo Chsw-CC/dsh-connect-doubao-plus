@@ -404,11 +404,12 @@ export async function acpStreamChat(
   // A gateway-opened 1M conversation is bound to a numeric server-side
   // conversation id. ACP session/load only accepts local UUIDs, so continue
   // such conversations via `doubao --resume <id> -p` WITHOUT declaring --model.
-  const handoffId = gatewayConversationFor(options.conversationId)
-  if (handoffId !== undefined) {
+  const handoff = gatewayConversationFor(options.conversationId)
+  if (handoff !== undefined) {
+    const handoffId = handoff.conversationId
     options.callbacks?.onAccepted?.()
     options.callbacks?.onTurnIds?.({ conversationId: handoffId, questionId: `handoff-${randomUUID()}` })
-    const resumed = cliResumeConversation(handoffId, prompt)
+    const resumed = cliResumeConversation(handoffId, prompt, handoff.model === undefined ? {} : { model: handoff.model })
     if (!resumed.ok) {
       throw new ErrorCtor(`CLI 接管网关会话失败：${resumed.error ?? '未知错误'}`, undefined, false, { kind: 'upstream' })
     }

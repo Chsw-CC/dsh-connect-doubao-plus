@@ -317,6 +317,30 @@ interface StreamDelta {
  * contract the shim consumes. Stateless: full prompt is sent every time; no
  * conversation ids, no stop endpoint (closing the socket aborts the gateway turn).
  */
+/** Cache of `/v1/models` display names (gateway id -> CLI display name). */
+let catalogNames: { fetchedAt: number; names: Map<string, string> } | undefined
+
+/** Resolve the CLI display name for a gateway model id, best-effort. */
+export async function gatewayModelDisplayName(modelId: string): Promise<string | undefined> {
+  try {
+    const now = Date.now()
+    if (catalogNames === undefined || now - catalogNames.fetchedAt > 5 * 60_000) {
+      const cfg = gatewayConfig()
+      const res = await fetch(`${cfg.url}/v1/models`, { headers: authHeaders(cfg), signal: AbortSignal.timeout(5_000) })
+      if (!res.ok) return undefined
+      const body = await res.json() as { data?: Array<{ id?: unknown; name?: unknown }> }
+      const names = new Map<string, string>()
+      for (const row of Array.isArray(body.data) ? body.data : []) {
+        if (typeof row.id === 'string' && typeof row.name === 'string') names.set(row.id, row.name)
+      }
+      catalogNames = { fetchedAt: now, names }
+    }
+    return catalogNames.names.get(modelId)
+  } catch {
+    return undefined
+  }
+}
+
 export async function gatewayStreamChat(
   prompt: string,
   options: ChatRequestOptions & {
@@ -492,7 +516,8 @@ export async function gatewayStreamChat(
   // Bind the server-side conversation to this DSH conversation so the next
   // ACP turn can hand it off to `doubao --resume` without declaring a model.
   if (conversationId !== '' && options.conversationId !== undefined) {
-    rememberGatewayConversation(options.conversationId, conversationId)
+    const displayName = await gatewayModelDisplayName(String(requestBody.model ?? ''))
+    rememberGatewayConversation(options.conversationId, conversationId, displayName)
   }
   return {
     text: content,

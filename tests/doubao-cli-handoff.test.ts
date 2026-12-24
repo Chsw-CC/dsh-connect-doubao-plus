@@ -47,12 +47,23 @@ describe('handoff map persistence', () => {
   })
 
   it('remembers and forgets a server conversation id for a DSH conversation', () => {
-    rememberGatewayConversation('ds-1', '38461998926420482')
+    rememberGatewayConversation('ds-1', '38461998926420482', 'DeepSeek V4.1 Flash')
     expect(handoffStateFile()).toContain('doubao-gateway-conversation.json')
-    expect(gatewayConversationFor('ds-1')).toBe('38461998926420482')
+    expect(gatewayConversationFor('ds-1')?.conversationId).toBe('38461998926420482')
+    expect(gatewayConversationFor('ds-1')?.model).toBe('DeepSeek V4.1 Flash')
     expect(gatewayConversationFor('ds-other')).toBeUndefined()
     forgetGatewayConversation('ds-1')
     expect(gatewayConversationFor('ds-1')).toBeUndefined()
+  })
+
+  it('supports legacy bare-string entries and preserves the model on rebind', () => {
+    const { mkdirSync, writeFileSync } = require('node:fs') as typeof import('node:fs')
+    const { dirname } = require('node:path') as typeof import('node:path')
+    mkdirSync(dirname(handoffStateFile()), { recursive: true })
+    writeFileSync(handoffStateFile(), JSON.stringify({ 'ds-legacy': '38461998926420482' }), 'utf8')
+    expect(gatewayConversationFor('ds-legacy')?.conversationId).toBe('38461998926420482')
+    rememberGatewayConversation('ds-legacy', '38461881193422082')
+    expect(gatewayConversationFor('ds-legacy')?.conversationId).toBe('38461881193422082')
   })
 
   it('ignores invalid ids and corrupt state files', () => {

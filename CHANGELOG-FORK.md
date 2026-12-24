@@ -2,6 +2,12 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.16.1 — 2026-12-25
+
+- **模型切换统一由网关进行，CLI 跟随**：`gatewayStreamChat` 从 `/v1/models` 解析网关模型 ID 对应的 CLI 显示名，与服务端 `conversation_id` 一并写入 handoff 映射（兼容旧版纯字符串映射）；`acpStreamChat` 接管时通过 `doubao --resume <id> --model <网关显示名>` 声明**相同模型**，CLI 不再自行选模型。
+- **严格 A/B 实测（DeepSeek V4.1 Flash）**：CLI 声明相同模型时，网关 1M 会话累积至 **10 轮 × 50K ≈ 500K 字符**（约 500K–750K token）仍准确召回首轮锚点 `ANCHOR_FIRST_1Q8W3`；网关切模型 → CLI 跟随的端到端流程（含 handoff 映射 `model: DeepSeek V4.1 Flash`）实测通过。单条 250K 字符对照实验中，无 1M 的普通 CLI 会话也能成功，说明 250K 字符不足以区分窗口档位，故改用多轮累积验证会话级上下文保持。
+- 新增 `tests/doubao-cli-handoff.test.ts` 旧格式兼容与模型保持用例；全量 90 文件 / 806 测试通过。
+
 ## 1.16.0 — 2026-12-25
 
 - **网关回传会话 ID + CLI 自动接管（1M 长会话）**：`doubao-gw` 在 SSE 末尾与非流式响应中回传 `doubao_conversation_id`（从上游 meta 提取，不泄露 Cookie）；插件 `gatewayStreamChat` 解析并绑定该服务端会话 ID 到当前 DSH 会话（`src/doubao-cli-handoff.ts`），后续 ACP 回合自动通过 `doubao --resume <id> -p ...`（**不声明 `--model`**）接管同一会话。ACP `session/load` 只接受本地 UUID，故走 `--resume` 路线。
