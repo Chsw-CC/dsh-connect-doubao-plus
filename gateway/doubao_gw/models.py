@@ -44,6 +44,14 @@ NAME_SLUGS = {
 }
 
 ONE_MILLION_CONTEXT = 1_000_000
+# DISABLED until verified against a real client-side 1M toggle capture.
+# Live client usage showed all gateway-created sessions were 256K (with
+# input_token_limit=256k, no memory_profile_key) or 300K (with the guessed
+# model_config.memory_profile_key="1m"), never 1M. The menu snapshot contains
+# no context_length_config, so "1m" was inferred from a model-name regex and
+# never confirmed on the wire. Keep the pattern table for when a real capture
+# identifies the true field; flipping this to True restores the old behaviour.
+ONE_MILLION_WIRE_ENABLED = False
 ONE_MILLION_KEY_PATTERNS = [
     r"^person-deepseek-v4[.-]1-flash(?:-|$)",
     r"^person-deepseek-v4-pro(?:-|$)",
@@ -262,8 +270,8 @@ def parse_menu_items(items, source: str, fetched_at: float, cfg=None) -> list:
             source=source,
             fetched_at=fetched_at,
             raw_key=key,
-            context_window=ONE_MILLION_CONTEXT if one_million else window,
-            memory_profile_key="1m" if one_million else "",
+            context_window=ONE_MILLION_CONTEXT if (one_million and ONE_MILLION_WIRE_ENABLED) else window,
+            memory_profile_key="1m" if (one_million and ONE_MILLION_WIRE_ENABLED) else "",
         )
         out.append(preset)
     return out
@@ -448,7 +456,7 @@ class ModelCatalog:
             else:
                 slug = slug_for(name, key)
                 is_work = key not in ("0", "3")
-                window = ONE_MILLION_CONTEXT if one_million else 256000
+                window = ONE_MILLION_CONTEXT if (one_million and ONE_MILLION_WIRE_ENABLED) else 256000
                 preset = DoubaoModelPreset(
                     id=f"doubao-{slug}", name=name, model_item_key=key,
                     menu_type="need_deep_think" if is_work else "use_deep_think",
@@ -456,7 +464,7 @@ class ModelCatalog:
                     reasoning_effort=5, reasoning_options=[], deep_think=is_work,
                     model_extra_params={"input_token_limit": "256k"} if is_work else {},
                     task_only=is_work, source="acp", fetched_at=time.time(), raw_key=key,
-                    context_window=window, memory_profile_key="1m" if one_million else "",
+                    context_window=window, memory_profile_key="1m" if (one_million and ONE_MILLION_WIRE_ENABLED) else "",
                     acp_model_id=acp_model_id(key),
                 )
             presets.append(preset)

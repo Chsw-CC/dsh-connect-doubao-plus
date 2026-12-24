@@ -2,6 +2,12 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.16.2 — 2026-12-25
+
+- **纠正 1M 上下文声明（客户端实测）**：通过豆包客户端用量快捷功能核对，网关此前创建的测试会话实际为 **256K / 300K 上下文**，未成功使用 1M。根因：`memory_profile_key: "1m"` 来自模型名正则推断（在线菜单快照中 `context_length_config` 出现 0 次，从未抓包验证），且与 `model_extra_params.input_token_limit: "256k"` 并存；去掉 `input_token_limit` 的对照会话客户端显示 256K，进一步说明仅改请求字段无法切档。
+- 新增 `ONE_MILLION_WIRE_ENABLED = False` 开关，停用未经验证的 `memory_profile_key` 注入与 `/v1/models` 的 `context_window: 1000000` / `one_million: true` 声明（现为 256000 / false，不再误报 1M）。保留 `ONE_MILLION_KEY_PATTERNS` 与开关，待抓到客户端 UI 手动切 1M 的真实 `/chat/completion` 请求体后再按真实字段启用。
+- **保留已验证可用的能力**：网关回传 `conversation_id` → CLI `--resume` 接管、网关切模型 → CLI 跟随相同模型、面板网关登录/退出与账号一致性、长会话历史保持。
+
 ## 1.16.1 — 2026-12-25
 
 - **模型切换统一由网关进行，CLI 跟随**：`gatewayStreamChat` 从 `/v1/models` 解析网关模型 ID 对应的 CLI 显示名，与服务端 `conversation_id` 一并写入 handoff 映射（兼容旧版纯字符串映射）；`acpStreamChat` 接管时通过 `doubao --resume <id> --model <网关显示名>` 声明**相同模型**，CLI 不再自行选模型。
