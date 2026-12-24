@@ -23,6 +23,14 @@ import {
   saveBrowserCredentials,
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
+import {
+  cancelCliLogin,
+  cliInstallStatus,
+  cliStatus,
+  installCli,
+  pollCliLogin,
+  startCliLogin,
+} from './doubao-cli.ts'
 import { DOUBAO_IMAGE_MODEL_ID, doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { IMAGEGEN_TOKEN_FIELD, isImagegenPort } from './doubao-config.ts'
 import { IMAGEGEN_PATH } from './doubao-imagegen.ts'
@@ -800,6 +808,74 @@ export function registerDoubaoAuthRoute(
  * reported). POST `{"action":"reset"}` clears accumulated counters.
  */
 /** Image setup uses the existing status route. Only an explicit copy action returns a key. */
+/**
+ * Doubao CLI route: install / status / QR-scan login for the settings card.
+ *
+ * GET  → {@link cliStatus} (installed? version? logged in?).
+ * POST → an action:
+ *   `{"action":"install"}` → start `npm i -g @bytedance/doubao-cli` in the
+ *                            background and report the install state (the card
+ *                            polls GET for progress).
+ *   `{"action":"login"}`   → begin `doubao login --qr=png`; returns the QR image
+ *                            (base64) when a scan is pending, or
+ *                            `alreadyLoggedIn` when the CLI holds a session.
+ *   `{"action":"poll"}`    → poll the pending login (`doubao auth status`).
+ *   `{"action":"cancel"}`  → abort a pending login scan.
+ *
+ * Writes require the same `x-dsh-doubao-write` header as every other write on
+ * this plugin. Nothing here reads or stores cookies — the CLI owns its session.
+ */
+export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao-plus/cli'
+
+export function registerDoubaoCliRoute(ctx: { webServer: WebServerLike }): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CLI_PATH,
+    handler: async (req, res) => {
+      if (req.method === 'GET') {
+        if (!guard(req, res)) return
+        json(res, 200, { status: cliStatus(), install: cliInstallStatus() })
+        return
+      }
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: true })) return
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const action = ((body ?? {}) as { action?: unknown }).action
+      try {
+        if (action === 'install') {
+          json(res, 200, { install: installCli(), status: cliStatus() })
+          return
+        }
+        if (action === 'login') {
+          json(res, 200, { login: startCliLogin() })
+          return
+        }
+        if (action === 'poll') {
+          json(res, 200, { login: pollCliLogin() })
+          return
+        }
+        if (action === 'cancel') {
+          cancelCliLogin()
+          json(res, 200, { login: pollCliLogin() })
+          return
+        }
+        json(res, 400, { error: 'action must be "install", "login", "poll", or "cancel"' })
+      } catch (error: unknown) {
+        json(res, 200, { error: safeMessage(error) })
+      }
+    },
+  })
+}
+
 export function registerDoubaoImagegenRoute(
   ctx: { webServer: WebServerLike },
   deps: {

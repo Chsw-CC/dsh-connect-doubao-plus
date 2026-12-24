@@ -25,6 +25,7 @@ import {
 import {
   __resetTransportCacheForTests,
   acpChatEnabled,
+  gatewayHttpEnabled,
   managedEgress,
   transportMode,
 } from '../src/doubao-transport.ts'
@@ -172,6 +173,16 @@ describe('transport selector', () => {
     expect(transportMode()).toBe('gateway')
     expect(managedEgress()).toBe(true)
     expect(acpChatEnabled()).toBe(false)
+  })
+  it('defaults to ACP-only when no escape-hatch env is set', () => {
+    // beforeEach cleared DSH_DOUBAO_UPSTREAM / TRANSPORT / GATEWAY, so this is
+    // the no-env case: chat must ride ACP regardless of whether the CLI happens
+    // to be installed (a missing CLI surfaces an install error, not a silent
+    // fallback to the cookie-bearing gateway/direct egress).
+    expect(transportMode()).toBe('acp')
+    expect(acpChatEnabled()).toBe(true)
+    expect(managedEgress()).toBe(true)
+    expect(gatewayHttpEnabled()).toBe(false)
   })
 })
 

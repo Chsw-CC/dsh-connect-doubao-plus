@@ -64,6 +64,7 @@ import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
 import { DoubaoDesktopSection } from './DoubaoDesktopSection.tsx'
+import { DoubaoCliSection } from './DoubaoCliSection.tsx'
 import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
 import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
 
@@ -1292,6 +1293,13 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
       </div>
+
+      {/*
+        The Doubao CLI is the ACP chat transport's dependency: install it and
+        sign it in here. It sits above the desktop bridge because the chat path
+        is ACP-only now — this section is what makes chat work at all.
+      */}
+      <DoubaoCliSection t={t} />
 
       {/*
         The desktop bridge sits after the tool switch because it REPLACES the

@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.10.0 — 2026-12-24
+
+- **对话传输改为 ACP-only**：`transportMode()` 默认（且唯一的产品路径）为 `acp`——对话始终走本机豆包 CLI 的 ACP 通道，不再默认回退到带 Cookie 的网关/直连。CLI 缺失时给出明确的「请安装 CLI」错误（由面板的安装按钮解决），而不是静默切换。`DSH_DOUBAO_UPSTREAM` / `DSH_DOUBAO_TRANSPORT` / `DSH_DOUBAO_GATEWAY=0` 仍可作为测试与应急回滚的显式逃生口；生图 / 额度 / 签到 / 账号池继续由 `gateway/` 伴随网关提供（CLI 不实现这些）。
+- **面板一键安装豆包 CLI**：新增 `src/doubao-cli.ts` 与路由 `GET/POST /plugins/dsh-connect-doubao-plus/cli`。设置卡新增「豆包 CLI」区块：检测安装状态与版本，未安装时显示「安装 CLI」按钮，点击后台执行 `npm i -g @bytedance/doubao-cli` 并轮询进度（包体 200 MB+，不阻塞路由）。
+- **面板扫码登录走 CLI**：登录按钮触发 `doubao login --qr=png`，把临时二维码图片（base64）回传面板显示，轮询 `doubao auth status` 直到登录完成；已登录则直接提示，无需扫码。CLI 登录与网页 Cookie 相互独立，凭据由 CLI 自管，面板不读取也不存储任何 Cookie。
+- 新增 `tests/doubao-cli.test.ts`（CLI 状态/安装视图形状）与 ACP-only 默认传输回归测试；全量套件 88 文件 / 783 测试通过，`npm run check`（typecheck 服务端+客户端 / build / test / locale 251 键）全绿。
+
 ## 1.9.0 — 2026-12-24
 
 - **传输式替换为原生 ACP（零 Cookie 风控暴露面）**：新增 `src/doubao-acp.ts`（`doubao acp serve` 的 JSON-RPC over stdio 客户端）与 `src/doubao-acp-chat.ts`（OpenAI → ACP 翻译）。对话回合改走字节官方豆包 CLI 的本地 Agent，不再携带网页 Cookie / 设备指纹 / `SamanthaDoubao` UA——这是 `710022004` 风控的主要触发条件。CLI 登录独立（`doubao login` 扫码一次），会话与工具执行全在 CLI 侧。

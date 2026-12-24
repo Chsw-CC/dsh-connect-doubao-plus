@@ -29,8 +29,7 @@
  *
  * @module dsh-connect-doubao-plus/transport
  */
-import { cliAvailable, findCli } from './doubao-acp.ts'
-import { gatewayConfig } from './doubao-gateway.ts'
+import { findCli } from './doubao-acp.ts'
 
 export type TransportMode = 'acp' | 'gateway' | 'direct'
 
@@ -67,12 +66,13 @@ function resolveMode(): TransportMode {
   }
   const gw = (process.env.DSH_DOUBAO_GATEWAY ?? '').trim().toLowerCase()
   if (gw === '0' || gw === 'false' || gw === 'off' || gw === 'no') return 'direct'
-  // Default: prefer the zero-cookie ACP path when the CLI is present; fall back
-  // to the HTTP gateway when it is configured; otherwise the direct path.
-  if (cliAvailable()) return 'acp'
-  const cfg = gatewayConfig()
-  if (cfg.url !== '' && cfg.apiKey !== '') return 'gateway'
-  return 'direct'
+  // ACP-only by default: chat always rides the local Doubao CLI (the zero-cookie
+  // path). When the CLI is missing, acpStreamChat surfaces a clear "install the
+  // CLI" error — the settings card's Install-CLI button resolves it — instead of
+  // silently falling back to the cookie-bearing gateway/direct egress. The
+  // gateway/direct modes remain reachable ONLY through the explicit env escape
+  // hatches above (tests + emergency rollback), never as a default.
+  return 'acp'
 }
 
 /** True when the egress is managed (acp or gateway) rather than the direct path. */
