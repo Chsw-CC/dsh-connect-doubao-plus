@@ -24,6 +24,12 @@ import type { Translate } from './locales.ts'
 
 const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
 const POLL_MS = 2_000
+/**
+ * Official install doc the user can hand to their DSH agent when the in-card
+ * npm install fails (no npm on PATH, proxy blocked, trimmed system without
+ * tar.exe, …). The agent reads the doc and performs the install.
+ */
+const AGENT_INSTALL_DOC = 'https://www.doubao.com/work/docs/zh-cn/articles/247733152152-install-cli-agent.md'
 
 export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
   const [view, setView] = useState<DoubaoCliView | undefined>(undefined)
@@ -31,6 +37,7 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [docCopied, setDocCopied] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const stopPoll = useCallback((): void => {
@@ -184,6 +191,18 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
     }
   }, [t])
 
+  /** Copy the agent-install doc link, for pasting to the DSH agent. */
+  const copyAgentDoc = useCallback(async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(`帮我安装豆包 CLI：${AGENT_INSTALL_DOC}`)
+      setDocCopied(true)
+      setTimeout(() => setDocCopied(false), 2000)
+    } catch {
+      // Clipboard unavailable (insecure context / denied): the button shows the
+      // text is copyable manually? No — keep silent; the link itself renders below.
+    }
+  }, [])
+
   /** Copy the current error text to the clipboard, for pasting into a bug report. */
   const copyError = useCallback(async (): Promise<void> => {
     const text = error
@@ -252,7 +271,18 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
       </div>
 
       {installing && <div className="dbq-note">{t('cli.installingNote')}</div>}
-      {view.install.state === 'error' && <span className="dbq-error">{view.install.error}</span>}
+      {view.install.state === 'error' && (
+        <div className="dbq-install-hint">
+          <span className="dbq-error">{view.install.error}</span>
+          <div className="dbq-actions">
+            <button type="button" className="dbq-btn dbq-btn-small" onClick={() => void copyAgentDoc()}>
+              {docCopied ? t('cli.agentDocCopied') : t('cli.agentInstall')}
+            </button>
+            <span className="dbq-note dbq-agent-doc">{AGENT_INSTALL_DOC}</span>
+          </div>
+          <div className="dbq-note">{t('cli.agentInstallNote')}</div>
+        </div>
+      )}
 
       {loginPending && login?.qrImageBase64 !== null && login?.qrImageBase64 !== undefined && (
         <div className="dbq-qr">
