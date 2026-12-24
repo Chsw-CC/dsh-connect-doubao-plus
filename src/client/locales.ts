@@ -231,6 +231,11 @@ export const zh = {
   'cli.logoutFailed': '退出失败：{reason}',
   'cli.copyError': '复制报错',
   'cli.copied': '已复制',
+  'checkin.recoverWebSession': '扫码获取网页会话',
+  'checkin.recoveringWebSession': '正在打开浏览器等待扫码，完成后自动继续签到…',
+  'checkin.recoverFailed': '网页会话获取失败',
+  'checkin.credentialGateway': '本次凭证来自豆包网关身份（网页会话缺失时的回退）。',
+  'checkin.progressTitle': '签到进度：',
   'risk.webPathWarn': '⚠ 此功能经网页 Cookie / HTTP 通道（非豆包 CLI 的零 Cookie ACP 通道），存在风控暴露（710022004）；频繁或异常调用可能触发豆包风控验证。对话本身走 CLI ACP，不受此影响。',
 } as const
 
@@ -459,6 +464,11 @@ export const en: Record<DoubaoCardKey, string> = {
   'cli.logoutFailed': 'Sign-out failed: {reason}',
   'cli.copyError': 'Copy error',
   'cli.copied': 'Copied',
+  'checkin.recoverWebSession': 'Scan for a web session',
+  'checkin.recoveringWebSession': 'Opening a browser and waiting for the scan; check-in resumes automatically…',
+  'checkin.recoverFailed': 'Could not obtain a web session',
+  'checkin.credentialGateway': 'This round used the doubao-gw identity (fallback while no web session is sealed).',
+  'checkin.progressTitle': 'Check-in progress:',
   'risk.webPathWarn': '⚠ This feature runs over the web-cookie / HTTP channel (not the Doubao CLI zero-cookie ACP channel), so it carries risk-control exposure (710022004); frequent or abnormal calls may trigger Doubao risk-control checks. Chat itself rides the CLI ACP channel and is unaffected.',
 }
 

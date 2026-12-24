@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.14.0 — 2026-12-24
+
+- **签到凭证回退（A1，凭证加固）**：ACP-only 下网页会话不再必然存在，签到/额度可能拿不到凭证。新增 `src/doubao-credential-fallback.ts`：本插件网页会话缺失时，回退使用伴随网关（`gateway/`）维护的身份（`data/identity.json`，本机文件读取，Cookie 不经网络）。来源标记 `credentialSource: 'gateway'` 随视图下发，卡片显示「本次凭证来自豆包网关身份」。回退为只读——网关身份不会写回本插件密封会话，网关不跑也不会污染本插件状态。配置：`~/.dsh/doubao-gw.json` 新增可选 `dataDir` 字段（或 `DOUBAO_GW_DATA_DIR`），未配置则回退不可用并走引导。
+- **签到实时进度（实时呈现）**：浏览器签到全程（打开活动页 → 定位按钮 → 领取 → 确认）的进度行实时记录；领取 POST 挂起期间卡片轮询 `GET /checkin` 读取 `progress[]` 并逐行呈现（`aria-live`），完成后清除。
+- **缺失凭证一键恢复（A3）**：签到区块在 `needs_login` 且无网关回退时显示「扫码获取网页会话」按钮——复用现有 CDP 浏览器扫码（`POST /auth {action:"login"}`）密封新网页会话后自动重读签到状态；与 CLI 登录相互独立。
+- 新增 `tests/doubao-credential-fallback.test.ts`（6 项：无配置、缺文件、正常派生、缺核心 Cookie、文件损坏、env 优先级，全部用临时目录与合成 Cookie，不触真实网关）；全量套件 87 文件 / 780 测试通过，`npm run check` 全绿。
+
 ## 1.13.0 — 2026-12-24
 
 - **多端适配（跨操作系统 + 跨宿主面）**：
