@@ -22,23 +22,22 @@
 
 ---
 
-## 传输式：默认走原生 ACP（零 Cookie），可切网关 / 直连（2026-12-24，v1.9.0）
+## 传输式：ACP-only（零 Cookie），面板一键装 CLI + 扫码登录（2026-12-24，v1.10.0）
 
-对话链路默认改走字节官方豆包 CLI 的本地 ACP Agent（`doubao acp serve`，JSON-RPC over stdio）。对话回合**不再携带网页 Cookie / 设备指纹 / `SamanthaDoubao` UA**——这三样是豆包 `710022004` 风控的主要触发条件。CLI 登录独立（`doubao login` 扫码一次），会话与工具执行全在 CLI 侧：
+对话链路**只走**字节官方豆包 CLI 的本地 ACP Agent（`doubao acp serve`，JSON-RPC over stdio）。对话回合**不再携带网页 Cookie / 设备指纹 / `SamanthaDoubao` UA**——这三样是豆包 `710022004` 风控的主要触发条件。CLI 登录独立（扫码一次），会话与工具执行全在 CLI 侧：
 
 ```
-DSH ── 本插件 shim（127.0.0.1 OpenAI）── src/doubao-transport.ts 选择传输
-        ├─ acp（默认，CLI 可用时）── src/doubao-acp-chat.ts ──▶ doubao acp serve（本机 stdio，零 Cookie）
-        ├─ gateway ── src/doubao-gateway.ts ──▶ gateway/（本机 Python 网关 127.0.0.1:18791）
-        └─ direct ── doubao-upstream.ts（原直连 / 桌面桥接 / 官方页面中继）
+DSH ── 本插件 shim（127.0.0.1 OpenAI）── src/doubao-transport.ts
+        └─ acp（唯一产品路径）── src/doubao-acp-chat.ts ──▶ doubao acp serve（本机 stdio，零 Cookie）
+   辅助能力（CLI 不实现）仍走 gateway/ 伴随网关：生图 / 额度 / 签到 / 账号池
 ```
 
-- **安装 CLI（ACP 前置）**：`npm i -g @bytedance/doubao-cli && doubao login`（出二维码用豆包 App 扫）。`doubao --version` 出版本号即可。ACP 与网页 Cookie 是两套独立登录。
-- **三路传输**：`DSH_DOUBAO_UPSTREAM=acp|gateway|direct`（或 `DSH_DOUBAO_TRANSPORT`）切换；默认在 CLI 可用时为 `acp`，否则回退 `gateway`（已配置时）再回退 `direct`。`DSH_DOUBAO_GATEWAY=0` 强制 `direct`。
-- **ACP 能力边界**：文本对话、思考链、跨请求记忆（会话按 `工作目录|模型` 持久化到 `~/.dsh/doubao-acp-sessions.json`，重启经 `session/load` 复活）、1M 上下文（CLI 自管）。**不支持**图片附件（CLI 不接收图片输入）；生图 / 额度 / 签到 / 账号池仍走 HTTP 路径。
-- **gateway 模式**：本机 Python 网关（`gateway/`，随仓库一起分发）提供完整 HTTP 能力——Seedream 生图（`x-doubao-skill: imageGen` + `doubao_images`）、只读额度（`/v1/quota`）、账号池 + 分级冷却、签到。配置 `~/.dsh/doubao-gw.json`：`{"url":"http://127.0.0.1:18791","apiKey":"sk-doubao-…"}`（或 `DOUBAO_GW_URL` / `DOUBAO_GW_API_KEY` / `DOUBAO_GW_KEY_FILE`）。
-- **无状态短路的共享**：`acp` 与 `gateway` 都属「托管传输」，禁用会话延续 / 项目绑定，每轮发送完整压平后的对话；带图片附件返回 `attachments_not_supported`。
-- **错误分级**：网关与 ACP 的错误都映射回 `DoubaoUpstreamError` 的原生 kind（rate_limited / throttled / session_dead / upstream / network），shim 的重试、电路阀与提示文案沿用原逻辑。
+- **面板一键安装 CLI**：设置卡「豆包 CLI」区块检测安装状态与版本；未安装时点「安装 CLI」即后台执行 `npm i -g @bytedance/doubao-cli` 并轮询进度（包体 200 MB+，不阻塞）。也可手动 `npm i -g @bytedance/doubao-cli`。
+- **面板扫码登录**：点「扫码登录」触发 `doubao login --qr=png`，二维码图片直接显示在面板，用豆包 App 扫一次即可；轮询 `doubao auth status` 直到登录完成。CLI 登录与网页 Cookie 相互独立，凭据由 CLI 自管，面板不读取也不存储任何 Cookie。
+- **ACP 能力边界**：文本对话、思考链、跨请求记忆（会话按 `工作目录|模型` 持久化到 `~/.dsh/doubao-acp-sessions.json`，重启经 `session/load` 复活）、1M 上下文（CLI 自管）。**不支持**图片附件（CLI 不接收图片输入）；生图 / 额度 / 签到 / 账号池仍走 HTTP 网关。
+- **辅助网关**：本机 Python 网关（`gateway/`，随仓库一起分发）提供 Seedream 生图（`x-doubao-skill: imageGen` + `doubao_images`）、只读额度（`/v1/quota`）、账号池 + 分级冷却、签到。配置 `~/.dsh/doubao-gw.json`：`{"url":"http://127.0.0.1:18791","apiKey":"sk-doubao-…"}`（或 `DOUBAO_GW_URL` / `DOUBAO_GW_API_KEY` / `DOUBAO_GW_KEY_FILE`）。
+- **逃生口（测试 / 应急）**：`DSH_DOUBAO_UPSTREAM=direct`（或 `DSH_DOUBAO_GATEWAY=0`）可强制原直连 / 桌面桥接路径；`DSH_DOUBAO_UPSTREAM=gateway` 可强制对话走 HTTP 网关。产品默认与唯一推荐路径是 `acp`。
+- **错误分级**：ACP 与网关的错误都映射回 `DoubaoUpstreamError` 的原生 kind（rate_limited / throttled / session_dead / upstream / network），shim 的重试、电路阀与提示文案沿用原逻辑。CLI 登录失败只提示执行 `doubao login`，不会误撤网页账号凭据。
 - 网关侧代码与线协议记录见 `gateway/`（`README.md` / `WIRE.md`）；ACP 协议细节见 `gateway/WIRE.md` 第 7 节。
 
 ---

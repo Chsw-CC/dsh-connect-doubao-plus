@@ -1,0 +1,295 @@
+/**
+ * Doubao CLI lifecycle for dsh-connect-doubao-plus: install, status, and the
+ * QR-scan login the settings card drives.
+ *
+ * The official CLI (`@bytedance/doubao-cli`) is the dependency the ACP chat
+ * transport rides. This module owns the three things the card needs around it:
+ *
+ *   - {@link cliStatus}      — is it installed, which version, is it logged in.
+ *   - {@link installCli}     — run `npm i -g @bytedance/doubao-cli` (background,
+ *                              polled), because the package is 200 MB+ and must
+ *                              not block the route that started it.
+ *   - {@link startCliLogin} / {@link pollCliLogin} / {@link cancelCliLogin} —
+ *                              drive `doubao login --qr=png`, which prints a
+ *                              temporary QR image path when logged out and
+ *                              `登录成功` when already signed in.
+ *
+ * Security: nothing here reads or stores cookies. The CLI owns its own session;
+ * the card only ever sees an install status, a version string, a login boolean,
+ * and a QR image (a one-time scan token Doubao issues, not a credential).
+ *
+ * @module dsh-connect-doubao-plus/cli
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { findCli } from './doubao-acp.ts'
+
+/** The npm package the card installs on demand. */
+export const DOUBAO_CLI_PACKAGE = '@bytedance/doubao-cli'
+
+export interface CliStatusView {
+  ok: boolean
+  installed: boolean
+  /** `doubao --version` first line, when installed. */
+  version: string | null
+  /** True when `doubao auth status` reports a verified session. */
+  loggedIn: boolean
+  /** Account user id from `doubao auth status`, when logged in. */
+  userId: string | null
+  detail: string | null
+}
+
+export interface CliInstallView {
+  ok: boolean
+  /** 'idle' | 'installing' | 'done' | 'error'. */
+  state: 'idle' | 'installing' | 'done' | 'error'
+  /** Tail of the npm output while installing / on error. */
+  log: string
+  installed: boolean
+  version: string | null
+  error: string | null
+}
+
+export interface CliLoginView {
+  ok: boolean
+  /** True when the CLI already holds a verified session (no QR shown). */
+  alreadyLoggedIn: boolean
+  /** Base64 PNG of the login QR, when a scan is pending. */
+  qrImageBase64: string | null
+  /** True once `doubao auth status` flips to logged-in. */
+  loggedIn: boolean
+  detail: string | null
+}
+
+/** Resolve the npm executable (npm.cmd on Windows). */
+function npmCommand(): { cmd: string; prefix: string[] } {
+  if (process.platform === 'win32') {
+    // npm is a .cmd shim on Windows; spawn it through cmd.exe /c so the shell
+    // resolves PATH the same way a terminal would.
+    return { cmd: 'cmd.exe', prefix: ['/c', 'npm'] }
+  }
+  return { cmd: 'npm', prefix: [] }
+}
+
+function runVersion(exe: string): string | null {
+  try {
+    const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+    const out = execFileSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+    const line = out.trim().split('\n')[0] ?? ''
+    return line === '' ? null : line
+  } catch {
+    return null
+  }
+}
+
+/** Run `doubao auth status` and report whether a verified session exists. */
+function authStatus(exe: string): { loggedIn: boolean; userId: string | null; raw: string } {
+  try {
+    const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+    const out = execFileSync(exe, ['auth', 'status'], { encoding: 'utf8', timeout: 20_000, windowsHide: true })
+    const loggedIn = out.includes('登录成功') || /logged in|authenticated/i.test(out)
+    const userIdMatch = /用户 ID[：:]\s*(\d+)/.exec(out) ?? /user id[：:]\s*(\d+)/i.exec(out)
+    return { loggedIn, userId: userIdMatch?.[1] ?? null, raw: out.trim() }
+  } catch {
+    return { loggedIn: false, userId: null, raw: '' }
+  }
+}
+
+/** Installed? version? logged in? — one cheap probe the card polls. */
+export function cliStatus(explicitExe?: string): CliStatusView {
+  const exe = findCli(explicitExe)
+  if (exe === undefined) {
+    return { ok: true, installed: false, version: null, loggedIn: false, userId: null, detail: `未检测到豆包 CLI（${DOUBAO_CLI_PACKAGE}）` }
+  }
+  const version = runVersion(exe)
+  const auth = authStatus(exe)
+  return {
+    ok: true,
+    installed: true,
+    version,
+    loggedIn: auth.loggedIn,
+    userId: auth.userId,
+    detail: auth.loggedIn ? null : 'CLI 已安装但尚未登录',
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Install (background, polled)
+ * ------------------------------------------------------------------ */
+
+let installProc: ChildProcess | null = null
+let installState: CliInstallView = { ok: true, state: 'idle', log: '', installed: false, version: null, error: null }
+
+/** Current install progress (the card polls this while state === 'installing'). */
+export function cliInstallStatus(): CliInstallView {
+  const installed = findCli() !== undefined
+  return { ...installState, installed, version: installed ? runVersion(findCli() as string) : null }
+}
+
+/**
+ * Kick off `npm i -g @bytedance/doubao-cli` in the background. Returns
+ * immediately; the card polls {@link cliInstallStatus} for progress. A second
+ * call while one is running joins the existing install instead of spawning a
+ * second npm (which would fight over the global prefix).
+ */
+export function installCli(): CliInstallView {
+  if (installProc !== null) {
+    return { ...installState, state: 'installing' }
+  }
+  const { cmd, prefix } = npmCommand()
+  installState = { ok: true, state: 'installing', log: '', installed: false, version: null, error: null }
+  let child: ChildProcess
+  try {
+    child = spawn(cmd, [...prefix, 'install', '-g', DOUBAO_CLI_PACKAGE], {
+      windowsHide: true,
+      env: process.env,
+    })
+  } catch (error) {
+    installState = { ok: false, state: 'error', log: '', installed: false, version: null, error: (error as Error).message }
+    return installState
+  }
+  installProc = child
+  const appendLog = (chunk: string): void => {
+    installState.log = (installState.log + chunk).slice(-4000)
+  }
+  child.stdout?.setEncoding('utf8')
+  child.stdout?.on('data', (c: string) => appendLog(c))
+  child.stderr?.setEncoding('utf8')
+  child.stderr?.on('data', (c: string) => appendLog(c))
+  child.on('error', (error) => {
+    installProc = null
+    installState = { ok: false, state: 'error', log: installState.log, installed: false, version: null, error: error.message }
+  })
+  child.on('exit', (code) => {
+    installProc = null
+    const installed = findCli() !== undefined
+    if (code === 0 && installed) {
+      installState = { ok: true, state: 'done', log: installState.log, installed, version: runVersion(findCli() as string), error: null }
+    } else {
+      installState = {
+        ok: false,
+        state: 'error',
+        log: installState.log,
+        installed,
+        version: installed ? runVersion(findCli() as string) : null,
+        error: code === 0 ? '安装完成但未检测到 CLI 可执行文件' : `npm install 退出码 ${code}`,
+      }
+    }
+  })
+  return { ...installState, state: 'installing' }
+}
+
+/* ------------------------------------------------------------------ *
+ * QR-scan login (background process, polled)
+ * ------------------------------------------------------------------ */
+
+let loginProc: ChildProcess | null = null
+let loginQrBase64: string | null = null
+let loginDone = false
+
+function stopLoginProc(): void {
+  if (loginProc !== null) {
+    try { loginProc.kill() } catch { /* already gone */ }
+    loginProc = null
+  }
+}
+
+/**
+ * Begin a CLI login. If the CLI already holds a session, reports
+ * `alreadyLoggedIn` and starts nothing. Otherwise spawns
+ * `doubao login --qr=png`, captures the temporary QR image path it prints, reads
+ * that image into base64 (the CLI deletes the file once the flow ends, so the
+ * card must get a copy now), and leaves the process running until the scan
+ * lands. The card polls {@link pollCliLogin} for completion.
+ */
+export function startCliLogin(explicitExe?: string): CliLoginView {
+  const exe = findCli(explicitExe)
+  if (exe === undefined) {
+    return { ok: false, alreadyLoggedIn: false, qrImageBase64: null, loggedIn: false, detail: `未检测到豆包 CLI，请先安装（${DOUBAO_CLI_PACKAGE}）` }
+  }
+  const auth = authStatus(exe)
+  if (auth.loggedIn) {
+    return { ok: true, alreadyLoggedIn: true, qrImageBase64: null, loggedIn: true, detail: null }
+  }
+  // One scan at a time: a second call joins the running login.
+  if (loginProc !== null && !loginDone) {
+    return {
+      ok: true,
+      alreadyLoggedIn: false,
+      qrImageBase64: loginQrBase64,
+      loggedIn: false,
+      detail: loginQrBase64 === null ? '正在生成二维码…' : null,
+    }
+  }
+  loginDone = false
+  loginQrBase64 = null
+  let child: ChildProcess
+  try {
+    child = spawn(exe, ['login', '--qr=png'], { windowsHide: true, env: process.env })
+  } catch (error) {
+    return { ok: false, alreadyLoggedIn: false, qrImageBase64: null, loggedIn: false, detail: (error as Error).message }
+  }
+  loginProc = child
+  let buffer = ''
+  const tryReadQr = (): void => {
+    if (loginQrBase64 !== null) return
+    // The CLI prints the temp QR image path; grab the first .png-looking path.
+    const match = /([A-Za-z]:\\[^\r\n]*?\.png|\/[^\r\n]*?\.png)/.exec(buffer)
+    const path = match?.[1]
+    if (path !== undefined) {
+      try {
+        if (existsSync(path)) {
+          loginQrBase64 = readFileSync(path).toString('base64')
+        }
+      } catch { /* the file may be cleaned up already; polling will report */ }
+    }
+  }
+  child.stdout?.setEncoding('utf8')
+  child.stdout?.on('data', (c: string) => { buffer += c; tryReadQr() })
+  child.stderr?.setEncoding('utf8')
+  child.stderr?.on('data', (c: string) => { buffer += c; tryReadQr() })
+  child.on('exit', () => {
+    // The flow ended (scanned, expired, or errored). Polling decides the outcome.
+    loginProc = null
+  })
+  // Give the CLI a moment to print the path, then read once more.
+  const timer = setTimeout(tryReadQr, 1500)
+  timer.unref?.()
+  return {
+    ok: true,
+    alreadyLoggedIn: false,
+    qrImageBase64: loginQrBase64,
+    loggedIn: false,
+    detail: loginQrBase64 === null ? '正在生成二维码…' : null,
+  }
+}
+
+/** Poll the login: has `doubao auth status` flipped to logged-in? */
+export function pollCliLogin(explicitExe?: string): CliLoginView {
+  const exe = findCli(explicitExe)
+  if (exe === undefined) {
+    return { ok: false, alreadyLoggedIn: false, qrImageBase64: null, loggedIn: false, detail: `未检测到豆包 CLI` }
+  }
+  const auth = authStatus(exe)
+  if (auth.loggedIn) {
+    loginDone = true
+    stopLoginProc()
+    loginQrBase64 = null
+    return { ok: true, alreadyLoggedIn: false, qrImageBase64: null, loggedIn: true, detail: null }
+  }
+  return {
+    ok: true,
+    alreadyLoggedIn: false,
+    qrImageBase64: loginQrBase64,
+    loggedIn: false,
+    detail: loginDone ? '登录未完成，请重新扫码' : '等待扫码…',
+  }
+}
+
+/** Abort a pending login scan. */
+export function cancelCliLogin(): void {
+  stopLoginProc()
+  loginQrBase64 = null
+  loginDone = false
+}

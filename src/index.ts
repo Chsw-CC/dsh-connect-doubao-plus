@@ -24,6 +24,7 @@ import {
   registerDoubaoCatalogRoute,
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
+  registerDoubaoCliRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
   registerDoubaoAccountsRoute,
@@ -147,6 +148,7 @@ export {
   registerDoubaoCatalogRoute,
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
+  registerDoubaoCliRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
   registerDoubaoAccountsRoute,
@@ -163,6 +165,7 @@ export {
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
+  DOUBAO_CLI_PATH,
   DOUBAO_STATS_PATH,
   DOUBAO_IMAGEGEN_PATH,
 } from './doubao-status.ts'
@@ -586,6 +589,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
           onApplied: onSettingsChanged,
         }))
         routes.push(registerDoubaoAuthRoute(routeCtx, { onSignedIn: refreshAfterAccountChange }))
+        routes.push(registerDoubaoCliRoute(routeCtx))
         routes.push(registerDoubaoStatsRoute(routeCtx, {
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => stats.reset(),

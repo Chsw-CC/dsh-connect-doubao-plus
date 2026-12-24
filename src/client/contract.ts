@@ -316,6 +316,48 @@ export interface DoubaoAuthView {
 }
 
 /* ------------------------------------------------------------------ *
+ * Doubao CLI (ACP dependency): install / status / QR-scan login
+ * ------------------------------------------------------------------ */
+
+/** Host route for CLI install, status, and the QR-scan login. */
+export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao-plus/cli'
+
+/** {@link DOUBAO_CLI_PATH} GET payload. No cookie, no token — status only. */
+export interface DoubaoCliStatusView {
+  ok: boolean
+  installed: boolean
+  version: string | null
+  loggedIn: boolean
+  userId: string | null
+  detail: string | null
+}
+
+/** Install progress (the package is 200 MB+, so it runs in the background). */
+export interface DoubaoCliInstallView {
+  ok: boolean
+  state: 'idle' | 'installing' | 'done' | 'error'
+  log: string
+  installed: boolean
+  version: string | null
+  error: string | null
+}
+
+/** QR-scan login state. `qrImageBase64` is a one-time scan token, not a credential. */
+export interface DoubaoCliLoginView {
+  ok: boolean
+  alreadyLoggedIn: boolean
+  qrImageBase64: string | null
+  loggedIn: boolean
+  detail: string | null
+}
+
+/** Combined GET payload from {@link DOUBAO_CLI_PATH}. */
+export interface DoubaoCliView {
+  status: DoubaoCliStatusView
+  install: DoubaoCliInstallView
+}
+
+/* ------------------------------------------------------------------ *
  * Image endpoint (OpenAI-shaped 文生图)
  * ------------------------------------------------------------------ */
 
