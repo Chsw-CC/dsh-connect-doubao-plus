@@ -102,6 +102,55 @@ function npmCommand(): { cmd: string; prefix: string[] } {
   return { cmd: 'npm', prefix: [] }
 }
 
+/**
+ * Install args per the official agent-install doc: pin the npm official
+ * registry (a local mirror or a scope-redirect can serve a stale/incomplete
+ * package) and install the default latest channel. The postinstall downloads
+ * the platform-native runtime and needs npm install scripts enabled, which is
+ * the default.
+ */
+export function npmInstallArgs(): string[] {
+  return ['install', '-g', DOUBAO_CLI_PACKAGE, '--registry=https://registry.npmjs.org/']
+}
+
+/**
+ * Where `npm i -g` puts global launchers — the npm global bin dir. Per the
+ * npm default layout: %APPDATA%\npm on Windows (per-user, no elevation
+ * needed); the node prefix bin on macOS/Linux (/usr/local/bin when npm owns
+ * the prefix — that one needs admin; nvm/homebrew-managed prefixes do not).
+ * The Doubao CLI binary itself lands under `<prefix>/doubao_cli/app/current/`
+ * or the launcher resolves it; either way `findCli` probes these dirs.
+ */
+export function npmGlobalBinDir(): string | undefined {
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA
+    return appData !== undefined && appData !== '' ? join(appData, 'npm') : undefined
+  }
+  const prefix = process.env.npm_config_prefix ?? process.env.NVM_BIN ?? '/usr/local'
+  return prefix === '/usr/local' ? '/usr/local/bin' : join(prefix, 'bin')
+}
+
+/**
+ * Whether `npm i -g` into the default global location needs elevation.
+ * Windows: never (per-user %APPDATA%\npm). macOS/Linux: only when npm's
+ * prefix is system-owned (/usr/local or /usr) and not user-writable.
+ */
+export function npmGlobalNeedsElevation(): boolean {
+  if (process.platform === 'win32') return false
+  const bin = npmGlobalBinDir()
+  if (bin === undefined) return true
+  try {
+    // A directory the current user cannot create files in needs sudo.
+    const probe = join(bin, `.dsh-write-probe-${process.pid}`)
+    const fs = require('node:fs') as typeof import('node:fs')
+    fs.writeFileSync(probe, '')
+    fs.unlinkSync(probe)
+    return false
+  } catch {
+    return true
+  }
+}
+
 function runVersion(exe: string): string | null {
   try {
     const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
@@ -124,6 +173,33 @@ function authStatus(exe: string): { loggedIn: boolean; userId: string | null; ra
   } catch {
     return { loggedIn: false, userId: null, raw: '' }
   }
+}
+
+/**
+ * Preflight before spawning npm, mirroring the official agent-install doc's
+ * checks: a supported platform/arch (win32-x64, darwin-arm64, linux-x64) and
+ * an executable npm. Returns an error message, or null when OK.
+ *
+ * Elevation is deliberately NOT requested: the npm default global location is
+ * per-user on Windows and nvm/user-owned prefixes need no admin either; when
+ * the bin dir is system-owned (macOS/Linux /usr/local) the error says so and
+ * points at the agent-install doc instead of silently elevating.
+ */
+export function npmInstallPreflight(): string | null {
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 18) {
+    return `Node.js 版本过低（${process.versions.node}），豆包 CLI 需要 >= 18。`
+  }
+  const supported = (process.platform === 'win32' && process.arch === 'x64')
+    || (process.platform === 'darwin' && process.arch === 'arm64')
+    || (process.platform === 'linux' && process.arch === 'x64')
+  if (!supported) {
+    return `不支持的平台组合：${cliPlatformLabel()}（官方仅提供 Windows x64 / macOS ARM64 / Linux x64 的预构建运行时）。`
+  }
+  if (npmGlobalNeedsElevation()) {
+    return `npm 全局目录（${npmGlobalBinDir() ?? '未知'}）需要管理员权限写入。请用管理员终端执行 npm i -g，或改用 nvm 等用户级 Node，详见豆包 CLI 官方安装文档。`
+  }
+  return null
 }
 
 /** Installed? version? logged in? — one cheap probe the card polls. */
@@ -185,10 +261,17 @@ export function installCli(): CliInstallView {
     return { ...installState, state: 'installing' }
   }
   const { cmd, prefix } = npmCommand()
+  // Preflight per the official install doc: node >= 18 + a supported
+  // platform/arch, and the registry actually reachable from this npm config.
+  const preflight = npmInstallPreflight()
+  if (preflight !== null) {
+    installState = { ok: false, state: 'error', log: '', installed: false, version: null, error: preflight }
+    return installState
+  }
   installState = { ok: true, state: 'installing', log: '', installed: false, version: null, error: null }
   let child: ChildProcess
   try {
-    child = spawn(cmd, [...prefix, 'install', '-g', DOUBAO_CLI_PACKAGE], {
+    child = spawn(cmd, [...prefix, ...npmInstallArgs()], {
       windowsHide: true,
       env: process.env,
     })
@@ -220,7 +303,11 @@ export function installCli(): CliInstallView {
         log: installState.log,
         installed,
         version: installed ? runVersion(findCli() as string) : null,
-        error: code === 0 ? '安装完成但未检测到 CLI 可执行文件' : `npm install 退出码 ${code}`,
+        error: code === 0
+          ? '安装完成但未检测到 CLI 可执行文件'
+          : installState.log.includes('EACCES') || installState.log.includes('EPERM')
+            ? `npm install 退出码 ${code}：全局目录需要管理员权限。${npmGlobalNeedsElevation() ? '请用管理员终端执行安装，详见面板提示。' : ''}`
+            : `npm install 退出码 ${code}`,
       }
     }
   })

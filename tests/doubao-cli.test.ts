@@ -14,6 +14,10 @@ import {
   cliInstallStatus,
   cliPlatformLabel,
   cliStatus,
+  npmGlobalBinDir,
+  npmGlobalNeedsElevation,
+  npmInstallArgs,
+  npmInstallPreflight,
 } from '../src/doubao-cli.ts'
 
 describe('doubao-cli constants', () => {
@@ -35,6 +39,32 @@ describe('platform adaptation', () => {
     const hint = cliInstallHint()
     expect(hint).toContain(`npm i -g ${DOUBAO_CLI_PACKAGE}`)
     expect(hint).toContain('doubao login')
+  })
+})
+
+describe('npm install preflight (official doc checks)', () => {
+  it('install args pin the official registry and the -g flag', () => {
+    const args = npmInstallArgs()
+    expect(args).toContain('install')
+    expect(args).toContain('-g')
+    expect(args).toContain(DOUBAO_CLI_PACKAGE)
+    expect(args).toContain('--registry=https://registry.npmjs.org/')
+  })
+
+  it('preflight passes on this host when node >= 18 and platform is supported', () => {
+    // The suite runs on the CI matrix (win/ubuntu x64, darwin arm64) — all
+    // supported combos — with node >= 18.
+    expect(npmInstallPreflight()).toBeNull()
+  })
+
+  it('global bin dir resolves and elevation matches writability on Windows', () => {
+    const bin = npmGlobalBinDir()
+    expect(typeof bin).toBe('string')
+    if (process.platform === 'win32') {
+      // npm's default global location is per-user: no elevation.
+      expect(bin).toContain('npm')
+      expect(npmGlobalNeedsElevation()).toBe(false)
+    }
   })
 })
 
