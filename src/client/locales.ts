@@ -243,25 +243,6 @@ export const zh = {
   'about.footer': '基于 Wahwayhale/dsh-connect-doubao 的 Plus 分支，独立维护。',
 
   // ---- desktop bridge switch ----
-  'desktop.title': '真实桌面客户端桥接',
-  'desktop.note': '开启后，对话与生图改由真实豆包工作 / 豆包桌面客户端发出：每轮新建「工作任务」，切到云电脑，按模型与推理强度发送完整上下文，再读取页面回复。用它自己的登录，不读取扫码 Cookie，也不参与账号池。失败时直接报错，不会偷偷改走直连。',
-  'desktop.toggle': '对话走桌面客户端',
-  'desktop.enabled': '已开启',
-  'desktop.disabled': '已关闭',
-  'desktop.on': '已开启：对话与生图由豆包桌面客户端发出。',
-  // Says only what the switch controls. Turning the bridge off does NOT clear a
-  // previously enabled official-page relay, so promising "direct" here would be
-  // wrong on that install.
-  'desktop.off': '已关闭桌面桥接。若之前开过官方页面中继，对话仍会走中继；需要直连请再用 --relay off。',
-  'desktop.unavailable': '未找到豆包工作 / 豆包桌面客户端。请安装客户端，或设置 DSH_DOUBAO_DESKTOP_APP 指向可执行文件。',
-  'desktop.appPath': '客户端：{path}',
-  'desktop.envOff': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=0 正在强制关闭，此开关不会生效。',
-  'desktop.envOn': '宿主环境里的 DSH_DOUBAO_DESKTOP_BRIDGE=1 正在强制开启，此开关不会生效。',
-  'desktop.textOnly': '桌面桥接只接收文本：带图片的会话请先关闭它，再走直连或官方页面。',
-  'desktop.loginHint': '首次使用请运行 dsh-connect-doubao-plus-doctor --desktop-login，在专属窗口完成一次登录。',
-  'desktop.localFiles': '要处理本机文件（Word、PDF、表格等）时，豆包会把云电脑切换到这台电脑，从真实磁盘读取你指定的文件，再在本地完成编辑。这期间它会短暂接管桌面，请不要同时手动操作。',
-  'desktop.localFilesWarn': '这意味着桌面桥接能读写本机文件：只在你信任当前任务时开启，并在任务结束后关闭。',
-  'desktop.failed': '切换失败：{reason}',
   'cli.title': '豆包 CLI（对话传输依赖）',
   'cli.note': '对话默认走本机豆包 CLI 的 ACP 通道（零 Cookie，风控暴露面最低）。首次使用需安装 CLI 并扫码登录一次；CLI 登录与网页 Cookie 相互独立。',
   'cli.version': 'CLI 版本：{version}',
@@ -519,22 +500,6 @@ export const en: Record<DoubaoCardKey, string> = {
   'about.footer': 'The Plus fork of Wahwayhale/dsh-connect-doubao, maintained independently.',
 
   // ---- desktop bridge switch ----
-  'desktop.title': 'Real desktop-client bridge',
-  'desktop.note': 'When on, chat and image generation go through the real Doubao Work / Doubao desktop app: every turn opens a new 工作任务, switches to 云电脑, sends the full context with the model and reasoning effort, then reads the rendered reply. It uses the client’s own sign-in, never reads the QR cookies, and stays out of the account pool. A failure is reported as such instead of silently falling back to direct.',
-  'desktop.toggle': 'Send chat through the desktop client',
-  'desktop.enabled': 'On',
-  'desktop.disabled': 'Off',
-  'desktop.on': 'On: chat and image generation are sent by the Doubao desktop client.',
-  'desktop.off': 'Desktop bridge off. If the official-page relay was enabled earlier, chat still uses it; run --relay off for direct.',
-  'desktop.unavailable': 'No Doubao Work / Doubao desktop app was found. Install it, or point DSH_DOUBAO_DESKTOP_APP at the executable.',
-  'desktop.appPath': 'Client: {path}',
-  'desktop.envOff': 'DSH_DOUBAO_DESKTOP_BRIDGE=0 in the host environment forces this off, so the switch cannot take effect.',
-  'desktop.envOn': 'DSH_DOUBAO_DESKTOP_BRIDGE=1 in the host environment forces this on, so the switch cannot take effect.',
-  'desktop.textOnly': 'The desktop bridge accepts text only: turn it off before sending image attachments, then use direct or the official page.',
-  'desktop.loginHint': 'First run: dsh-connect-doubao-plus-doctor --desktop-login, then sign in once in the dedicated window.',
-  'desktop.localFiles': 'To work on files that live on this machine (Word, PDF, spreadsheets), Doubao switches the cloud computer to this PC, reads the files you named from the real disk and edits them locally. It briefly takes over the desktop, so avoid working in it by hand meanwhile.',
-  'desktop.localFilesWarn': 'That means the bridge can read and write local files: enable it only for a task you trust, and turn it off when the task is done.',
-  'desktop.failed': 'Could not switch: {reason}',
   'cli.title': 'Doubao CLI (chat transport dependency)',
   'cli.note': 'Chat runs over the local Doubao CLI ACP channel by default (zero cookies, lowest risk-control exposure). First use needs the CLI installed and a one-time QR sign-in; the CLI login is independent of the web cookie.',
   'cli.version': 'CLI version: {version}',
