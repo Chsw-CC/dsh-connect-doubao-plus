@@ -80,10 +80,10 @@ export const zh = {
   'models.levelUnverified': '客户端菜单声明，尚未在真实请求中验证',
   'models.rateNote': '倍率来自豆包客户端菜单，仅作展示；本插件不参与计费，也无法核对实际扣费',
 
-  'tools.title': '工作区工具调用',
-  'tools.toggle': '让豆包驱动本地工具（读写文件、执行命令）',
-  'tools.note': '豆包接口忽略 OpenAI tools；插件把本次 DSH 工具列表写进提示词，只接受列表内且参数符合常用 schema 的调用。实际读写仍由 DSH 在当前工作区按会话权限执行。默认开启。「工作任务」模型的本地通道暂不支持此方式，请用「对话」模式模型做文件操作。',
-  'tools.warning': '开启后，当前 DSH 请求已声明且会话获准的工具可由豆包调用。先核对 DSH 当前工作区和工具权限；本插件不会绕过宿主授权。',
+  'tools.title': 'DSH 工具桥接',
+  'tools.toggle': '把 DSH 声明的工具暴露给豆包（由 DSH 执行）',
+  'tools.note': '对话走豆包 CLI 的 ACP 通道时，CLI 自带的本地工具（读写文件、执行命令）始终可用，不受此开关影响。此开关控制的是另一件事：把当前 DSH 请求声明的工具（含 MCP 工具）写入提示词契约，豆包按约定格式返回调用、由 DSH 执行。关闭后豆包只能使用 CLI 自带工具，DSH 工具不可达。',
+  'tools.warning': '开启后，豆包可调用当前 DSH 请求声明且会话获准的工具（实际执行在 DSH 侧，不绕过宿主授权）；CLI 自带的本地工具与其并行，互不影响。',
   'tools.enabled': '已开启',
   'tools.disabled': '已关闭',
 
@@ -316,10 +316,10 @@ export const en: Record<DoubaoCardKey, string> = {
   'models.levelUnverified': 'Declared by the client menu, not yet verified on a request',
   'models.rateNote': 'Multipliers come from the Doubao client menu and are display-only; this plugin does not bill and cannot verify the actual charge',
 
-  'tools.title': 'Workspace tool calling',
-  'tools.toggle': 'Let Doubao drive local tools (read/write files, run commands)',
-  'tools.note': 'Doubao ignores the OpenAI tools field. This plugin places only the current DSH request tool list in the prompt, then accepts calls only for listed names with matching common argument-schema constraints. DSH still performs the operation in the current workspace under its session permissions; this plugin does not edit files itself. Enabled by default. Doubao work-task models cannot use this DSH tool loop; choose a chat-mode model for file work.',
-  'tools.warning': 'When on, Doubao can call tools declared for this DSH request. Check the current workspace and session permissions first; this plugin does not bypass Harness authorization.',
+  'tools.title': 'DSH tool bridge',
+  'tools.toggle': 'Expose DSH-declared tools to Doubao (executed by DSH)',
+  'tools.note': 'Chat rides the Doubao CLI ACP channel, where the CLI\'s built-in local tools (file read/write, commands) are always available and unaffected by this switch. This switch governs something else: the tools declared by the current DSH request (including MCP tools) are written into a prompt contract; Doubao answers in the agreed format and DSH executes. Off = Doubao is limited to the CLI\'s built-in tools; DSH tools become unreachable.',
+  'tools.warning': 'When on, Doubao can call tools declared for this DSH request and approved by the session (executed on the DSH side, never bypassing host authorization); the CLI\'s built-in local tools run in parallel, unaffected.',
   'tools.enabled': 'On',
   'tools.disabled': 'Off',
 
