@@ -27,7 +27,6 @@ import {
   registerDoubaoCliRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
-  registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
   registerDoubaoAboutImageRoute,
@@ -144,12 +143,10 @@ export {
   registerDoubaoCliRoute,
   registerDoubaoStatsRoute,
   registerDoubaoCheckinRoute,
-  registerDoubaoAccountsRoute,
   registerDoubaoActivityRoute,
   registerDoubaoImagegenRoute,
   registerDoubaoAboutImageRoute,
   DOUBAO_QUOTA_PATH,
-  DOUBAO_ACCOUNTS_PATH,
   DOUBAO_ACTIVITY_PATH,
   DOUBAO_QQ_GROUP_IMAGE_PATH,
   DOUBAO_QQ_GROUP_NUMBER,
@@ -584,14 +581,6 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
         routes.push(registerDoubaoStatsRoute(routeCtx, {
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => stats.reset(),
-        }))
-        routes.push(registerDoubaoAccountsRoute(routeCtx, {
-          onChanged: () => {
-            invalidateCheckinCache()
-            invalidateQuotaCache()
-            invalidateDiscovery()
-            refreshAfterAccountChange()
-          },
         }))
         routes.push(registerDoubaoActivityRoute(routeCtx))
         routes.push(registerDoubaoAboutImageRoute(routeCtx))

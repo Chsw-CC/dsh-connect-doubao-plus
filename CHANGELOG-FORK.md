@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.12.0 — 2026-12-24
+
+- **移除账号池（多账号网页 Cookie 管理）**：对话已是 ACP-only（单 CLI 账号），账号池作为网页 Cookie 多账号管理既冗余又带风控暴露。删除设置卡「账号与账号池」区块、composer 账号筹码（`DoubaoComposerAccountChip`）、`/plugins/dsh-connect-doubao-plus/accounts` 路由注册、客户端账号契约类型与 `accounts.*` 中英文案；删除 `client-accounts-add.test.ts` 并更新卡片/速率控制测试。后端 `doubao-accounts.ts` 保留为单账号解析（额度/签到/鉴权仍需要），但不再有面向用户的池管理入口。
+- **非 CLI 功能加风控风险提示**：额度、签到、生图这些经网页 Cookie / HTTP 通道（非豆包 CLI 的零 Cookie ACP 通道）的功能，在面板对应区块顶部标注 `⚠ 风控暴露` 提示（`risk.webPathWarn`），说明频繁或异常调用可能触发豆包风控验证（710022004），并注明对话本身走 CLI ACP 不受影响。
+- **豆包 CLI 区块加装退出与复制报错按钮**：新增「退出登录」按钮（`doubao logout`，停止 CLI 运行中的任务并清理待扫码登录）；新增「复制报错」按钮，把当前错误/详情一键复制到剪贴板，便于粘贴到问题反馈。后端 `POST /cli {"action":"logout"}` → `cliLogout()`。
+- 删除随账号池移除的测试；全量套件 86 文件 / 772 测试通过，`npm run check`（服务端+客户端 typecheck / build / test / locale 205 键）全绿。
+
 ## 1.11.0 — 2026-12-24
 
 - **面板清理，豆包 CLI 优先**：设置卡以「豆包 CLI」区块领衔（安装 + 扫码登录），对话传输已是 ACP-only，面板不再堆叠冗余入口。
