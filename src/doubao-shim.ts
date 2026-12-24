@@ -2143,8 +2143,8 @@ function createTurnStopper(): {
       // a disconnected client leaves the official page uploading for minutes.
       const { signal, onActivity, clientGone, abortUpstream } = createRequestLifecycle(res)
       const turnImages = imageModel ? [] : lastUserImages(parsed.messages)
-      if (managedEgress() && turnImages.length > 0) {
-        writeOpenAIError(res, 400, 'attachments_not_supported', 'ACP / 网关模式暂不支持图片附件输入；设 DSH_DOUBAO_UPSTREAM=direct 可回到直连模式发送图片。')
+      if (transportMode() === 'gateway' && turnImages.length > 0) {
+        writeOpenAIError(res, 400, 'attachments_not_supported', '网关模式暂不支持图片附件输入；设 DSH_DOUBAO_UPSTREAM=direct 可回到直连模式发送图片。')
         return
       }
       if (desktopBridge && turnImages.length > 0) {
@@ -2190,6 +2190,9 @@ function createTurnStopper(): {
         ...projectOption(),
         ...(options.resolveCredentials !== undefined ? { credentials } : {}),
         ...attachments.length === 0 ? {} : { images: attachments },
+        // ACP/CLI reads images from the local workspace instead of an uploaded
+        // resource uri; pass raw bytes so acpStreamChat can stage them.
+        ...(transportMode() === 'acp' && turnImages.length > 0 ? { inboundImages: turnImages } : {}),
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
         signal,

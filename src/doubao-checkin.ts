@@ -114,7 +114,7 @@ export const CHECKIN_FIRST_TICK_MS = 45 * 1000
  * The empty `device_id` / `region` / `sys_region` are part of the shape, not an
  * omission: filling them in with the desktop ids made the panel answer `code: 2`.
  */
-const CAMPAIGN_PARAMS: Readonly<Record<string, string>> = {
+export const CAMPAIGN_PARAMS: Readonly<Record<string, string>> = {
   version_code: '20800',
   language: 'zh',
   device_platform: 'web',

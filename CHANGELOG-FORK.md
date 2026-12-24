@@ -2,6 +2,12 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.15.1 — 2026-12-24
+
+- **修复 v1.15.0 发版 CI 失败**：`tidyCliSessions` 在注入 fake runner 时仍调用 `findCliOrThrow()`，导致没有安装豆包 CLI 的 GitHub Actions runner 上测试失败。注入 runner 时跳过真实 CLI 探测。
+- **打通 ACP/CLI 模式图片输入**：ACP `session/prompt` 明确拒绝 `{type:'image'}` 内容块、`resource_link` 要求客户端 `fs/read_text_file` 支持；改为把入站图片写入 CLI 工作区的 `.dsh-doubao-inbound/` 临时目录，在 prompt 中给出文件路径让 CLI 自带 Read 工具读取（实测识别 1×1 红 PNG 并回答「红色（半透明）」）。shim 去掉 ACP 图片的硬拒绝（网关模式保持拒绝），回合完成后清理临时文件且对并发回合安全。新增 `stageAcpImages` 单测。
+- **CLI 驱动账户总览（`doctor --cli-daily [--claim]`）**：`src/doubao-cli-info.ts` 通过 CLI 原生 `doubao model list --json` 获取模型目录（21 个模型与推理强度）、`/alice/commerce/sale/subscription/overview/` 读取账户可用积分（实机 2579，仅需登录 Cookie 无需页面签名）、并读取/可选领取当日签到（幂等）。凭证沿用密封网页会话 → 网关身份回退。新增 `parseCliModelList` 单测。
+
 ## 1.15.0 — 2026-12-24
 
 - **CLI 会话治理（`--cli-tidy`）**：豆包 CLI 不支持隐藏/归档会话，但支持重命名与删除，且 `--list --json` 会报告每个会话的 `cwd`——插件 ACP 回合固定使用一个工作目录，因此插件产生的会话可以精确识别。新增 `src/doubao-cli-tidy.ts` 与 doctor 入口 `--cli-tidy`：把工作区内未加前缀的会话统一重命名为 `dsh-connect-doubao-plus · <原标题>`（幂等，已加前缀的跳过），豆包端可按前缀识别/分组/批量管理；`--cli-tidy-delete-days <N>` 可选删除超过 N 天的插件会话；`--dry-run` 只报告不动手。逐会话收集错误，单个失败不中断。

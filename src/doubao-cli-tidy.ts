@@ -144,7 +144,10 @@ export function planTidy(rawList: string, options: TidyOptions, now = Date.now()
  * is recorded and the rest continue.
  */
 export function tidyCliSessions(options: TidyOptions): TidySummary {
-  const exe = options.exe ?? findCliOrThrow()
+  // When a runner is injected (tests / CI without Doubao CLI installed), the
+  // executable path is only an opaque first argument to that runner — do not
+  // require a real CLI on the host.
+  const exe = options.exe ?? (options.run !== undefined ? 'doubao' : findCliOrThrow())
   const runner = options.run ?? defaultRunner
   const summary: TidySummary = { matched: 0, renamed: [], deleted: [], skipped: 0, errors: [] }
   const listed = runCli(exe, runner, ['--list', '--json', '--all'])

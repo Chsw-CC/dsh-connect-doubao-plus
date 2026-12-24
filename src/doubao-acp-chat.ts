@@ -22,7 +22,8 @@
  * @module dsh-connect-doubao-plus/acp-chat
  */
 import { randomUUID } from 'node:crypto'
-import { isAbsolute } from 'node:path'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { AcpClient, AcpError, type AcpErrorCode } from './doubao-acp.ts'
 import type { DoubaoChatResult, DoubaoUpstreamError, StreamCallbacks } from './doubao-upstream.ts'
 import type { ChatRequestOptions } from './doubao-upstream.ts'
@@ -320,6 +321,46 @@ function toUpstreamError(error: unknown, ErrorCtor: AcpErrorCtor): DoubaoUpstrea
 }
 
 /**
+ * Stage inbound images inside the CLI's workspace so its own Read tool can
+ * inspect them. ACP `session/prompt` rejects `{type:'image'}` blocks
+ * (`Unsupported prompt content: image`) and `resource_link` requires client
+ * `fs/read_text_file` support; writing the bytes to a local file and naming
+ * the path in the prompt is the one path verified live with the CLI (it read a
+ * 1x1 PNG and reported the exact RGBA colour).
+ *
+ * Returns the cleanup function and the path-hint lines to append to the prompt.
+ */
+export function stageAcpImages(
+  images: readonly { bytes: Uint8Array; format: string }[],
+  cwd: string,
+): { hint: string; cleanup: () => void } {
+  if (images.length === 0) return { hint: '', cleanup: () => {} }
+  const dir = join(cwd, '.dsh-doubao-inbound')
+  mkdirSync(dir, { recursive: true })
+  const paths: string[] = []
+  const extOf = (format: string): string => {
+    const clean = format.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
+    return clean === '' ? 'png' : clean
+  }
+  for (const image of images) {
+    const file = join(dir, `${randomUUID()}.${extOf(image.format)}`)
+    writeFileSync(file, image.bytes)
+    paths.push(file)
+  }
+  const hint = '\n\n[用户附带了以下图片，请先用 Read 工具逐一读取并分析，再回答：'
+    + paths.map((p) => `\n- ${p}`).join('') + ']'
+  return {
+    hint,
+    cleanup: () => {
+      for (const p of paths) {
+        try { rmSync(p, { force: true }) } catch { /* best effort */ }
+      }
+      try { rmSync(dir, { force: true }) } catch { /* only removes empty dir; concurrent turns keep theirs */ }
+    },
+  }
+}
+
+/**
  * One ACP chat turn, translated into the DoubaoChatResult / StreamCallbacks
  * contract the shim consumes. Mirrors `gatewayStreamChat`'s signature so the
  * shim can pick a transport per turn.
@@ -456,9 +497,11 @@ export async function acpStreamChat(
         throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
       }
 
+      const staged = stageAcpImages(options.inboundImages ?? [], cwd)
+      const turnPrompt = prompt + staged.hint
       let completed = false
       try {
-        const promptResult = await client.prompt(sid, prompt, ACP_TURN_HARD_MS)
+        const promptResult = await client.prompt(sid, turnPrompt, ACP_TURN_HARD_MS)
         const stopReason = promptResult.stopReason
         // CodeRabbit: ACP v1 returns a normal prompt response with stopReason
         // 'cancelled' when the turn was cancelled — not an RPC error. Treat it as
@@ -492,6 +535,7 @@ export async function acpStreamChat(
         }
         offUpdate()
         offActivity()
+        staged.cleanup()
         if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
         if (options.signal !== undefined) {
           try { options.signal.removeEventListener('abort', abort) } catch { /* ignore */ }

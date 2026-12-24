@@ -51,6 +51,7 @@ import {
 } from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
 import { tidyCliSessions } from './doubao-cli-tidy.ts'
+import { formatCliDailyReport } from './doubao-cli-info.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
 import { projectIdOf, projectNameOf } from './doubao-config.ts'
@@ -532,6 +533,18 @@ async function runCli(): Promise<void> {
       process.exitCode = 1
     }
     closeDesktopBridgePage()
+    return
+  }
+  if (process.argv.includes('--cli-daily')) {
+    // CLI-driven account overview: `doubao model list --json` for the model
+    // catalog, the subscription overview for remaining credits, and the
+    // official-page check-in state (with --claim to ensure today's grant).
+    try {
+      process.stdout.write(await formatCliDailyReport(process.argv.includes('--claim')))
+    } catch (error: unknown) {
+      process.stderr.write(`CLI 账户信息读取失败：${(error as Error).message}\n`)
+      process.exitCode = 1
+    }
     return
   }
   if (process.argv.includes('--cli-tidy')) {

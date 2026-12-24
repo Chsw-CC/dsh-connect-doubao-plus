@@ -442,6 +442,13 @@ export interface ChatRequestOptions {
    */
   images?: DoubaoImageAttachment[]
   /**
+   * Raw inbound images for ACP/CLI mode, where the official page upload does
+   * not exist. acpStreamChat writes them into the CLI's workspace and asks the
+   * CLI's own Read tool to inspect them (verified: Read handles PNG/JPEG and
+   * reports exact pixel content).
+   */
+  inboundImages?: readonly InboundImage[]
+  /**
    * Send the request as a 「工作任务 · 本地电脑」 instead of a plain chat.
    *
    * DEFAULT IS OFF, and it turns on two ways: selecting a 「工作任务」 model
@@ -662,6 +669,8 @@ export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}
 }
 
 /** One already-uploaded image, ready to be referenced by a request block. */
+import type { InboundImage } from './doubao-image-input.ts'
+
 export interface DoubaoImageAttachment {
   /** Resource id: `<bucket-or-service>/<object>.png`, exactly as the upload produced. */
   uri: string
