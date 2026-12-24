@@ -2,6 +2,11 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.16.3 — 2026-12-25
+
+- **网关建会话直接收入 `dsh-connect-doubao-plus` 项目，CLI 续接保持整洁**：会话与项目的绑定只能发生在创建时（事后 move 会被服务端以 712017004 拒绝）。新增 `gateway/doubao_gw/project.py`：按 `DSH_DOUBAO_PROJECT_ID` / `DSH_DOUBAO_PROJECT_NAME`（默认 `dsh-connect-doubao-plus`）通过 IM 命令 4605 查项目、缺失时用 4600 创建并缓存 id；`protocol.build_chat_body` 按插件已验证的字段在 `option.conversation_init_option.project_id`、`ext.conversation_init_option`、`ext.general_task_param`（含 `project_id` / `project_version` / `task_input_json.project_context`）同时写入，网关日志打印 `[project] binding new session to ...`。
+- **实机验证**：网新建会话 `38461849993370882` 后，「dsh-connect-doubao-plus」项目会话数 26 → 27，CLI `--resume 38461849993370882 -p ...`（不声明模型）准确召回项目口令且项目会话数保持 27（续接未另建会话）。配合已实现的 `conversation_id` 回传与 handoff 映射，整条链路为「网关建会话（出生即在项目内）→ CLI 接管续聊」，豆包端不再散落插件会话。
+
 ## 1.16.2 — 2026-12-25
 
 - **纠正 1M 上下文声明（客户端实测）**：通过豆包客户端用量快捷功能核对，网关此前创建的测试会话实际为 **256K / 300K 上下文**，未成功使用 1M。根因：`memory_profile_key: "1m"` 来自模型名正则推断（在线菜单快照中 `context_length_config` 出现 0 次，从未抓包验证），且与 `model_extra_params.input_token_limit: "256k"` 并存；去掉 `input_token_limit` 的对照会话客户端显示 256K，进一步说明仅改请求字段无法切档。

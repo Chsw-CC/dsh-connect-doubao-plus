@@ -33,6 +33,7 @@ from .protocol import (
     flatten_messages, query_url,
 )
 from .transport import DoubaoTransport, TransportError
+from . import project as project_mod
 from .acp import AcpError, AcpClient, cli_version, find_cli
 from .acp_chat import AcpChatSession, build_full_prompt, stream_acp_parts, work_dir_of
 from .usage import UsageLog
@@ -231,13 +232,15 @@ class GatewayState:
         return (up["connect_timeout_ms"] / 1000.0, up["first_event_timeout_ms"] / 1000.0)
 
     def open_main(self, account: Account, preset: DoubaoModelPreset, prompt: str, effort, deep_think,
-                  attachments: list | None = None, skill: str | None = None) -> tuple[PeekStream, MainStreamDecoder]:
+                  attachments: list | None = None, skill: str | None = None,
+                  project_id: str = '', project_name: str = '') -> tuple[PeekStream, MainStreamDecoder]:
         cfg = self.config
         ident = account.identity()
         url = query_url(cfg["upstream"]["base_url"].rstrip("/") + cfg["upstream"]["chat_path"], ident, cfg)
         headers = build_headers(ident, cfg, content_type="application/json")
         body_obj = build_chat_body(preset, prompt, ident, cfg, effort=effort, deep_think=deep_think,
-                                   attachments=attachments, skill=skill)
+                                   attachments=attachments, skill=skill,
+                                   project_id=project_id, project_name=project_name)
         body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         connect_t, read_t = self._request_timeouts()
         try:
@@ -339,7 +342,8 @@ class GatewayState:
 
     # ------------------------------ merging --------------------------------
     def start_upstream(self, account: Account, preset: DoubaoModelPreset, prompt: str, effort, deep_think,
-                       attachments: list | None = None, skill: str | None = None):
+                       attachments: list | None = None, skill: str | None = None,
+                       project_id: str = '', project_name: str = ''):
         """Open main, or fall back to legacy according to the fallback discipline.
 
         Returns (peek_stream, decoder, used_mode, fallback_reason).
@@ -347,7 +351,7 @@ class GatewayState:
         has_att = bool(attachments)
         fallback_mode = self.config["upstream"].get("fallback_mode", "auto")
         try:
-            ps, dec = self.open_main(account, preset, prompt, effort, deep_think, attachments=attachments, skill=skill)
+            ps, dec = self.open_main(account, preset, prompt, effort, deep_think, attachments=attachments, skill=skill, project_id=project_id, project_name=project_name)
             return ps, dec, "main", None
         except UpstreamFailure as main_fail:
             eligible = fallback_eligible(
@@ -832,7 +836,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     except AccountPoolError as exc:
                         raise RequestError(str(exc), exc.status, exc.code, None, retry_after=exc.retry_after)
                     try:
-                        ps, dec, used_mode, fb_reason = st.start_upstream(account, preset, prompt, effort_level, deep_think, attachments=None, skill=skill)
+                        resolved_project = project_mod.resolve_project(st.identity, st.config)
+                        log(f"[project] binding new session to {resolved_project[1]} ({resolved_project[0]})" if resolved_project else "[project] no project binding")
+                        ps, dec, used_mode, fb_reason = st.start_upstream(
+                            account, preset, prompt, effort_level, deep_think, attachments=None, skill=skill,
+                            project_id=(resolved_project[0] if resolved_project else ""),
+                            project_name=(resolved_project[1] if resolved_project else ""),
+                        )
                         fallback_used = used_mode if used_mode == "legacy" else None
                         break
                     except UpstreamFailure as fail:

@@ -211,7 +211,8 @@ def _wire_model_extra_params(preset, effort: int) -> dict:
 
 def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
                     effort=None, deep_think: bool | None = None,
-                    attachments: list | None = None, skill: str | None = None) -> dict:
+                    attachments: list | None = None, skill: str | None = None,
+                    project_id: str = "", project_name: str = "") -> dict:
     """Main endpoint body: option.model_config / conversation_init_ext / aggregate_params all carry the model."""
     level = preset.pick_effort(effort, cfg["routing"].get("reasoning_default"))
     if deep_think is None:
@@ -222,6 +223,22 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
     local_message_id = uid()
     local_conversation_id = "local_" + uid()
     task = build_task_param(local_message_id, prompt, identity, cfg) if work else {"server_do_compare": True}
+    # Bind a new session to its Doubao project AT CREATION: the server rejects
+    # post-hoc move_conversation with 712017004. Fields transcribed from the
+    # plugin's verified doubao-upstream.ts buildChatBody().
+    if project_id:
+        task["project_id"] = project_id
+        task["project_version"] = "0"
+        task["task_input_json"] = json.dumps({
+            "text": prompt, "files": [], "skills": [],
+            "agents_md": {"files": [], "state": 2},
+            "project_context": {
+                "project_id": project_id,
+                "project_name": project_name,
+                "projectUserRole": "owner",
+                "folders": [],
+            },
+        }, ensure_ascii=False)
     ndt = _need_deep_think(preset, deep_think)
     model_extra = _wire_model_extra_params(preset, level)
     block = {
@@ -246,7 +263,10 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
         "general_task_param": json.dumps(task, ensure_ascii=False),
         "collection_id": "",
         "is_finish": "1",
-        "conversation_init_option": json.dumps({"need_ack_conversation": True}),
+        "conversation_init_option": json.dumps({
+            "need_ack_conversation": True,
+            **({"project_id": project_id} if project_id else {}),
+        }),
         "commerce_credit_config_enable": "0",
     }
     if skill:
@@ -278,7 +298,10 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
             "unique_key": uid(),
             "start_seq": 0,
             "need_create_conversation": True,
-            "conversation_init_option": {"need_ack_conversation": True},
+            "conversation_init_option": {
+                "need_ack_conversation": True,
+                **({"project_id": project_id} if project_id else {}),
+            },
             **({"conversation_mode": 2} if work else {}),
             "conversation_init_ext": {"model_item_key": preset.model_item_key, "reasoning_effort": str(level), "mode_id": mode_id},
             "regen_query_id": [],
