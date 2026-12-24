@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.11.0 — 2026-12-24
+
+- **面板清理，豆包 CLI 优先**：设置卡以「豆包 CLI」区块领衔（安装 + 扫码登录），对话传输已是 ACP-only，面板不再堆叠冗余入口。
+- **移除桌面客户端桥接（冗余传输）**：对话已只走豆包 CLI 的 ACP 通道，桌面桥接作为另一条对话传输路径已冗余。删除设置卡的桌面桥接区块、`/plugins/dsh-connect-doubao-plus/desktop` 路由、客户端 `DoubaoDesktopSection` 组件、相关契约类型与中英文案；后端 `doubao-desktop.ts` 保留为直连逃生口（`DSH_DOUBAO_UPSTREAM=direct` + 桌面桥接）使用。
+- **移除浏览器扫码登录入口（被 CLI 登录取代）**：设置卡不再显示网页会话区块与「重新登录」按钮——登录由「豆包 CLI」区块的扫码完成。网页会话状态仍静默读取用于额度状态分类；账号池的「扫码登录新账号」不受影响。
+- 删除随功能移除的测试（`tests/desktop-switch.test.ts`、about-section 的桌面桥接用例），并更新卡片状态测试；全量套件 87 文件 / 775 测试通过，`npm run check`（服务端+客户端 typecheck / build / test / locale 235 键）全绿。
+
 ## 1.10.0 — 2026-12-24
 
 - **对话传输改为 ACP-only**：`transportMode()` 默认（且唯一的产品路径）为 `acp`——对话始终走本机豆包 CLI 的 ACP 通道，不再默认回退到带 Cookie 的网关/直连。CLI 缺失时给出明确的「请安装 CLI」错误（由面板的安装按钮解决），而不是静默切换。`DSH_DOUBAO_UPSTREAM` / `DSH_DOUBAO_TRANSPORT` / `DSH_DOUBAO_GATEWAY=0` 仍可作为测试与应急回滚的显式逃生口；生图 / 额度 / 签到 / 账号池继续由 `gateway/` 伴随网关提供（CLI 不实现这些）。

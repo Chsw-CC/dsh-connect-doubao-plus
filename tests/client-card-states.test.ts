@@ -257,8 +257,6 @@ describe('DoubaoQuotaCard honest loading/error presentation', () => {
     const whilePending = renderCard(t).texts.join(' | ')
     expect(whilePending).toContain('正在读取豆包额度')
     expect(whilePending).not.toContain('无法解密')
-    expect(whilePending).toContain('已登录')
-    expect(whilePending).toContain('30 天后到期')
     expect(whilePending).toContain('活跃会话 1')
 
     // Now quota fails with HTTP 500: must still NOT lie about DPAPI decryption!
@@ -271,7 +269,7 @@ describe('DoubaoQuotaCard honest loading/error presentation', () => {
     expect(afterError).toContain('连接豆包失败')
   })
 
-  it('keeps existing quota visible if a later refresh fails and keeps relogin enabled when GET /auth errors', async () => {
+  it('keeps existing quota visible if a later refresh fails even when GET /auth errors', async () => {
     let quotaCalls = 0
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const url = String(input)
@@ -322,8 +320,6 @@ describe('DoubaoQuotaCard honest loading/error presentation', () => {
 
     const initial = renderCard(t)
     expect(initial.texts.join(' | ')).toContain('标准套餐')
-    const reloginBtn = initial.elements.find((el) => el.type === 'button' && String(el.props.children) === '重新登录')
-    expect(reloginBtn?.props.disabled).toBe(false)
 
     const refreshBtn = initial.elements.find((el) => el.type === 'button' && String(el.props.children) === '刷新额度')
     expect(refreshBtn).toBeDefined()

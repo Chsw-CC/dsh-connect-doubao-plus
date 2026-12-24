@@ -63,7 +63,6 @@ const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
-import { DoubaoDesktopSection } from './DoubaoDesktopSection.tsx'
 import { DoubaoCliSection } from './DoubaoCliSection.tsx'
 import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
 import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
@@ -792,69 +791,25 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    * honest source for "signed in / expires in N days".
    */
   const [auth, setAuth] = useState<DoubaoAuthView | undefined>(undefined)
-  const [authLoading, setAuthLoading] = useState(true)
-  const [authBusy, setAuthBusy] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
 
+  // The web session is read only to classify the quota state below. Sign-in is
+  // owned by the Doubao CLI section now (ACP-only chat), so there is no
+  // browser-login action in this card any more.
   const loadAuth = useCallback(async (): Promise<void> => {
     try {
       const response = await fetch(DOUBAO_AUTH_PATH, {
         method: 'GET',
         headers: { accept: 'application/json' },
       })
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      if (!response.ok) return
       setAuth(await response.json() as DoubaoAuthView)
-      setAuthError(null)
-    } catch (error: unknown) {
-      setAuthError((error as Error)?.message ?? 'unknown error')
-    } finally {
-      setAuthLoading(false)
+    } catch {
+      // A missing/unreadable session leaves auth undefined; the quota
+      // classifier degrades gracefully without it.
     }
   }, [])
 
   useEffect(() => { void loadAuth() }, [loadAuth])
-
-  const postAuth = useCallback(async (): Promise<DoubaoAuthView> => {
-    const response = await fetch(DOUBAO_AUTH_PATH, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
-      // The route accepts exactly this one body; anything else is a 400.
-      body: JSON.stringify({ action: 'login' }),
-    })
-    const detail = await response.json().catch(
-      () => ({ error: `HTTP ${String(response.status)}` }),
-    ) as DoubaoAuthView & { error?: unknown }
-    if (!response.ok || detail.ok !== true) {
-      throw new Error(String(detail.error ?? `HTTP ${String(response.status)}`))
-    }
-    setAuth(detail)
-    return detail
-  }, [])
-
-  /**
-   * Start a fresh browser sign-in.
-   *
-   * The route holds this request open for the whole scan, so the button has to
-   * survive a multi-minute wait — `authBusy` is what keeps the user from firing
-   * three overlapping browser windows.
-   */
-  const relogin = useCallback(async (): Promise<void> => {
-    setAuthError(null)
-    setAuthBusy(true)
-    try {
-      const view = await postAuth()
-      if (!view.signedIn) {
-        setAuthError(t('auth.loginFailed', { reason: view.detail ?? 'unknown error' }))
-      } else {
-        setAccountsRevision((value) => value + 1)
-        void onRefresh()
-      }
-    } catch (error: unknown) {
-      setAuthError(t('auth.loginFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
-    } finally {
-      setAuthBusy(false)
-    }
-  }, [postAuth, onRefresh, t])
 
   // ---- render -----------------------------------------------------------
   const state: DoubaoAccountState = classifyQuotaView(quota, {
@@ -931,6 +886,9 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
       <div role="tabpanel" id="dbq-panel-overview" aria-labelledby="dbq-tab-overview"
         className="dbq-overview" hidden={tab !== 'overview'}>
+      {/* ---- Doubao CLI (ACP dependency) — leads the panel ---- */}
+      <DoubaoCliSection t={t} />
+
       {/* ---- quota ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
@@ -1097,39 +1055,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         )}
       </div>
 
-      {/* ---- session --------------------------------------------- */}
-      <div className="dbq-section">
-        <div className="dbq-section-title">
-          <span>{t('auth.title')}</span>
-          <span className="dbq-count">
-            {auth === undefined
-              ? '—'
-              : auth.signedIn ? t('auth.signedIn') : t('auth.signedOut')}
-          </span>
-        </div>
-        {auth?.signedIn === true && (
-          <div className="dbq-note">
-            {auth.expiresAt === null
-              ? t('auth.expiryUnknown')
-              : t('auth.expires', { days: auth.daysLeft ?? 0 })}
-          </div>
-        )}
-        {auth?.signedIn === false && auth.detail !== null && (
-          <div className="dbq-note dbq-warn">{auth.detail}</div>
-        )}
-        <div className="dbq-actions">
-          <button
-            type="button"
-            className="dbq-btn dbq-primary"
-            onClick={() => void relogin()}
-            disabled={!canWrite || authBusy || authLoading}
-          >
-            {authBusy ? t('auth.relogining') : t('auth.relogin')}
-          </button>
-        </div>
-        {authError !== null && <span className="dbq-error">{authError}</span>}
-      </div>
-
       <DoubaoAccountsSection
         t={t}
         canWrite={canWrite}
@@ -1293,20 +1218,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
       </div>
-
-      {/*
-        The Doubao CLI is the ACP chat transport's dependency: install it and
-        sign it in here. It sits above the desktop bridge because the chat path
-        is ACP-only now — this section is what makes chat work at all.
-      */}
-      <DoubaoCliSection t={t} />
-
-      {/*
-        The desktop bridge sits after the tool switch because it REPLACES the
-        transport everything above describes — a reader who turns it on should
-        have already seen what the plugin does on its own channel.
-      */}
-      <DoubaoDesktopSection t={t} />
 
       <DoubaoImagegenSection t={t} />
       </div>
