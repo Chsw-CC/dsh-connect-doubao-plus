@@ -60,25 +60,66 @@ export class AcpError extends Error {
   }
 }
 
-/** Locate the official Doubao CLI executable across platforms. */
+/**
+ * Locate the official Doubao CLI executable across platforms.
+ *
+ * The CLI can be installed two ways, so both are probed:
+ *   1. The runtime downloader (the npm package's postinstall) drops the binary
+ *      under a per-platform app-support / data dir (`doubao_cli/app/current/`).
+ *   2. `npm i -g @bytedance/doubao-cli` also links a `doubao` launcher into the
+ *      npm global bin, which is normally on PATH.
+ *
+ * Order: explicit override → `DOUBAO_CLI_PATH` → the runtime download dir →
+ * npm global bin → a PATH scan. The first existing match wins.
+ *
+ * NOTE: the runtime download dir is the verified layout on Windows; the macOS /
+ * Linux paths follow the same `doubao_cli/app/current` convention and the npm
+ * global bin / PATH fallbacks cover the `npm i -g` install on every platform.
+ * (The upstream CLI ships build packages for Windows x64, Linux x64 and Apple
+ * Silicon Mac only — Intel Mac and Linux arm64 have no prebuilt runtime.)
+ */
 export function findCli(explicit?: string): string | undefined {
   const candidates: string[] = []
   if (explicit !== undefined && explicit !== '') candidates.push(explicit)
   const env = (process.env.DOUBAO_CLI_PATH ?? '').trim()
   if (env !== '') candidates.push(env)
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? ''
   if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA
     if (local !== undefined && local !== '') candidates.push(join(local, 'doubao_cli', 'app', 'current', 'doubao.exe'))
+    // npm global bin (%APPDATA%\npm) and the node prefix.
+    const appData = process.env.APPDATA
+    if (appData !== undefined && appData !== '') candidates.push(join(appData, 'npm', 'doubao.cmd'), join(appData, 'npm', 'doubao.exe'))
+    candidates.push(...pathScanCandidates(['doubao.exe', 'doubao']))
   } else if (process.platform === 'darwin') {
-    candidates.push(join(process.env.HOME ?? '', 'Library', 'Application Support', 'doubao_cli', 'app', 'current', 'doubao'))
+    candidates.push(join(home, 'Library', 'Application Support', 'doubao_cli', 'app', 'current', 'doubao'))
+    candidates.push(join(home, '.npm-global', 'bin', 'doubao'), '/usr/local/bin/doubao', '/opt/homebrew/bin/doubao')
+    candidates.push(...pathScanCandidates(['doubao']))
   } else {
-    const data = process.env.XDG_DATA_HOME ?? join(process.env.HOME ?? '', '.local', 'share')
+    const data = process.env.XDG_DATA_HOME ?? join(home, '.local', 'share')
     candidates.push(join(data, 'doubao_cli', 'app', 'current', 'doubao'))
+    candidates.push(join(home, '.npm-global', 'bin', 'doubao'), '/usr/local/bin/doubao', join(home, '.local', 'bin', 'doubao'))
+    candidates.push(...pathScanCandidates(['doubao']))
   }
   for (const path of candidates) {
     if (path !== '' && existsSync(path)) return path
   }
   return undefined
+}
+
+/**
+ * Scan each directory on PATH for any of `names`. A last-resort probe for
+ * `npm i -g` installs whose bin dir is non-standard; returns absolute paths
+ * only (never the bare name, so `existsSync` cannot resolve against CWD).
+ */
+function pathScanCandidates(names: readonly string[]): string[] {
+  const pathVar = process.env.PATH ?? ''
+  const dirs = pathVar.split(process.platform === 'win32' ? ';' : ':').filter((d) => d !== '')
+  const out: string[] = []
+  for (const dir of dirs) {
+    for (const name of names) out.push(join(dir, name))
+  }
+  return out
 }
 
 export function cliAvailable(explicit?: string): boolean {

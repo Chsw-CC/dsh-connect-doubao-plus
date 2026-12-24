@@ -102,7 +102,12 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
         error?: string
       }
       if (!response.ok) throw new Error(detail.error ?? `HTTP ${String(response.status)}`)
-      if (detail.install !== undefined) setView((prev) => ({ status: prev?.status ?? { ok: true, installed: false, version: null, loggedIn: false, userId: null, detail: null }, install: detail.install as DoubaoCliInstallView }))
+      if (detail.install !== undefined) setView((prev) => ({
+        status: prev?.status ?? { ok: true, installed: false, version: null, loggedIn: false, userId: null, detail: null },
+        install: detail.install as DoubaoCliInstallView,
+        platform: prev?.platform ?? '',
+        installHint: prev?.installHint ?? '',
+      }))
       stopPoll()
       pollRef.current = setInterval(async () => {
         try {
@@ -214,8 +219,15 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
       </div>
       <div className="dbq-note">{t('cli.note')}</div>
 
+      <div className="dbq-note">{t('cli.platform', { platform: view.platform })}</div>
       {status.installed && status.version !== null && (
         <div className="dbq-note">{t('cli.version', { version: status.version })}</div>
+      )}
+      {!status.installed && view.installHint !== '' && (
+        <div className="dbq-note dbq-install-hint">
+          <div>{t('cli.installHint')}</div>
+          <pre className="dbq-install-cmd">{view.installHint}</pre>
+        </div>
       )}
 
       <div className="dbq-actions">

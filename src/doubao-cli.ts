@@ -28,6 +28,36 @@ import { findCli } from './doubao-acp.ts'
 /** The npm package the card installs on demand. */
 export const DOUBAO_CLI_PACKAGE = '@bytedance/doubao-cli'
 
+/** A short human label for the current platform, e.g. "Windows x64". */
+export function cliPlatformLabel(): string {
+  const arch = process.arch === 'x64' ? 'x64' : process.arch === 'arm64' ? 'arm64' : process.arch
+  if (process.platform === 'win32') return `Windows ${arch}`
+  if (process.platform === 'darwin') return `macOS ${arch}`
+  return `Linux ${arch}`
+}
+
+/**
+ * Platform-aware install guidance for the Doubao CLI.
+ *
+ * The upstream CLI ships prebuilt runtimes for Windows x64, Linux x64 and
+ * Apple Silicon Mac only; Intel Mac and Linux arm64 have no prebuilt runtime
+ * (the official installer also assumes a system `tar.exe` on Windows, which a
+ * trimmed system may lack). This surfaces the npm command plus the manual
+ * fallback and the architecture caveat so the card / doctor can explain a
+ * failure instead of leaving the user guessing.
+ */
+export function cliInstallHint(): string {
+  const lines: string[] = [`npm i -g ${DOUBAO_CLI_PACKAGE}`, 'doubao login']
+  const arch = process.arch
+  if ((process.platform === 'darwin' && arch === 'x64') || (process.platform === 'linux' && arch === 'arm')) {
+    lines.push(`注意：当前平台（${cliPlatformLabel()}）暂无官方预构建运行时；如安装失败，可在受支持的平台（Windows x64 / Linux x64 / Apple Silicon Mac）使用，或联系上游获取构建。`)
+  }
+  if (process.platform === 'win32') {
+    lines.push('若 Windows 报「解压 ZIP 需要 tar.exe」：确认 C:\\Windows\\System32\\tar.exe 存在，或手动下载解压到 %LOCALAPPDATA%\\doubao_cli\\app\\current\\。')
+  }
+  return lines.join('\n')
+}
+
 export interface CliStatusView {
   ok: boolean
   installed: boolean

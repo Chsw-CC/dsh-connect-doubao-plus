@@ -25,8 +25,10 @@ import {
 import { browserLogin } from './doubao-auth-browser.ts'
 import {
   cancelCliLogin,
+  cliInstallHint,
   cliInstallStatus,
   cliLogout,
+  cliPlatformLabel,
   cliStatus,
   installCli,
   pollCliLogin,
@@ -824,7 +826,7 @@ export function registerDoubaoCliRoute(ctx: { webServer: WebServerLike }): () =>
     handler: async (req, res) => {
       if (req.method === 'GET') {
         if (!guard(req, res)) return
-        json(res, 200, { status: cliStatus(), install: cliInstallStatus() })
+        json(res, 200, { status: cliStatus(), install: cliInstallStatus(), platform: cliPlatformLabel(), installHint: cliInstallHint() })
         return
       }
       if (req.method !== 'POST') {
