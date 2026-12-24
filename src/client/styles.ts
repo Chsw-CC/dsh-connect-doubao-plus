@@ -122,6 +122,7 @@ export const DOUBAO_CARD_CSS = `
 .dbq-install-cmd { margin: 0; padding: 8px 10px; background: #161a20; border: 1px solid #262c35; border-radius: 6px; color: #cdd6e0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .dbq-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .dbq-progress { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; background: #161a20; border: 1px solid #262c35; border-radius: 6px; color: #a8bdd4; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.dbq-agent-doc { color: #8ab4f8; word-break: break-all; font-size: 11px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dbq-fill, .dbq-btn, .dbq-row, .dbq-model, .dbq-rate-trigger { transition: none; }
