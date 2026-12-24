@@ -48,6 +48,7 @@ import { Config, ENABLED_MODEL_IDS_FIELD, autoCheckinOf, effectiveIds, loaderVal
 import { writeStoredImagegenSettings, writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery, peekModels } from './doubao-discovery.ts'
 import { CHECKIN_SEALED, startDoubaoAutoCheckin, invalidateCheckinCache } from './doubao-checkin.ts'
+import { registerDoubaoGatewayAuthRoute } from './doubao-gateway-auth-route.ts'
 import { fetchQuota, invalidateQuotaCache } from './doubao-quota.ts'
 import { installAccountProvider } from './doubao-accounts.ts'
 import type { DoubaoSettings } from './doubao-config.ts'
@@ -604,6 +605,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
           },
         }))
         routes.push(registerDoubaoCheckinRoute(routeCtx, { onClaimed: () => invalidateQuotaCache() }))
+        routes.push(registerDoubaoGatewayAuthRoute(routeCtx))
         routeCtx.effect(() => disposeRoutes)
       } catch (error) {
         disposeRoutes()

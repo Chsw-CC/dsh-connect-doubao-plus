@@ -40,6 +40,8 @@ import type {
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18791'
 export const GATEWAY_CONFIG_PATH = (): string => process.env.DOUBAO_GW_CONFIG ?? join(homeDir(), '.dsh', 'doubao-gw.json')
 
+import { rememberGatewayConversation } from './doubao-cli-handoff.ts'
+
 export interface GatewayConfig {
   url: string
   apiKey: string
@@ -380,6 +382,8 @@ export async function gatewayStreamChat(
 
   let content = ''
   let reasoning = ''
+  /** Server-side conversation id echoed by doubao-gw for CLI handoff. */
+  let conversationId = ''
   const images: DoubaoImage[] = []
   const seenUrls = new Set<string>()
   let accepted = false
@@ -409,6 +413,10 @@ export async function gatewayStreamChat(
       error?: unknown
       choices?: unknown
       doubao_images?: unknown
+      doubao_conversation_id?: unknown
+    }
+    if (typeof record.doubao_conversation_id === 'string' && record.doubao_conversation_id !== '') {
+      conversationId = record.doubao_conversation_id
     }
     if (record.error !== undefined) {
       throw gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
@@ -481,8 +489,14 @@ export async function gatewayStreamChat(
   if (content === '' && reasoning === '' && images.length === 0) {
     throw new ErrorCtor('doubao-gw 返回了空回复', undefined, false, { kind: 'upstream' })
   }
+  // Bind the server-side conversation to this DSH conversation so the next
+  // ACP turn can hand it off to `doubao --resume` without declaring a model.
+  if (conversationId !== '' && options.conversationId !== undefined) {
+    rememberGatewayConversation(options.conversationId, conversationId)
+  }
   return {
     text: content,
+    ...(conversationId === '' ? {} : { conversationId }),
     ...(reasoning === '' ? {} : { reasoningText: reasoning }),
     thinking: reasoning !== '',
     images,

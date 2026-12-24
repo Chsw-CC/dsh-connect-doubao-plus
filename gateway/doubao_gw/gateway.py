@@ -849,6 +849,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # ---------------- non-streaming ----------------
             if not stream:
                 text_parts, reasoning_parts = [], []
+                conversation_id = ""
                 usage = None
                 first_token_ms = None
                 finish_raw = ""
@@ -870,6 +871,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         finish_raw = part[1].get("reason", "")
                     elif kind == "images":
                         images.extend(part[1])
+                    elif kind == "meta":
+                        cid = str((part[1] or {}).get("conversation_id") or "")
+                        if cid:
+                            conversation_id = cid
                     elif kind == "error":
                         raise UpstreamFailure(part[1], 200)
                     elif kind == "end":
@@ -897,6 +902,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     resp["usage"] = usage
                 if unique_images:
                     resp["doubao_images"] = unique_images
+                if conversation_id:
+                    resp["doubao_conversation_id"] = conversation_id
                 if account is not None:
                     st.pool.mark_success(account.id)
                 record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
@@ -915,6 +922,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             emitted_content = 0
             emitted_reasoning = 0
             emitted_images: list = []
+            conversation_id = ""
             tool_chunk_guard = False  # never emit an empty tool_calls array
 
             def send_delta(delta: dict):
@@ -946,6 +954,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if fresh:
                             emitted_images.extend(fresh)
                             sw.images(fresh)
+                    elif kind == "meta":
+                        cid = str((part[1] or {}).get("conversation_id") or "")
+                        if cid:
+                            conversation_id = cid
                     elif kind == "error":
                         raise UpstreamFailure(part[1], 200)
                     elif kind == "end":
@@ -975,6 +987,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 st.pool.mark_success(account.id)
             record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
             sw.finish(finish_reason)
+            if conversation_id:
+                sw.conversation_id(conversation_id)
             if include_usage and usage:
                 sw.usage(usage)
             sw.done()
@@ -1130,6 +1144,63 @@ class GatewayHandler(BaseHTTPRequestHandler):
             ok = st.reload_identity(force=True)
             self.send_json(200 if ok else 400, {"ok": ok, "identity": self._identity_summary_safe()})
             return
+        if sub == "identity/login" and method == "POST":
+            # Harvest the login state from the local Doubao desktop client's
+            # CDP port and save it as the gateway identity. Clears any stale
+            # .env cookie first, because load_identity() prefers .env over
+            # identity.json.
+            import subprocess, sys
+            from .identity import env_path, identity_file, read_env_file
+            body = self._read_json(1024 * 1024) or {}
+            port = str(body.get("cdp") or "9343")
+            ep = env_path()
+            if ep.exists():
+                env = read_env_file(ep)
+                env.pop("DOUBAO_COOKIE", None)
+                keys = [k for k in env if k.startswith("DOUBAO_")]
+                if keys:
+                    lines = [ln for ln in ep.read_text(encoding="utf-8").splitlines()
+                             if not any(ln.strip().startswith(k + "=") for k in keys)]
+                    ep.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-m", "doubao_gw.identity", "--cdp", port, "--save"],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+            )
+            ok = proc.returncode == 0
+            if ok:
+                fi = identity_file()
+                fi.parent.joinpath("logged_out").unlink(missing_ok=True)
+                ok = st.reload_identity(force=True)
+            self.send_json(200 if ok else 502, {
+                "ok": ok, "identity": self._identity_summary_safe(),
+                "detail": ((proc.stdout or "") + (proc.stderr or "")).strip()[-600:],
+            })
+            return
+        if sub == "identity/clear" and method == "POST":
+            # Sign the gateway out without touching the CLI's own session:
+            # clear both .env and identity.json (load_identity prefers .env).
+            from .identity import env_path, identity_file, read_env_file
+            ep = env_path()
+            if ep.exists():
+                env = read_env_file(ep)
+                keys = [k for k in env if k.startswith("DOUBAO_")]
+                if keys:
+                    lines = [ln for ln in ep.read_text(encoding="utf-8").splitlines()
+                             if not any(ln.strip().startswith(k + "=") for k in keys)]
+                    ep.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            fi = identity_file()
+            if fi.exists():
+                try:
+                    doc = json.loads(fi.read_text(encoding="utf-8"))
+                    doc["cookie"] = ""
+                    fi.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                except Exception:
+                    fi.write_text('{"cookie": ""}\n', encoding="utf-8")
+            fi.parent.joinpath("logged_out").write_text("signed out\n", encoding="utf-8")
+            st.reload_identity(force=True)
+            self.send_json(200, {"ok": True, "signedIn": False, "identity": self._identity_summary_safe()})
+            return
         if sub == "admin/rotate" and method == "POST":
             self.send_json(200, {"token": rotate_admin_token(st.dir)})
             return
@@ -1223,6 +1294,10 @@ class _SseWriter:
 
     def images(self, urls: list):
         self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_images": list(urls)})
+
+    def conversation_id(self, cid: str):
+        'Expose the server-side conversation id so the plugin can hand the session to doubao --resume.'
+        self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_conversation_id": str(cid)})
 
     def error(self, error: StreamError, status: int = 502):
         code, _ = _kind_to_http(error.kind)

@@ -63,6 +63,7 @@ const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
 import { DoubaoCliSection } from './DoubaoCliSection.tsx'
+import { DoubaoGatewaySection } from './DoubaoGatewaySection.tsx'
 import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
 import { reloadDoubaoCatalog, useDoubaoCatalog } from './DoubaoCatalogStore.ts'
 
@@ -938,6 +939,9 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         className="dbq-overview" hidden={tab !== 'overview'}>
       {/* ---- Doubao CLI (ACP dependency) — leads the panel ---- */}
       <DoubaoCliSection t={t} />
+
+      {/* ---- companion gateway identity (login / logout / account consistency) ---- */}
+      <DoubaoGatewaySection t={t} />
 
       {/* ---- quota ---- */}
       <div className="dbq-section">

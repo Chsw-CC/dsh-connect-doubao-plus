@@ -152,7 +152,7 @@ function loopbackHostHeader(req: IncomingMessage): boolean {
  * Order matters: cheap header checks first, so a rejected request never reaches
  * the filesystem or the credential store.
  */
-function guard(req: IncomingMessage, res: ServerResponse, options: { write?: boolean } = {}): boolean {
+export function guard(req: IncomingMessage, res: ServerResponse, options: { write?: boolean } = {}): boolean {
   if (!loopbackHostHeader(req)) {
     json(res, 403, { error: 'host-not-loopback' })
     return false
@@ -174,7 +174,7 @@ function guard(req: IncomingMessage, res: ServerResponse, options: { write?: boo
   return true
 }
 
-function json(res: ServerResponse, status: number, payload: unknown): void {
+export function json(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',

@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.16.0 — 2026-12-25
+
+- **网关回传会话 ID + CLI 自动接管（1M 长会话）**：`doubao-gw` 在 SSE 末尾与非流式响应中回传 `doubao_conversation_id`（从上游 meta 提取，不泄露 Cookie）；插件 `gatewayStreamChat` 解析并绑定该服务端会话 ID 到当前 DSH 会话（`src/doubao-cli-handoff.ts`），后续 ACP 回合自动通过 `doubao --resume <id> -p ...`（**不声明 `--model`**）接管同一会话。ACP `session/load` 只接受本地 UUID，故走 `--resume` 路线。
+- **面板网关登录/退出与账号一致性**：新增 `GET|POST /plugins/dsh-connect-doubao-plus/gateway-auth` 与面板「伴随网关身份」区块（登录、退出、账号一致性标签）。网关侧新增 admin `/identity/login`（从本机 CDP 9343 抓取登录态）与 `/identity/clear`（清 `.env` + `identity.json` + `logged_out` 标记，避免从 replay 快照悄悄复活）。面板同时显示网关与 CLI 的 `user_id` 是否一致——会话接管前提。
+- **实测（DeepSeek V4.1 Flash）**：网关 1M 会话创建 → CLI `--resume` 接管，250,079 字符（750 KB）材料末尾锚点准确召回；显式声明同一模型 `--model "DeepSeek V4.1 Flash"` 时长会话同样保持；网关与 CLI 均为同一账号 `4202783441430874`。300K 字符（900 KB）在当前账号上触发 `unknown stream error` / `613020001`，实际可用上限约 250K–300K 字符。
+- 新增 `tests/doubao-cli-handoff.test.ts`（5 项）；全量 90 文件 / 805 测试通过，locale 224 键。
+
 ## 1.15.1 — 2026-12-24
 
 - **修复 v1.15.0 发版 CI 失败**：`tidyCliSessions` 在注入 fake runner 时仍调用 `findCliOrThrow()`，导致没有安装豆包 CLI 的 GitHub Actions runner 上测试失败。注入 runner 时跳过真实 CLI 探测。

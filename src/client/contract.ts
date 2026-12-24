@@ -324,6 +324,25 @@ export interface DoubaoAuthView {
  * ------------------------------------------------------------------ */
 
 /** Host route for CLI install, status, and the QR-scan login. */
+export const DOUBAO_GATEWAY_AUTH_PATH = '/plugins/dsh-connect-doubao-plus/gateway-auth'
+
+/** Payload `GET|POST {DOUBAO_GATEWAY_AUTH_PATH}` returns. Non-secret summaries only. */
+export interface DoubaoGatewayAuthView {
+  ok: boolean
+  signedIn: boolean
+  gatewayUserId: string | null
+  cliUserId: string | null
+  sameAccountAsCli: boolean
+  accountName: string | null
+  source: string | null
+  cookieCount: number | null
+  gatewayUrl: string
+  detail: string | null
+  /** Present on POST responses. */
+  actionOk?: boolean
+  actionDetail?: string | null
+}
+
 export const DOUBAO_CLI_PATH = '/plugins/dsh-connect-doubao-plus/cli'
 
 /** {@link DOUBAO_CLI_PATH} GET payload. No cookie, no token — status only. */

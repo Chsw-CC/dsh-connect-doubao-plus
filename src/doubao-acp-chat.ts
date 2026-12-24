@@ -25,6 +25,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { AcpClient, AcpError, type AcpErrorCode } from './doubao-acp.ts'
+import { cliResumeConversation, gatewayConversationFor } from './doubao-cli-handoff.ts'
 import type { DoubaoChatResult, DoubaoUpstreamError, StreamCallbacks } from './doubao-upstream.ts'
 import type { ChatRequestOptions } from './doubao-upstream.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
@@ -398,6 +399,21 @@ export async function acpStreamChat(
   // CodeRabbit: reject an already-cancelled request before doing any work.
   if (isAborted()) {
     throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
+  }
+
+  // A gateway-opened 1M conversation is bound to a numeric server-side
+  // conversation id. ACP session/load only accepts local UUIDs, so continue
+  // such conversations via `doubao --resume <id> -p` WITHOUT declaring --model.
+  const handoffId = gatewayConversationFor(options.conversationId)
+  if (handoffId !== undefined) {
+    options.callbacks?.onAccepted?.()
+    options.callbacks?.onTurnIds?.({ conversationId: handoffId, questionId: `handoff-${randomUUID()}` })
+    const resumed = cliResumeConversation(handoffId, prompt)
+    if (!resumed.ok) {
+      throw new ErrorCtor(`CLI 接管网关会话失败：${resumed.error ?? '未知错误'}`, undefined, false, { kind: 'upstream' })
+    }
+    options.callbacks?.onText?.(resumed.text, 'chunk')
+    return { text: resumed.text, conversationId: handoffId, thinking: false, images: [] }
   }
 
   const cwd = options.workDir ?? (process.env.DSH_DOUBAO_ACP_WORKDIR?.trim() || process.cwd())

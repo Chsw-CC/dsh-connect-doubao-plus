@@ -293,9 +293,17 @@ def load_identity(auto_import: bool = True) -> DoubaoIdentity:
     fi = identity_file()
     if fi.exists():
         try:
-            return identity_from_json(json.loads(fi.read_text(encoding="utf-8")))
+            ident = identity_from_json(json.loads(fi.read_text(encoding="utf-8")))
         except Exception as exc:
             raise IdentityError(f"无法读取 {fi}: {exc}") from exc
+        # An explicit sign-out writes a logged_out marker next to identity.json
+        # and blanks its cookie; without this check load_identity() would fall
+        # through to the replay snapshot and silently resurrect the session.
+        if fi.parent.joinpath("logged_out").exists():
+            raise IdentityError("网关身份已退出登录；请在面板点「网关登录」重新获取登录态")
+        return ident
+    if fi.parent.joinpath("logged_out").exists():
+        raise IdentityError("网关身份已退出登录；请在面板点「网关登录」重新获取登录态")
     if auto_import and replay_path().exists():
         return load_replay_identity()
     raise IdentityError(
