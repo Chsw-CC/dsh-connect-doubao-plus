@@ -108,6 +108,11 @@ export interface BrowserCheckinOptions {
   expectedUserId?: string
   /** Directory that owns the disposable profile. */
   directory: string
+  /**
+   * Live stage updates (launch, navigation, injection, click, confirm), newest
+   * last. The card polls the check-in route while the claim POST is held open.
+   */
+  onProgress?: (line: string) => void
   signal?: AbortSignal
   timeoutMs?: number
   /** @internal Deterministic offline browser tests. */
@@ -454,6 +459,7 @@ export async function readCheckinWithBrowser(options: BrowserCheckinOptions): Pr
 async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: false): Promise<BrowserCheckinResult>
 async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: true): Promise<BrowserCheckinObservation>
 async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: boolean): Promise<BrowserCheckinResult | BrowserCheckinObservation> {
+  const progress = options.onProgress ?? (() => {})
   const expectedUserId = options.expectedUserId === undefined ? undefined : parseUserId(options.expectedUserId)
   if (options.expectedUserId !== undefined && expectedUserId === undefined) {
     throw fail('IDENTITY_INCOMPLETE', '当前账号缺少稳定用户身份，请重新登录后再签到。', 400)
@@ -828,7 +834,8 @@ async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: boole
         || typeof point.x !== 'number' || typeof point.y !== 'number'
         || !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0
       ) {
-        throw fail('CHECKIN_BUTTON_UNCONFIRMED', '无法确认官方签到按钮的可点击位置，已停止签到。', 409)
+          progress('已打开活动页，正在定位签到按钮…')
+  throw fail('CHECKIN_BUTTON_UNCONFIRMED', '无法确认官方签到按钮的可点击位置，已停止签到。', 409)
       }
       clickPosition = { x: point.x, y: point.y }
       break

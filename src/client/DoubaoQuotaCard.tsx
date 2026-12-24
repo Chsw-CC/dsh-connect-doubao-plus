@@ -691,6 +691,10 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    */
   const [checkin, setCheckin] = useState<DoubaoCheckinView | undefined>(undefined)
   const [checkinBusy, setCheckinBusy] = useState(false)
+  /** Live progress lines polled while a claim runs (browser signing is slow). */
+  const [claimProgress, setClaimProgress] = useState<string[]>([])
+  /** True while the one-click web-session recovery (CDP QR) is in flight. */
+  const [webSessionBusy, setWebSessionBusy] = useState(false)
 
   const loadCheckin = useCallback(async (): Promise<DoubaoCheckinView | undefined> => {
     try {
@@ -713,6 +717,17 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   const onClaimCheckin = useCallback(async (): Promise<void> => {
     setCheckinBusy(true)
+    setClaimProgress([])
+    // The claim POST is held open for the whole browser run; a parallel GET
+    // poll delivers the live progress lines the route records.
+    const progressPoll = setInterval(async () => {
+      try {
+        const r = await fetch(DOUBAO_CHECKIN_PATH, { headers: { accept: 'application/json' } })
+        if (!r.ok) return
+        const v = await r.json() as DoubaoCheckinView
+        if (Array.isArray(v.progress) && v.progress.length > 0) setClaimProgress(v.progress)
+      } catch { /* keep polling */ }
+    }, 1500)
     try {
       const response = await fetch(DOUBAO_CHECKIN_PATH, {
         method: 'POST',
@@ -738,9 +753,47 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         error: (error as Error)?.message ?? 'unknown error',
       })
     } finally {
+      clearInterval(progressPoll)
       setCheckinBusy(false)
     }
   }, [checkin, onRefresh])
+
+  /**
+   * A3 recovery: check-in needs a WEB session (the CLI login is a separate
+   * store). One click runs the existing CDP browser sign-in and then re-reads.
+   */
+  const recoverWebSession = useCallback(async (): Promise<void> => {
+    setWebSessionBusy(true)
+    try {
+      const response = await fetch(DOUBAO_AUTH_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'login' }),
+      })
+      if (!response.ok) throw new Error('HTTP ' + String(response.status))
+      const view = await response.json() as DoubaoAuthView
+      if (view.ok !== true || view.signedIn !== true) {
+        throw new Error(view.detail ?? t('checkin.recoverFailed'))
+      }
+      const r = await fetch(DOUBAO_CHECKIN_PATH, { headers: { accept: 'application/json' } })
+      if (r.ok) setCheckin(await r.json() as DoubaoCheckinView)
+    } catch (failure: unknown) {
+      setCheckin((previous) => ({
+        ok: false,
+        outcome: 'needs_login',
+        continuousDays: previous?.continuousDays ?? null,
+        checkedInToday: previous?.checkedInToday ?? null,
+        rewardAmount: null,
+        rewardType: null,
+        totalAmount: null,
+        day: previous?.day ?? '',
+        fetchedAt: Date.now(),
+        error: (failure as Error)?.message ?? t('checkin.recoverFailed'),
+      }))
+    } finally {
+      setWebSessionBusy(false)
+    }
+  }, [t])
 
   const checkinAuto = autoCheckinOf(configured)
   const onToggleCheckinAuto = useCallback(async (next: boolean): Promise<void> => {
@@ -1171,7 +1224,26 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
             >
               {checkinBusy ? t('checkin.claiming') : t('checkin.claim')}
             </button>
+            {checkin?.outcome === 'needs_login' && !webSessionBusy && (
+              <button
+                type="button"
+                className="dbq-btn"
+                disabled={!canWrite || webSessionBusy}
+                onClick={() => void recoverWebSession()}
+              >
+                {t('checkin.recoverWebSession')}
+              </button>
+            )}
           </div>
+          {webSessionBusy && <div className="dbq-note">{t('checkin.recoveringWebSession')}</div>}
+          {claimProgress.length > 0 && (
+            <div className="dbq-note dbq-progress" aria-live="polite">
+              {claimProgress.map((line, i) => <div key={`${String(i)}-${line}`}>{line}</div>)}
+            </div>
+          )}
+          {checkin?.credentialSource === 'gateway' && (
+            <div className="dbq-note">{t('checkin.credentialGateway')}</div>
+          )}
           <label className="dbq-model">
             <input
               type="checkbox"

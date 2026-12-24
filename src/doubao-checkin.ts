@@ -38,6 +38,7 @@ import {
 import { homeDir } from './doubao-profile.ts'
 import { recordActivity } from './doubao-activity.ts'
 import { buildHeaders } from './doubao-upstream.ts'
+import { gatewayWebCredentials } from './doubao-credential-fallback.ts'
 
 export const CHECKIN_ORIGIN = 'https://www.doubao.com'
 
@@ -197,6 +198,14 @@ export interface DoubaoCheckinView {
   fetchedAt: number
   /** Short non-secret reason for `failed` / `needs_login`, else null. */
   error: string | null
+  /**
+   * Which credential source served this reading: the plugin's own sealed
+   * browser session (`web`) or the companion gateway's identity
+   * (`gateway-fallback`). Absent for sealed/sealed-adjacent outcomes.
+   */
+  credentialSource?: 'web' | 'gateway'
+  /** Live progress lines from an in-flight browser claim, newest last. */
+  progress?: string[]
 }
 
 /* ------------------------------------------------------------------ *
@@ -219,6 +228,52 @@ export function beijingDayKey(now: number = Date.now()): string {
 function campaignQueryUrl(endpoint: string): string {
   const params = new URLSearchParams(CAMPAIGN_PARAMS)
   return `${endpoint}?${params.toString()}`
+}
+
+/**
+ * Credentials for a check-in call: the plugin's sealed browser session first,
+ * then the companion gateway's identity (same machine, local file read).
+ *
+ * Returns the source next to the credentials so the view can say where the
+ * session came from — a gateway fallback that works today can be gone tomorrow
+ * (gateway not running), and the card should not imply otherwise.
+ */
+function resolveCheckinCredentials(
+  explicit?: DoubaoCredentials,
+): { credentials: DoubaoCredentials; source: 'web' | 'gateway' } | { credentials: undefined; source: 'none'; reason: string } {
+  const sealed = explicit ?? loadDoubaoCredentials()
+  if (sealed.ok) return { credentials: sealed, source: 'web' }
+  const fallback = gatewayWebCredentials()
+  if (fallback.ok && fallback.credentials !== undefined) {
+    return { credentials: fallback.credentials, source: 'gateway' }
+  }
+  return {
+    credentials: undefined,
+    source: 'none',
+    reason: sealed.reason ?? fallback.reason ?? '还没有可用的网页会话',
+  }
+}
+
+/**
+ * Live progress of the most recent browser claim, for the card to poll.
+ *
+ * The claim POST is held open for the whole browser run, so a second request
+ * channel is needed to show movement: the card polls GET /checkin while the
+ * claim is in flight and these lines are what it renders. Newest last, capped.
+ */
+const PROGRESS_LINES_MAX = 12
+let progressLines: string[] = []
+let progressAt = 0
+let claimInFlight = false
+
+/** Record one progress line (dedup consecutive repeats). */
+function pushProgress(line: string): void {
+  if (progressLines[progressLines.length - 1] === line) return
+  progressLines.push(line)
+  if (progressLines.length > PROGRESS_LINES_MAX) {
+    progressLines = progressLines.slice(-PROGRESS_LINES_MAX)
+  }
+  progressAt = Date.now()
 }
 
 /**
@@ -546,6 +601,9 @@ function view(
     fetchedAt: Date.now(),
     error: null,
     ...extra,
+    // Live claim progress rides every view so the card can poll GET /checkin
+    // while the claim POST is held open. Absent once the run settles.
+    ...(claimInFlight ? { progress: [...progressLines] } : {}),
   }
 }
 
@@ -555,8 +613,9 @@ export async function readDoubaoCheckin(
 ): Promise<DoubaoCheckinView> {
   const now = Date.now()
   const day = beijingDayKey(now)
-  const credentials = options.credentials ?? loadDoubaoCredentials()
-  const accountKey = checkinAccountKey(credentials)
+  const resolved = resolveCheckinCredentials(options.credentials)
+  const credentials = resolved.credentials
+  const accountKey = credentials === undefined ? 'anonymous' : checkinAccountKey(credentials)
   const cached = cachedByAccount.get(accountKey)
 
   // A grant this process landed itself needs no confirmation for the rest of the
@@ -571,6 +630,10 @@ export async function readDoubaoCheckin(
   if (pending !== undefined) return pending
 
   const run = (async (): Promise<DoubaoCheckinView> => {
+    if (credentials === undefined) {
+      return view('needs_login', day, { error: resolved.reason })
+    }
+    const credentialSource: 'web' | 'gateway' = resolved.source as 'web' | 'gateway'
     const reply = await postCampaign(CHECKIN_DETAIL_ENDPOINT, {
       campaign_group_code: CHECKIN_CAMPAIGN_GROUP,
     }, credentials)
@@ -603,13 +666,17 @@ export async function readDoubaoCheckin(
   inFlightByAccount.set(accountKey, run)
   try {
     const result = await run
+    const stamped: DoubaoCheckinView = {
+      ...result,
+      ...(result.outcome === 'needs_login' ? {} : { credentialSource: resolved.source as 'web' | 'gateway' }),
+    }
     // Cache only definitive panel reads. Pending/no_task are successful states,
     // not transport failures; needs_login/failed stay uncached so a repaired
     // session is visible immediately. The TTL is short enough for a new activity.
-    if (result.ok || result.outcome === 'pending' || result.outcome === 'no_task') {
-      rememberAccountValue(cachedByAccount, accountKey, result)
+    if (stamped.ok || stamped.outcome === 'pending' || stamped.outcome === 'no_task') {
+      rememberAccountValue(cachedByAccount, accountKey, stamped)
     }
-    return result
+    return stamped
   } finally {
     if (inFlightByAccount.get(accountKey) === run) inFlightByAccount.delete(accountKey)
   }
@@ -668,16 +735,23 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
   if (CHECKIN_SEALED) {
     return view('sealed', day, { error: '签到功能已暂时封存，需要补上 report 步骤后再启用。' })
   }
-  const credentials = loadDoubaoCredentials()
-  const accountKey = checkinAccountKey(credentials)
-  if (!credentials.ok) {
-    return view('needs_login', day, {
-      error: credentials.reason ?? '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
-    })
+  const resolved = resolveCheckinCredentials()
+  const credentials = resolved.credentials
+  if (credentials === undefined) {
+    return view('needs_login', day, { error: resolved.reason })
   }
+  const accountKey = checkinAccountKey(credentials)
 
   const expectedUserId = await readAccountUserId(credentials)
   const fingerprint = readBrowserFingerprint()
+
+  // Live progress for the card: the claim POST is held open for the whole
+  // browser run, so the card polls GET /checkin and reads these lines.
+  claimInFlight = true
+  progressLines = []
+  pushProgress(resolved.source === 'gateway'
+    ? '未找到本插件网页会话，改用豆包网关身份签到'
+    : '使用本插件网页会话签到')
 
   let result: Awaited<ReturnType<typeof claimCheckinWithBrowser>>
   try {
@@ -689,8 +763,10 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
       ...(expectedUserId !== undefined ? { expectedUserId } : {}),
       directory: checkinBrowserDir(),
       timeoutMs: CHECKIN_BROWSER_TIMEOUT_MS,
+      onProgress: pushProgress,
     })
   } catch (error: unknown) {
+    claimInFlight = false
     if (error instanceof CheckinBrowserError) {
       // A risk refusal or a throttle on this surface is account-level: stop
       // touching the campaign endpoints for a while instead of letting the
@@ -705,6 +781,7 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
     }
     return view('failed', day, { error: checkinErrorMessage(error) })
   }
+  claimInFlight = false
 
   if (result.status === 'unavailable') {
     return view('no_task', day, {

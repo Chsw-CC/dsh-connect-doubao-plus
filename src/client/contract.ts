@@ -40,6 +40,10 @@ export interface DoubaoCheckinView {
   day: string
   fetchedAt: number
   error: string | null
+  /** Which credential source served this reading. */
+  credentialSource?: 'web' | 'gateway'
+  /** Live browser-claim progress lines while a claim POST is in flight. */
+  progress?: string[]
 }
 
 /** One consumption window as the card consumes it. */
