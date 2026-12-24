@@ -50,6 +50,7 @@ import {
   setDesktopBridgeEnabled,
 } from './doubao-desktop.ts'
 import { homeDir } from './doubao-profile.ts'
+import { tidyCliSessions } from './doubao-cli-tidy.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
 import { projectIdOf, projectNameOf } from './doubao-config.ts'
@@ -533,6 +534,38 @@ async function runCli(): Promise<void> {
     closeDesktopBridgePage()
     return
   }
+  if (process.argv.includes('--cli-tidy')) {
+    // Session governance for the plugin's Doubao CLI conversations: rename
+    // unprefixed plugin sessions (matched by workspace cwd) to
+    // `dsh-connect-doubao-plus · <title>`, optionally deleting ones older
+    // than N days. Doubao's CLI cannot hide/archive conversations, so the
+    // prefix is the identifier users can group and batch-manage by.
+    const workspace = process.env.DSH_DOUBAO_ACP_WORKDIR?.trim() || process.cwd()
+    const daysIndex = process.argv.indexOf('--cli-tidy-delete-days')
+    const daysRaw = daysIndex >= 0 ? process.argv[daysIndex + 1] : undefined
+    const deleteOlderDays = daysRaw !== undefined && Number.isFinite(Number(daysRaw)) && Number(daysRaw) >= 0
+      ? Number(daysRaw)
+      : undefined
+    const dryRun = process.argv.includes('--dry-run')
+    try {
+      const summary = tidyCliSessions({
+        workspace,
+        ...(deleteOlderDays !== undefined ? { deleteOlderDays } : {}),
+        dryRun,
+      })
+      process.stdout.write(
+        `识别到本插件工作区的 CLI 会话 ${String(summary.matched)} 个\n`
+        + (dryRun ? '[dry-run] ' : '')
+        + `重命名 ${String(summary.renamed.length)} 个，删除 ${String(summary.deleted.length)} 个，跳过 ${String(summary.skipped)} 个\n`
+        + (summary.errors.length === 0
+          ? ''
+          : `失败 ${String(summary.errors.length)} 个：` + summary.errors.map((e) => `${e.sessionId}（${e.error}）`).join(', ') + '\n'),
+      )
+    } catch (error: unknown) {
+      process.stdout.write(`CLI 会话整理失败：${(error as Error).message}\n`)
+    }
+  }
+
   if (process.argv.includes('--desktop-tidy')) {
     // Bulk tidy: file every conversation still under 最近 into the project.
     // The per-turn hook only handles the conversation that turn created, so this
