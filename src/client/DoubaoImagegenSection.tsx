@@ -119,6 +119,7 @@ export function DoubaoImagegenSection({ t }: { t: Translate }): ReactElement {
         <span>{t('imagegen.title')}</span>
         {view && <span className="dbq-count">{t(view.enabled ? 'imagegen.enabled' : 'imagegen.disabled')}</span>}
       </div>
+      <div className="dbq-note dbq-warn">{t('risk.webPathWarn')}</div>
       {view === undefined ? (
         error === undefined
           ? <span className="dbq-note" role="status">{t('imagegen.loading')}</span>

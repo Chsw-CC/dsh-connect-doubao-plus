@@ -61,7 +61,6 @@ import type { DoubaoCardKey, Translate } from './locales.ts'
  */
 const CHECKIN_SEALED = false
 import { DOUBAO_CARD_CSS } from './styles.ts'
-import { DoubaoAccountsSection } from './DoubaoAccountsSection.tsx'
 import { DoubaoImagegenSection } from './DoubaoImagegenSection.tsx'
 import { DoubaoCliSection } from './DoubaoCliSection.tsx'
 import { DoubaoAboutSection } from './DoubaoAboutSection.tsx'
@@ -368,8 +367,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   /** Only set once the settings write has been read back and confirmed. */
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  /** Bumped after a sign-in so the account section re-reads the registry. */
-  const [accountsRevision, setAccountsRevision] = useState(0)
   /**
    * Which page is showing.
    *
@@ -895,6 +892,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           <span>{t('quota.plan')}</span>
           <span className="dbq-count">{quota?.plan ?? '—'}</span>
         </div>
+        <div className="dbq-note dbq-warn">{t('risk.webPathWarn')}</div>
         {/*
           The headline figure the Doubao panel itself leads with: the package
           balance plus the activity grant. It is a SUM of disjoint
@@ -1055,13 +1053,6 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         )}
       </div>
 
-      <DoubaoAccountsSection
-        t={t}
-        canWrite={canWrite}
-        revision={accountsRevision}
-        onChanged={() => { void onRefresh() }}
-      />
-
       {/* ---- model checklist ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
@@ -1158,6 +1149,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
               : t('checkin.streak', { days: checkin.continuousDays ?? 0 })}
           </span>
         </div>
+        <div className="dbq-note dbq-warn">{t('risk.webPathWarn')}</div>
         <div className="dbq-row">
           <div className="dbq-row-head">
             <span className="dbq-label">

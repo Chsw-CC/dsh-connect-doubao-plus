@@ -26,6 +26,7 @@ import { browserLogin } from './doubao-auth-browser.ts'
 import {
   cancelCliLogin,
   cliInstallStatus,
+  cliLogout,
   cliStatus,
   installCli,
   pollCliLogin,
@@ -857,7 +858,12 @@ export function registerDoubaoCliRoute(ctx: { webServer: WebServerLike }): () =>
           json(res, 200, { login: pollCliLogin() })
           return
         }
-        json(res, 400, { error: 'action must be "install", "login", "poll", or "cancel"' })
+        if (action === 'logout') {
+          const result = cliLogout()
+          json(res, 200, { logout: result, status: cliStatus() })
+          return
+        }
+        json(res, 400, { error: 'action must be "install", "login", "poll", "cancel", or "logout"' })
       } catch (error: unknown) {
         json(res, 200, { error: safeMessage(error) })
       }

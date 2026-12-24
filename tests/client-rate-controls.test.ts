@@ -50,7 +50,6 @@ import {
   setDoubaoCatalogSnapshot,
 } from '../src/client/DoubaoCatalogStore.ts'
 import {
-  DoubaoComposerAccountChip,
   DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
   type ModelSelectionProjection,
@@ -276,32 +275,6 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
 })
 
 describe('DoubaoComposerRateControl (conversation.input.right)', () => {
-  it('pauses hidden composer quota reads, shares a pending poll and aborts on unmount', () => {
-    vi.useFakeTimers()
-    const doc = Object.assign(new EventTarget(), { hidden: true })
-    const request = vi.fn(() => new Promise<Response>(() => {}))
-    vi.stubGlobal('fetch', request)
-    vi.stubGlobal('document', doc)
-    let cleanup: void | (() => void)
-    try {
-      DoubaoComposerAccountChip({ t: tZh })
-      // The second effect owns the quota interval. Leave style and popover effects idle.
-      cleanup = effects[1]!()
-      vi.advanceTimersByTime(60_000)
-      expect(request).not.toHaveBeenCalled()
-      doc.hidden = false
-      doc.dispatchEvent(new Event('visibilitychange'))
-      vi.advanceTimersByTime(60_000)
-      expect(request).toHaveBeenCalledOnce()
-      expect(request.mock.calls[0]![1].signal.aborted).toBe(false)
-    } finally {
-      cleanup?.()
-      vi.useRealTimers()
-    }
-    expect(request.mock.calls[0]![1].signal.aborted).toBe(true)
-    doc.dispatchEvent(new Event('visibilitychange'))
-    expect(request).toHaveBeenCalledOnce()
-  })
 
   it('stays hidden when the active session provider is not Doubao', () => {
     setDoubaoCatalogSnapshot(SAMPLE_CATALOG)

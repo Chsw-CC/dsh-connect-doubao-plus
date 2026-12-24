@@ -114,6 +114,23 @@ export function cliStatus(explicitExe?: string): CliStatusView {
   }
 }
 
+/** Run `doubao logout` to sign the CLI out (stops its running tasks). */
+export function cliLogout(): { ok: boolean; detail: string | null } {
+  const exe = findCli()
+  if (exe === undefined) {
+    return { ok: false, detail: `未检测到豆包 CLI（${DOUBAO_CLI_PACKAGE}）` }
+  }
+  try {
+    const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+    execFileSync(exe, ['logout'], { encoding: 'utf8', timeout: 30_000, windowsHide: true })
+    // Stop any pending QR login too, so a stale scan can't re-authenticate.
+    cancelCliLogin()
+    return { ok: true, detail: null }
+  } catch (error) {
+    return { ok: false, detail: (error as Error)?.message ?? 'logout failed' }
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * Install (background, polled)
  * ------------------------------------------------------------------ */

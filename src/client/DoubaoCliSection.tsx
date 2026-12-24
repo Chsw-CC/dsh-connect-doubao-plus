@@ -30,6 +30,7 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
   const [login, setLogin] = useState<DoubaoCliLoginView | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const stopPoll = useCallback((): void => {
@@ -151,6 +152,50 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
     }
   }, [t, startLoginPoll])
 
+  /** Sign the CLI out (`doubao logout`), then re-read the status. */
+  const logout = useCallback(async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const response = await fetch(DOUBAO_CLI_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'logout' }),
+      })
+      const detail = await response.json().catch(() => ({ error: `HTTP ${String(response.status)}` })) as {
+        logout?: { ok: boolean; detail: string | null }
+        error?: string
+      }
+      if (!response.ok) throw new Error(detail.error ?? `HTTP ${String(response.status)}`)
+      if (detail.logout !== undefined && !detail.logout.ok) {
+        throw new Error(detail.logout.detail ?? 'logout failed')
+      }
+      const r = await fetch(DOUBAO_CLI_PATH)
+      if (r.ok) setView(await r.json() as DoubaoCliView)
+    } catch (failure: unknown) {
+      setError(t('cli.logoutFailed', { reason: (failure as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setBusy(false)
+    }
+  }, [t])
+
+  /** Copy the current error text to the clipboard, for pasting into a bug report. */
+  const copyError = useCallback(async (): Promise<void> => {
+    const text = error
+      ?? view?.install.error
+      ?? login?.detail
+      ?? view?.status.detail
+      ?? ''
+    if (text === '') return
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      // Clipboard unavailable (insecure context / denied): fall back to a no-op.
+    }
+  }, [error, view, login])
+
   // Nothing to show when the route is absent: an empty block would be a title
   // with no content under it.
   if (view === undefined) return null
@@ -185,7 +230,12 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
           </button>
         )}
         {status.loggedIn && (
-          <span className="dbq-badge">{t('cli.signedInBadge', { userId: status.userId ?? '' })}</span>
+          <>
+            <span className="dbq-badge">{t('cli.signedInBadge', { userId: status.userId ?? '' })}</span>
+            <button type="button" className="dbq-btn" disabled={busy} onClick={() => void logout()}>
+              {t('cli.logout')}
+            </button>
+          </>
         )}
       </div>
 
@@ -214,7 +264,14 @@ export function DoubaoCliSection({ t }: { t: Translate }): ReactElement | null {
         <div className="dbq-note">{t('cli.loginSuccess')}</div>
       )}
 
-      {error !== null && <span className="dbq-error">{error}</span>}
+      {error !== null && (
+        <div className="dbq-actions">
+          <span className="dbq-error">{error}</span>
+          <button type="button" className="dbq-btn dbq-btn-small" onClick={() => void copyError()}>
+            {copied ? t('cli.copied') : t('cli.copyError')}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
