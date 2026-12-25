@@ -35,6 +35,11 @@ import {
   CheckinBrowserError,
   claimCheckinWithBrowser,
 } from './doubao-checkin-browser.ts'
+import {
+  listAccounts,
+  loadAccountCredentials,
+  prefetchAccountCredentials,
+} from './doubao-accounts.ts'
 import { homeDir } from './doubao-profile.ts'
 import { recordActivity } from './doubao-activity.ts'
 import { buildHeaders } from './doubao-upstream.ts'
@@ -206,6 +211,9 @@ export interface DoubaoCheckinView {
   credentialSource?: 'web' | 'gateway'
   /** Live progress lines from an in-flight browser claim, newest last. */
   progress?: string[]
+  /** Account that produced this view when the scheduler sweeps the pool. */
+  accountId?: string
+  account?: string | null
 }
 
 /* ------------------------------------------------------------------ *
@@ -730,19 +738,24 @@ async function readAccountUserId(credentials: DoubaoCredentials): Promise<string
  * The follow-up HTTP panel read is best-effort enrichment (streak, lifetime
  * total) and never turns a confirmed claim into an error.
  */
-export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
+export async function claimDoubaoCheckin(options: {
+  /** Explicit credentials, so the account-pool scheduler can claim another member. */
+  credentials?: DoubaoCredentials
+  /** Optional uid guard; defaults to the uid read from `credentials`. */
+  expectedUserId?: string
+} = {}): Promise<DoubaoCheckinView> {
   const day = beijingDayKey()
   if (CHECKIN_SEALED) {
     return view('sealed', day, { error: '签到功能已暂时封存，需要补上 report 步骤后再启用。' })
   }
-  const resolved = resolveCheckinCredentials()
+  const resolved = resolveCheckinCredentials(options.credentials)
   const credentials = resolved.credentials
   if (credentials === undefined) {
     return view('needs_login', day, { error: resolved.reason })
   }
   const accountKey = checkinAccountKey(credentials)
 
-  const expectedUserId = await readAccountUserId(credentials)
+  const expectedUserId = options.expectedUserId ?? await readAccountUserId(credentials)
   const fingerprint = readBrowserFingerprint()
 
   // Live progress for the card: the claim POST is held open for the whole
@@ -773,6 +786,12 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
       // scheduler walk back into it every ten minutes.
       if (error.code === 'RISK_CONTROL' || error.code === 'RATE_LIMITED') {
         armCampaignCooldown(`${error.code}：${error.message}`)
+      } else if (error.code === 'CHECKIN_UPSTREAM_ERROR' && /710010702/.test(error.message)) {
+        // The browser path classifies 710010702 as a generic upstream error, but
+        // it is the same account-level refusal that postCampaign arms the
+        // cooldown for. Stop the rest of the pool from walking into the same
+        // closed door.
+        armCampaignCooldown(`710010702：${error.message}`)
       }
       if (error.code === 'SESSION_EXPIRED' || error.code === 'IDENTITY_INCOMPLETE') {
         return view('needs_login', day, { error: error.message })
@@ -817,7 +836,7 @@ export async function claimDoubaoCheckin(): Promise<DoubaoCheckinView> {
 export interface DoubaoAutoCheckinHandle {
   /** Stop the timer. Safe to call twice. */
   stop(): void
-  /** Run one sweep now, regardless of the tick. Returns null when skipped. */
+  /** Run one sweep now, regardless of the tick. Returns the last account view, or null when skipped. */
   runNow(): Promise<DoubaoCheckinView | null>
 }
 
@@ -847,94 +866,176 @@ export function startDoubaoAutoCheckin(deps: {
   /** @internal Test overrides for the retry budget. */
   maxAttempts?: number
   retryGapMs?: number
+  /** Gap between two accounts in the pool sweep, in ms. */
+  interAccountMinMs?: number
+  interAccountMaxMs?: number
+  /** Test seam for the inter-account sleep. */
+  sleep?: (ms: number) => Promise<void>
 }): DoubaoAutoCheckinHandle {
   const tickMs = deps.tickMs ?? CHECKIN_TICK_MS
   const firstTickMs = deps.firstTickMs ?? CHECKIN_FIRST_TICK_MS
   const maxAttempts = deps.maxAttempts ?? CHECKIN_AUTO_MAX_ATTEMPTS
   const retryGapMs = deps.retryGapMs ?? CHECKIN_AUTO_RETRY_GAP_MS
+  // The campaign endpoints are an account-level risk surface: back-to-back
+  // claims for every pool member look like one burst from the same egress IP.
+  // Keep a random gap and stop the sweep as soon as the global cooldown fires.
+  const interAccountMinMs = deps.interAccountMinMs ?? 4_000
+  const interAccountMaxMs = deps.interAccountMaxMs ?? 12_000
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const settledDayByAccount = new Map<string, string>()
+  const attemptsByAccount = new Map<string, {
+    day: string
+    attempts: number
+    lastAttemptAt: number
+    lastFailed: boolean
+  }>()
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  let attemptsDay: string | undefined
-  let attemptsAccountKey: string | undefined
-  let attempts = 0
-  let lastAttemptAt = 0
-  let lastFailed = false
+
+  type SweepTarget = {
+    id: string
+    label: string | null
+    userId: string | null
+    load: () => DoubaoCredentials | undefined
+  }
+
+  const accountsToCheck = (): SweepTarget[] => {
+    const view = listAccounts()
+    if (view.ok && view.accounts.length > 0) {
+      const targets = view.accounts
+        .filter((account) => account.signedIn && (account.inPool || account.active))
+        .map((account) => ({
+          id: account.id,
+          label: account.label,
+          userId: account.userId,
+          load: () => loadAccountCredentials(account.id),
+        }))
+      if (targets.length > 0) return targets
+    }
+    // No registry / no pool member: keep the old single-session behaviour.
+    return [{
+      id: '__active__',
+      label: null,
+      userId: null,
+      load: () => loadDoubaoCredentials(),
+    }]
+  }
 
   const sweep = async (): Promise<DoubaoCheckinView | null> => {
     if (stopped) return null
     if (!deps.enabled()) return null
     const day = beijingDayKey()
-    const accountKey = checkinAccountKey(loadDoubaoCredentials())
-    if (settledDayByAccount.get(accountKey) === day) return null
-    if (attemptsDay !== day || attemptsAccountKey !== accountKey) {
-      attemptsDay = day
-      attemptsAccountKey = accountKey
-      attempts = 0
-      lastFailed = false
-    }
-    if (attempts >= maxAttempts) return null
-    // Only a FAILED attempt is rate-limited; the first attempt of a fresh day
-    // runs immediately even if yesterday ended in failure.
-    if (lastFailed && Date.now() - lastAttemptAt < retryGapMs) return null
+    try {
+      prefetchAccountCredentials()
+    } catch { /* the registry may be unavailable; load() falls back below */ }
+    const targets = accountsToCheck()
+    let lastResult: DoubaoCheckinView | null = null
+    for (let index = 0; index < targets.length; index += 1) {
+      if (stopped) break
+      if (!deps.enabled()) break
+      if (campaignCoolingDown()) break
+      const target = targets[index]!
+      const credentials = target.load()
+      // The legacy single-session path has no stable account id; key its state
+      // by the session, exactly like the caches above, so switching accounts
+      // still settles each session independently.
+      const stateKey = target.id === '__active__'
+        ? (credentials !== undefined ? checkinAccountKey(credentials) : '__active__')
+        : target.id
+      if (settledDayByAccount.get(stateKey) === day) continue
+      let state = attemptsByAccount.get(stateKey)
+      if (state === undefined || state.day !== day) {
+        state = { day, attempts: 0, lastAttemptAt: 0, lastFailed: false }
+        attemptsByAccount.set(stateKey, state)
+      }
+      if (state.attempts >= maxAttempts) continue
+      // Only a FAILED attempt is rate-limited; the first attempt of a fresh day
+      // runs immediately even if yesterday ended in failure.
+      if (state.lastFailed && Date.now() - state.lastAttemptAt < retryGapMs) continue
 
-    /**
-     * Ask the panel first (cheap HTTP, no browser).
-     *
-     * Without this, a host restart forgot `settledDayByAccount` and the next
-     * tick launched a disposable browser just to learn the day was already
-     * claimed. The replay is idempotent server-side, so no second grant was
-     * issued — but the scheduler then recorded "自动签到已领取" AGAIN, and every
-     * restart (this host restarts often) added another check-in row to 活动记录
-     * for the same day. Reading the panel turns that into a quiet no-op.
-     *
-     * A panel read that merely failed ('failed') is not decisive: fall through
-     * to the browser claim, which is the path that can actually confirm a grant.
-     */
-    const panel = await readDoubaoCheckin().catch(() => undefined)
-    if (panel !== undefined && (panel.outcome === 'already' || panel.outcome === 'needs_login'
-      || panel.outcome === 'no_task' || panel.outcome === 'sealed')) {
-      rememberAccountValue(settledDayByAccount, accountKey, day)
-      return null
-    }
+      if (credentials === undefined || !credentials.ok) {
+        rememberAccountValue(settledDayByAccount, stateKey, day)
+        continue
+      }
 
-    attempts += 1
-    lastAttemptAt = Date.now()
+      /**
+       * Ask the panel first (cheap HTTP, no browser), per account.
+       *
+       * Without this, a host restart forgot `settledDayByAccount` and the next
+       * tick launched a disposable browser just to learn the day was already
+       * claimed. The replay is idempotent server-side, so no second grant was
+       * issued — but the scheduler then recorded "自动签到已领取" AGAIN, and every
+       * restart (this host restarts often) added another check-in row to 活动记录
+       * for the same day. Reading the panel turns that into a quiet no-op.
+       *
+       * A panel read that merely failed ('failed') is not decisive: fall through
+       * to the browser claim, which is the path that can actually confirm a grant.
+       */
+      const panel = await readDoubaoCheckin({ credentials }).catch(() => undefined)
+      if (panel !== undefined && (panel.outcome === 'already' || panel.outcome === 'needs_login'
+        || panel.outcome === 'no_task' || panel.outcome === 'sealed')) {
+        rememberAccountValue(settledDayByAccount, stateKey, day)
+        continue
+      }
 
-    const result = await claimDoubaoCheckin().catch(
-      () => view('failed', day, { error: 'claim threw' }),
-    )
-    // Only a grant THIS process landed is news worth a row. An 'already' here
-    // means the day was claimed elsewhere (e.g. the user pressed the button in
-    // the client) — recording it was what turned repeated restarts into a wall
-    // of identical check-in entries.
-    if (result.outcome === 'claimed') {
-      recordActivity({
-        category: 'checkin',
-        outcome: 'success',
-        title: '自动签到成功',
-        detail: result.rewardAmount === null ? result.day : `${result.day} · +${result.rewardAmount}`,
-        source: 'auto',
-      })
-    } else if (result.outcome === 'failed') {
-      recordActivity({
-        category: 'checkin',
-        outcome: 'error',
-        title: '自动签到失败',
-        detail: result.error ?? 'failed',
-        suggestion: '稍后会自动重试；连续失败可在豆包客户端确认登录态。',
-        source: 'auto',
-      })
+      state.attempts += 1
+      state.lastAttemptAt = Date.now()
+
+      const result = await claimDoubaoCheckin({
+        credentials,
+        ...(typeof target.userId === 'string' && target.userId !== ''
+          ? { expectedUserId: target.userId }
+          : {}),
+      }).catch(
+        () => view('failed', day, { error: 'claim threw' }),
+      )
+      const annotated: DoubaoCheckinView = {
+        ...result,
+        accountId: target.id,
+        account: target.label,
+      }
+      lastResult = annotated
+      // Only a grant THIS process landed is news worth a row. An 'already' here
+      // means the day was claimed elsewhere (e.g. the user pressed the button in
+      // the client) — recording it was what turned repeated restarts into a wall
+      // of identical check-in entries.
+      if (result.outcome === 'claimed') {
+        recordActivity({
+          category: 'checkin',
+          outcome: 'success',
+          title: '自动签到成功',
+          detail: result.rewardAmount === null ? result.day : `${result.day} · +${result.rewardAmount}`,
+          source: 'auto',
+          ...(target.id === '__active__' ? {} : { accountId: target.id }),
+          ...(target.label === null ? {} : { accountLabel: target.label }),
+        })
+      } else if (result.outcome === 'failed') {
+        recordActivity({
+          category: 'checkin',
+          outcome: 'error',
+          title: '自动签到失败',
+          detail: result.error ?? 'failed',
+          suggestion: '稍后会自动重试；连续失败可在豆包客户端确认登录态。',
+          source: 'auto',
+          ...(target.id === '__active__' ? {} : { accountId: target.id }),
+          ...(target.label === null ? {} : { accountLabel: target.label }),
+        })
+      }
+      deps.onResult?.(annotated)
+      // 'failed' stays unsettled on purpose: a transport blip must not cost the
+      // day's grant, so a later tick may try again -- within the budget above.
+      // Everything else is a definite answer for the day.
+      state.lastFailed = result.outcome === 'failed'
+      if (result.outcome !== 'failed') {
+        rememberAccountValue(settledDayByAccount, stateKey, day)
+      }
+      if (index < targets.length - 1 && !stopped && !campaignCoolingDown()) {
+        const span = Math.max(0, interAccountMaxMs - interAccountMinMs)
+        const gap = interAccountMinMs + Math.floor(Math.random() * (span + 1))
+        if (gap > 0) await sleep(gap)
+      }
     }
-    deps.onResult?.(result)
-    // 'failed' stays unsettled on purpose: a transport blip must not cost the
-    // day's grant, so a later tick may try again -- within the budget above.
-    // Everything else is a definite answer for the day.
-    lastFailed = result.outcome === 'failed'
-    if (result.outcome !== 'failed') {
-      rememberAccountValue(settledDayByAccount, accountKey, day)
-    }
-    return result
+    return lastResult
   }
 
   const schedule = (delay: number): void => {
