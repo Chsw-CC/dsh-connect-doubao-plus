@@ -37,14 +37,14 @@ export function DoubaoGatewaySection({ t }: { t: Translate }): ReactElement {
 
   useEffect(() => { void load() }, [load])
 
-  const act = useCallback(async (action: 'login' | 'logout'): Promise<void> => {
+  const act = useCallback(async (action: 'login' | 'logout', launchClient = false): Promise<void> => {
     setBusy(true)
     setDetail(null)
     try {
       const res = await fetch(DOUBAO_GATEWAY_AUTH_PATH, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...WRITE_HEADERS },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, ...(action === 'login' && launchClient ? { launch: true } : {}) }),
       })
       const body = await res.json() as DoubaoGatewayAuthView & { actionDetail?: string | null }
       setView(body)
@@ -101,12 +101,21 @@ export function DoubaoGatewaySection({ t }: { t: Translate }): ReactElement {
           <button
             type="button"
             className="dbq-btn"
+            disabled={busy || view?.signedIn === true}
+            onClick={() => void act('login', true)}
+          >
+            {t('gateway.loginClient')}
+          </button>
+          <button
+            type="button"
+            className="dbq-btn"
             disabled={busy || view?.signedIn !== true}
             onClick={() => void act('logout')}
           >
             {t('gateway.logout')}
           </button>
         </div>
+        <div className="dbq-note">{t('gateway.loginHint')}</div>
       </div>
       {(detail !== null || view?.detail != null) && (
         <div className="dbq-note dbq-warn">{detail ?? view?.detail}</div>

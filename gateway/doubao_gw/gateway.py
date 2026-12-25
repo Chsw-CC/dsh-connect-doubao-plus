@@ -1172,10 +1172,23 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     lines = [ln for ln in ep.read_text(encoding="utf-8").splitlines()
                              if not any(ln.strip().startswith(k + "=") for k in keys)]
                     ep.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            # "launch" starts the Doubao desktop client with a loopback CDP
+            # port first (the client must be signed in for the harvest to see a
+            # live session); a bare port number keeps the old attach behaviour.
+            launch = bool(body.get("launch"))
+            cmd = [sys.executable, "-m", "doubao_gw.identity", "--save"]
+            if launch:
+                cmd += ["--launch", "--port", port]
+                user_data = str(body.get("userDataDir") or "").strip()
+                if user_data:
+                    cmd += ["--user-data-dir", user_data]
+            else:
+                cmd += ["--cdp", port]
             proc = subprocess.run(
-                [sys.executable, "-m", "doubao_gw.identity", "--cdp", port, "--save"],
+                cmd,
                 cwd=str(Path(__file__).resolve().parent.parent),
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=300 if launch else 90,
             )
             ok = proc.returncode == 0
             if ok:

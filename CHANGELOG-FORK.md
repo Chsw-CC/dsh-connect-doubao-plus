@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.17.1 — 2026-12-25
+
+- **面板新增「客户端登录」按钮**：网关身份的获取方式从「只能附着已开调试端口的客户端」扩展为两种——「网关登录」附着已有 CDP 端口（保持原行为），「客户端登录」由网关执行 `python -m doubao_gw.identity --launch --port <port>` 自动拉起豆包客户端（可用 `userDataDir` 指定用户数据目录）后再采集登录态。后者解决「客户端没开调试口 → 面板报无法连接 CDP」的死路。
+- 链路打通：`gateway/doubao_gw/gateway.py` 的 `/admin/api/identity/login` 接受 `launch` / `cdp` / `userDataDir`；插件 `gatewayAuthAction(action, { launchClient, cdpPort })` 透传；路由 `POST /plugins/dsh-connect-doubao-plus/gateway-auth` 接受 `launch` / `cdp`。拉起模式超时放宽到 330 秒（客户端启动+扫码需要时间）。
+- 面板增加说明文案，区分两种登录方式的适用场景，并重申两者都只影响网关身份、不影响豆包 CLI 登录。
+- 实测：附着模式在无调试口时返回可执行的错误指引（`--launch`）；`identity/clear` 正常；恢复备份身份后 `identity/reload` 读到 11 个 Cookie。全量 92 文件 / 812 测试通过，locale 231 键。
+
 ## 1.17.0 — 2026-12-25
 
 - **修复面板「无法连接 doubao-gw / 未找到网关 admin token」的根因**：npm 包的 `files` 白名单**漏了 `gateway/`** —— 安装版根本没有网关代码，因此既无法启动也没有 `data/admin.json`。现在 `files` 含 `gateway`（`gateway/.gitignore` 排除 `data/`，只发代码不发本地状态）。

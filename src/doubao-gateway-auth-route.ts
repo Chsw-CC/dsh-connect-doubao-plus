@@ -36,12 +36,16 @@ export function registerDoubaoGatewayAuthRoute(ctx: { webServer: WebServerLike }
         json(res, 400, { error: 'invalid JSON body' })
         return
       }
-      const action = (body as { action?: unknown }).action
+      const payload = body as { action?: unknown; launch?: unknown; cdp?: unknown }
+      const action = payload.action
       if (action !== 'login' && action !== 'logout') {
         json(res, 400, { error: 'action must be "login" or "logout"' })
         return
       }
-      const result = await gatewayAuthAction(action)
+      const result = await gatewayAuthAction(action, {
+        launchClient: payload.launch === true,
+        ...(typeof payload.cdp === 'string' && payload.cdp !== '' ? { cdpPort: payload.cdp } : {}),
+      })
       json(res, result.actionOk ? 200 : 502, result)
     },
   })
