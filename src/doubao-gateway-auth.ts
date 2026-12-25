@@ -2,11 +2,10 @@
  * Gateway identity management (login / logout) and account-consistency check
  * against the Doubao CLI's own session.
  *
- * The companion gateway (`doubao-gw`) holds a web login Cookie so its HTTP
- * path can send `model_config.memory_profile_key: "1m"` and the credit /
- * check-in surfaces work. The CLI holds its own native login. Both must be
- * the SAME Doubao account for the "gateway opens a 1M session -> CLI resumes
- * it" handoff to stay on one account. This module reads both identities'
+ * The companion gateway (`doubao-gw`) holds a web login Cookie for its HTTP
+ * path (quota, check-in and session creation). The CLI holds its own native
+ * login. Both must be the SAME Doubao account for the "gateway opens a session
+ * -> CLI resumes it" handoff to stay on one account. This module reads both identities'
  * `user_id` and reports whether they match; login/logout drive the gateway's
  * admin `/identity/login` and `/identity/clear` endpoints.
  *

@@ -2,6 +2,11 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.16.4 — 2026-12-25
+
+- **清理面板中未实现的 1M 描述**：网关身份区块文案（中/英）与相关模块注释不再声称「HTTP 路径开启 1M 长会话」，改为如实描述「HTTP 路径的额度、签到与会话建立」。1M 上下文功能未实现，不在面板中体现。
+- **设置面板改为透明底色 · 液态玻璃**：`.dbq-card` 及内嵌行、按钮、模型项、徽章、标签栏、关于区块、代码块等 17 组样式改为半透明底色 + `backdrop-filter: blur(...) saturate(...)` + 折射高光与细玻璃描边，宿主表面透过模糊层可见；文字保留高对比度显式配色，兼容深色宿主。全量 `npm run check` 通过，locale 224 键。
+
 ## 1.16.3 — 2026-12-25
 
 - **网关建会话直接收入 `dsh-connect-doubao-plus` 项目，CLI 续接保持整洁**：会话与项目的绑定只能发生在创建时（事后 move 会被服务端以 712017004 拒绝）。新增 `gateway/doubao_gw/project.py`：按 `DSH_DOUBAO_PROJECT_ID` / `DSH_DOUBAO_PROJECT_NAME`（默认 `dsh-connect-doubao-plus`）通过 IM 命令 4605 查项目、缺失时用 4600 创建并缓存 id；`protocol.build_chat_body` 按插件已验证的字段在 `option.conversation_init_option.project_id`、`ext.conversation_init_option`、`ext.general_task_param`（含 `project_id` / `project_version` / `task_input_json.project_context`）同时写入，网关日志打印 `[project] binding new session to ...`。

@@ -11,8 +11,11 @@
  * card that inherited the host's theme variables would render unreadable the
  * moment the host renames one.
  *
- * Colours are checked for contrast against their own background (all text
- * pairs are >= 4.5:1, the WCAG AA threshold for body text).
+ * The card is a transparent liquid-glass surface: translucent layers with
+ * backdrop blur/saturation let the host surface show through, with a fine
+ * refractive highlight on the top edge and hairline borders between sections.
+ * Text keeps explicit high-contrast colours so it stays legible over any
+ * dark host backdrop (WCAG AA >= 4.5:1).
  *
  * Visual hierarchy: one soft surface for the card, one raised panel per quota
  * window, a hairline between sections, and exactly one loud element per row
@@ -23,11 +26,18 @@
  */
 export const DOUBAO_CARD_CSS = `
 .dbq-card { display: flex; flex-direction: column; gap: 16px; padding: 16px 18px;
-  border: 1px solid #262b33; border-radius: 14px; color: #e8eaed;
+  border: 1px solid rgba(255, 255, 255, .14); border-radius: 16px; color: #e8eaed;
+  /* Transparent liquid glass: the host surface shows through a blurred,
+     saturated translucent layer with a refractive top-edge highlight. */
   background:
-    radial-gradient(120% 150% at 0% 0%, rgba(74, 158, 255, .12), transparent 58%),
-    linear-gradient(180deg, #191c22 0%, #14161b 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 12px 30px -14px rgba(0, 0, 0, .8);
+    radial-gradient(120% 150% at 0% 0%, rgba(74, 158, 255, .14), transparent 58%),
+    radial-gradient(90% 80% at 100% 0%, rgba(255, 255, 255, .08), transparent 55%),
+    linear-gradient(160deg, rgba(255, 255, 255, .075) 0%, rgba(255, 255, 255, .025) 45%, rgba(10, 14, 22, .22) 100%);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+  backdrop-filter: blur(26px) saturate(170%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16),
+    inset 0 -1px 0 rgba(255, 255, 255, .04),
+    0 18px 42px -18px rgba(0, 0, 0, .72);
   font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
 
 .dbq-head { display: flex; align-items: baseline; justify-content: space-between;
@@ -40,21 +50,26 @@ export const DOUBAO_CARD_CSS = `
 .dbq-overview { display: flex; flex-direction: column; gap: 16px; }
 /* Hairline instead of a box per section: five bordered boxes read as a form,
    one card with dividers reads as a panel. */
-.dbq-section + .dbq-section { padding-top: 16px; border-top: 1px solid #21252c; }
+.dbq-section + .dbq-section { padding-top: 16px; border-top: 1px solid rgba(255, 255, 255, .09); }
 .dbq-section-title { font-weight: 600; font-size: 12px; letter-spacing: .05em;
   color: #b6bdc7; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* Counts and the plan name double as a pill, so they stop competing with the
    section label for the same visual weight. */
-.dbq-count { color: #a8bdd4; font-size: 11px; font-weight: 500; letter-spacing: 0;
-  background: #1e242c; border: 1px solid #2b323c; border-radius: 999px; padding: 1px 8px; }
+.dbq-count { color: #c2d6ee; font-size: 11px; font-weight: 500; letter-spacing: 0;
+  background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 999px; padding: 1px 8px;
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .dbq-note { color: #9aa0a6; font-size: 12px; }
 
 /* One raised panel per window: the row is the unit of the quota area, so it
    carries the surface instead of sitting bare on the card. */
 .dbq-row { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
-  background: #13161b; border: 1px solid #20242b; border-radius: 10px;
+  background: rgba(255, 255, 255, .045); border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 11px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .07);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
   transition: border-color .15s ease, background .15s ease; }
-.dbq-row:hover { border-color: #2c333d; background: #151920; }
+.dbq-row:hover { border-color: rgba(255, 255, 255, .18); background: rgba(255, 255, 255, .075); }
 .dbq-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .dbq-label { font-weight: 500; font-size: 12.5px; color: #dfe3e8; }
 /* The loud element of the row: what is left, at a size the eye lands on first. */
@@ -62,8 +77,8 @@ export const DOUBAO_CARD_CSS = `
 .dbq-figure-sub { color: #9aa0a6; font-size: 12px; font-weight: 400; }
 .dbq-row-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .dbq-meta { color: #9aa0a6; font-size: 11.5px; white-space: nowrap; }
-.dbq-bar { height: 8px; border-radius: 999px; background: #1c2027; overflow: hidden;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .03); }
+.dbq-bar { height: 8px; border-radius: 999px; background: rgba(0, 0, 0, .28); overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .08); }
 .dbq-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #60a5fa);
   box-shadow: 0 0 10px rgba(74, 158, 255, .4);
   transition: width .5s cubic-bezier(.22, .61, .36, 1), background .2s ease; }
@@ -81,10 +96,13 @@ export const DOUBAO_CARD_CSS = `
 .dbq-profile { color: #8b929b; font-size: 11.5px; word-break: break-all; }
 
 .dbq-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.dbq-btn { appearance: none; border: 1px solid #333a44; background: #20242b; color: #e8eaed;
+.dbq-btn { appearance: none; border: 1px solid rgba(255, 255, 255, .15);
+  background: rgba(255, 255, 255, .07); color: #eef2f7;
   border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 500; cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .09);
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
   transition: background .15s ease, border-color .15s ease, transform .06s ease; }
-.dbq-btn:hover:not(:disabled) { background: #272d36; border-color: #3f4956; }
+.dbq-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .13); border-color: rgba(255, 255, 255, .24); }
 .dbq-btn:active:not(:disabled) { transform: translateY(1px); }
 .dbq-btn:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
 .dbq-btn:disabled { opacity: .45; cursor: not-allowed; }
@@ -95,13 +113,16 @@ export const DOUBAO_CARD_CSS = `
 
 .dbq-models { display: flex; flex-direction: column; gap: 6px; }
 .dbq-model { display: flex; align-items: flex-start; gap: 9px; padding: 7px 10px; cursor: pointer;
-  border: 1px solid #20242b; border-radius: 8px; background: #13161b;
+  border: 1px solid rgba(255, 255, 255, .09); border-radius: 9px;
+  background: rgba(255, 255, 255, .04);
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
   transition: background .15s ease, border-color .15s ease; }
-.dbq-model:hover { background: #161a20; border-color: #2b323c; }
+.dbq-model:hover { background: rgba(255, 255, 255, .08); border-color: rgba(255, 255, 255, .17); }
 .dbq-model input[type=checkbox] { margin: 2px 0 0; flex: none; accent-color: #4a9eff; }
 .dbq-model-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dbq-model-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.dbq-badge { font-size: 11px; color: #9fb2c8; background: #1e242c; border: 1px solid #2f3641;
+.dbq-badge { font-size: 11px; color: #b6cae0; background: rgba(255, 255, 255, .07);
+  border: 1px solid rgba(255, 255, 255, .13);
   border-radius: 999px; padding: 0 7px; }
 /* The multiplier the client menu prints next to a model. Monospace-ish and
    narrow so a column of them lines up; a campaign tag is outlined instead of
@@ -112,16 +133,20 @@ export const DOUBAO_CARD_CSS = `
 /* The thinking ladder a model offers. A level the client declares but no real
    request has exercised yet is dimmed and dotted, never silently dropped. */
 .dbq-levels { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-.dbq-level { font-size: 11px; color: #8fa6bd; border: 1px solid #2f3641; border-radius: 6px;
-  padding: 0 5px; }
+.dbq-level { font-size: 11px; color: #a7bed6; border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 6px; padding: 0 5px; }
 .dbq-level-unverified { color: #7b8a99; border-style: dotted; }
 .dbq-model-desc { color: #9aa0a6; font-size: 11px; }
 .dbq-saved { color: #7fd18a; font-size: 12px; }
 .dbq-error { color: #ff9d99; font-size: 12px; }
 .dbq-install-hint { display: flex; flex-direction: column; gap: 4px; }
-.dbq-install-cmd { margin: 0; padding: 8px 10px; background: #161a20; border: 1px solid #262c35; border-radius: 6px; color: #cdd6e0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.dbq-install-cmd { margin: 0; padding: 8px 10px; background: rgba(0, 0, 0, .22);
+  border: 1px solid rgba(255, 255, 255, .10); border-radius: 7px; color: #d6dfea;
+  font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .dbq-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-.dbq-progress { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; background: #161a20; border: 1px solid #262c35; border-radius: 6px; color: #a8bdd4; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.dbq-progress { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px;
+  background: rgba(255, 255, 255, .05); border: 1px solid rgba(255, 255, 255, .10);
+  border-radius: 7px; color: #b6cbe1; font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .dbq-agent-doc { color: #8ab4f8; word-break: break-all; font-size: 11px; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -483,7 +508,7 @@ export const DOUBAO_CARD_CSS = `
    of an empty track. The underline is also the strongest "you are here" cue on a
    dark surface, where a filled pill only differs from the track by a few points. */
 .dbq-tabs { display: flex; gap: 18px; padding: 0; border: 0;
-  border-bottom: 1px solid #21252c; background: transparent; }
+  border-bottom: 1px solid rgba(255, 255, 255, .09); background: transparent; }
 .dbq-tab { position: relative; flex: 0 0 auto; padding: 0 2px 9px; border: 0;
   background: transparent; color: #8f969e; font: inherit; font-size: 12.5px;
   font-weight: 500; letter-spacing: .01em; cursor: pointer; white-space: nowrap;
@@ -531,15 +556,19 @@ export const DOUBAO_CARD_CSS = `
 
 .dbq-about-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .dbq-about-link { padding: 5px 11px; border-radius: 999px; font-size: 12px;
-  color: #b9c6d6; text-decoration: none; background: #161a20;
-  border: 1px solid #242a33; transition: border-color .15s ease, color .15s ease; }
-.dbq-about-link:hover { color: #e8eaed; border-color: #33404f; }
+  color: #c6d4e4; text-decoration: none; background: rgba(255, 255, 255, .06);
+  border: 1px solid rgba(255, 255, 255, .12);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  transition: border-color .15s ease, color .15s ease; }
+.dbq-about-link:hover { color: #eef2f7; border-color: rgba(255, 255, 255, .22); }
 
 /* Stretch plus space-between around a fixed-size QR: the copy column fills the
    row instead of ending in a band of empty card below the shorter side. */
 .dbq-about-group { display: flex; align-items: stretch; justify-content: space-between;
-  gap: 18px; padding: 15px 16px; border-radius: 11px;
-  background: #13161b; border: 1px solid #20242b; }
+  gap: 18px; padding: 15px 16px; border-radius: 12px;
+  background: rgba(255, 255, 255, .05); border: 1px solid rgba(255, 255, 255, .11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); }
 /* Centred, not spread: space-between pushed the title and the number to the
    row's edges, which read as three unrelated blocks instead of one paragraph. */
 .dbq-about-group-copy { display: flex; flex-direction: column; gap: 9px;
@@ -549,8 +578,8 @@ export const DOUBAO_CARD_CSS = `
 .dbq-about-group-number { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .dbq-about-group-label { color: #8d949c; font-size: 11.5px; }
 .dbq-about-group-value { padding: 1px 7px; border-radius: 6px; font-size: 12.5px;
-  font-weight: 600; letter-spacing: .02em; color: #dbe6f4; background: #1b2027;
-  border: 1px solid #262c35; text-decoration: none;
+  font-weight: 600; letter-spacing: .02em; color: #e4eefb; background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(255, 255, 255, .14); text-decoration: none;
   transition: color .15s ease, border-color .15s ease; }
 .dbq-about-group-value:hover { color: #fff; border-color: #3a6ea5; }
 /* The primary way in: the QR needs a phone, this works with one click. */
@@ -560,8 +589,8 @@ export const DOUBAO_CARD_CSS = `
   transition: filter .15s ease; }
 .dbq-about-group-join:hover { filter: brightness(1.08); }
 .dbq-about-copy { padding: 3px 9px; border-radius: 6px; cursor: pointer;
-  font: inherit; font-size: 11.5px; color: #9fb0c4; background: #1b2027;
-  border: 1px solid #262c35; transition: color .15s ease, border-color .15s ease; }
+  font: inherit; font-size: 11.5px; color: #b6c8dc; background: rgba(255, 255, 255, .07);
+  border: 1px solid rgba(255, 255, 255, .13); transition: color .15s ease, border-color .15s ease; }
 .dbq-about-copy:hover { color: #e8eaed; border-color: #33404f; }
 /* align-self: flex-start keeps the QR square while the copy column stretches;
    a stretched QR would render at the row's height and stop being square. */
@@ -581,7 +610,7 @@ export const DOUBAO_CARD_CSS = `
 .dbq-about-footer { display: flex; align-items: center; gap: 10px;
   color: #7d848c; font-size: 11.5px; }
 .dbq-about-version, .dbq-about-license { padding: 1px 7px; border-radius: 999px;
-  background: #161a20; border: 1px solid #22272f; }
+  background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .11); }
 .dbq-about-credit { color: #6f767e; font-size: 11.5px; }
 
 @media (max-width: 520px) {

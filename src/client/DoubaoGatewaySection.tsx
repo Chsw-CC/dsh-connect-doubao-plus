@@ -1,11 +1,11 @@
 /**
  * Companion gateway identity section (login / logout + CLI account consistency).
  *
- * The gateway maintains a web login so the HTTP path can request the 1M
- * context profile and read credit / check-in state. This section lets the user
- * sign the gateway in or out from the panel and shows whether the gateway and
- * Doubao CLI are logged into the same Doubao account — the precondition for
- * handing a gateway-created 1M session to `doubao --resume`.
+ * The gateway maintains a web login for HTTP-path quota, check-in and session
+ * creation. This section lets the user sign the gateway in or out from the
+ * panel and shows whether the gateway and Doubao CLI are logged into the same
+ * Doubao account — the precondition for handing a gateway-created session to
+ * `doubao --resume`.
  *
  * No cookie, token or admin secret is ever read or rendered here; only
  * non-secret summaries returned by GET/POST {DOUBAO_GATEWAY_AUTH_PATH}.
