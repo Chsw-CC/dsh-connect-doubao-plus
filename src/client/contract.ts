@@ -338,6 +338,16 @@ export interface DoubaoGatewayAuthView {
   cookieCount: number | null
   gatewayUrl: string
   detail: string | null
+  /** What the bundled-gateway lifecycle found or did (fresh installs). */
+  lifecycle?: {
+    gatewayDir: string | null
+    dataDir: string
+    url: string
+    initialised: boolean
+    reachable: boolean
+    action: string
+    detail: string | null
+  }
   /** Present on POST responses. */
   actionOk?: boolean
   actionDetail?: string | null

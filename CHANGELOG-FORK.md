@@ -2,6 +2,16 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.17.0 — 2026-12-25
+
+- **修复面板「无法连接 doubao-gw / 未找到网关 admin token」的根因**：npm 包的 `files` 白名单**漏了 `gateway/`** —— 安装版根本没有网关代码，因此既无法启动也没有 `data/admin.json`。现在 `files` 含 `gateway`（`gateway/.gitignore` 排除 `data/`，只发代码不发本地状态）。
+- **新增伴随网关生命周期管理** `src/doubao-gateway-lifecycle.ts`：定位随包网关目录 → 解析用户级数据目录（默认 `~/.dsh/doubao-gw`，可用 `dataDir` / `DOUBAO_GW_DATA_DIR` 覆盖）→ 缺失时 `python -m doubao_gw.cli init` 初始化（生成 `config.json` / `keys.json` / `admin.json`）→ 不可达时后台拉起 `python -m doubao_gw.gateway`（日志 `<dataDir>/gateway.log`）→ 回写 `~/.dsh/doubao-gw.json` 统一 url / dataDir / apiKey。全程幂等且不抛错。
+- **修正环境变量错配**：网关自身读取 `DOUBAO_GW_DATA` / `DOUBAO_GW_ENV`，而插件解析器用 `DOUBAO_GW_DATA_DIR`；此前只传后者会让网关回落到 `<repo>/data`，插件却在别处找 `admin.json`。现在子进程同时注入三个名字（`gatewayChildEnv`）。
+- **面板自愈与可诊断**：`gatewayAuthStatus()` 与 `gatewayAuthAction()` 先调用 `ensureGateway()`；视图新增 `lifecycle` 字段，面板显示「已自动初始化并启动 / 未找到 Python / 未找到网关代码」与网关数据目录，错误信息带上实际尝试的地址。
+- **实测**：隔离数据目录的全新安装模拟 —— `initialised: true`、`action: started`、`reachable: true`，`admin.json` 落在指定数据目录，插件侧 `gatewayAdminToken()` 立即可用。
+- **文案校对**（按实际功能）：卡片副标题与「关于」不再声称「扫码后纯 HTTP」，改为「对话走本机 CLI ACP，额度/签到/生图经伴随网关」；「关于」第四条由已移除的桌面桥接改为「网关会话收入项目 + CLI 接管」；签到未登录提示改为指向「扫码获取网页会话」；CLI 安装说明改为「从 npm 官方源安装」。新增 5 组网关生命周期中英文案（共 229 键）。
+- 新增 `tests/doubao-gateway-lifecycle.test.ts`（9 项：随包目录定位、数据目录优先级、admin.json 读取与损坏、状态行）。全量 92 文件 / 812 测试通过。
+
 ## 1.16.4 — 2026-12-25
 
 - **清理面板中未实现的 1M 描述**：网关身份区块文案（中/英）与相关模块注释不再声称「HTTP 路径开启 1M 长会话」，改为如实描述「HTTP 路径的额度、签到与会话建立」。1M 上下文功能未实现，不在面板中体现。

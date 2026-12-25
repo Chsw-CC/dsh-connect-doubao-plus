@@ -23,7 +23,7 @@ const FEATURE_KEYS = [
   'about.feature.models',
   'about.feature.quota',
   'about.feature.tools',
-  'about.feature.desktop',
+  'about.feature.project',
 ] as const
 
 export interface DoubaoAboutProps {

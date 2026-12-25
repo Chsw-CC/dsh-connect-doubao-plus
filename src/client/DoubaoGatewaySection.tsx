@@ -72,6 +72,22 @@ export function DoubaoGatewaySection({ t }: { t: Translate }): ReactElement {
       {view?.sameAccountAsCli === false && (
         <div className="dbq-note dbq-warn">{t('gateway.differentAccount')}</div>
       )}
+      {/* Fresh installs have no gateway running: say what the lifecycle did
+          instead of leaving the user with a bare "fetch failed". */}
+      {view?.lifecycle !== undefined && view.lifecycle.action !== 'already-running' && (
+        <div className={view.lifecycle.reachable ? 'dbq-note' : 'dbq-note dbq-warn'}>
+          {view.lifecycle.action === 'started'
+            ? t('gateway.lifecycleStarted')
+            : view.lifecycle.action === 'python-missing'
+              ? t('gateway.lifecyclePython')
+              : view.lifecycle.gatewayDir === null
+                ? t('gateway.lifecycleMissing')
+                : (view.lifecycle.detail ?? t('gateway.lifecycleRunning'))}
+        </div>
+      )}
+      {view?.lifecycle !== undefined && (
+        <div className="dbq-note">{t('gateway.lifecycleDataDir', { path: view.lifecycle.dataDir })}</div>
+      )}
       <div className="dbq-row">
         <div className="dbq-row-head">
           <button
