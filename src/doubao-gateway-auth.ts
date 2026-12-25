@@ -167,6 +167,7 @@ export async function gatewayAuthStatus(): Promise<GatewayAuthView> {
  */
 export async function gatewayAuthAction(
   action: 'login' | 'logout',
+  options: { launchClient?: boolean; cdpPort?: string } = {},
 ): Promise<GatewayAuthView & { actionOk: boolean; actionDetail: string | null }> {
   // The bundled gateway may not be running yet (fresh install): bring it up
   // before asking it for anything, so the panel never reports a bare
@@ -182,14 +183,22 @@ export async function gatewayAuthAction(
     }
   }
   const endpoint = action === 'login' ? 'identity/login' : 'identity/clear'
+  // Login may need to start the desktop client itself (fresh machines have no
+  // CDP port open); the gateway then launches it with a loopback debug port.
+  const requestBody = action === 'login'
+    ? JSON.stringify({
+        ...(options.launchClient === true ? { launch: true } : {}),
+        ...(options.cdpPort !== undefined && options.cdpPort !== '' ? { cdp: options.cdpPort } : {}),
+      })
+    : '{}'
   let actionOk = false
   let actionDetail: string | null = null
   try {
     const res = await fetch(`${cfg.url}/admin/api/${endpoint}`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: '{}',
-      signal: AbortSignal.timeout(120_000),
+      body: requestBody,
+      signal: AbortSignal.timeout(options.launchClient === true ? 330_000 : 120_000),
     })
     const body = await res.json().catch(() => ({})) as { ok?: boolean; detail?: string; error?: { message?: string } }
     actionOk = res.ok && body.ok === true
