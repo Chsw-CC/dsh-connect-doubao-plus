@@ -2,6 +2,15 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.19.0 — 2026-12-25
+
+- **生图接口恢复可用**：网关 `build_chat_body` 现在把 `imageGen` / `musicGen` / `videoGeneration` 技能轮次按创作模式组装（`agent_mode=1`、`mode_id="3"`、`conversation_mode=2`、去掉 `general_task_param`、关闭深度思考、补 `input_token_limit=256k`），与 `dsh-doubao-dock` 的 `buildWorkBody` 对齐；`BlockCollector` / `_image_urls_from_block` 新增解析 `10010 gen_image_block` 与 `10084 rich_media_layout_block`，优先取 `image_ori_raw` 并按资源路径去重。实测流式与非流式均返回 `doubao_images`，新增 3 项协议回归测试。
+- **ACP 会话收入 `dsh-connect-doubao-plus` 项目**：豆包 CLI 的 `session/new` 只暴露 `_permissions / model / effort`，没有项目绑定入口。配置了 `projectId` / `projectName` 时，ACP 首轮改由网关 HTTP 建会话（出生即带 `conversation_init_option.project_id`），并把服务端数字会话 ID 交给 `doubao --resume` 续接；网关不可用时回退原生 ACP。网关与插件的项目列表同时从 `dsh-doubao-dock` 交叉移植 `has_more / next_cursor` 分页和重复游标保护，避免项目超过一页时漏配。本机设置补上 `projectName: "dsh-connect-doubao-plus"`。
+- **修复豆包 CLI 600 秒意外截断**：ACP 硬超时从 600 秒提到 3600 秒、空闲超时提到 600 秒，同步覆盖 `ACP_TURN_HARD_MS`、`AcpClient.prompt`、`cliResumeConversation` 以及网关 `acp_chat.py` / `acp.py` / `config.py` / `gateway.py`。
+- **中断后维持原豆包会话**：取消或异常退出时仍发送 `session/cancel`，但不再调用 `manager.forget` 丢弃会话映射，下一轮通过 `session/load` 恢复同一 CLI / 豆包会话；插件与网关同步调整。
+- **超长会话（数小时）与静默期不再误中断**：插件与网关的 ACP 客户端此前有一个 5 分钟空闲看门狗，即使 `session/prompt` 正在进行，只要 CLI 超过 5 分钟没有输出（长时间推理、等待工具结果以外的静默期）就直接 reject 整轮；现改为空闲看门狗只回收**无进行中请求**的 CLI 子进程，进行中的 RPC 由自己的超时与单轮看门狗管理。单轮预算放宽到 30 分钟静默 / 12 小时硬上限，并支持 `DSH_DOUBAO_ACP_IDLE_MS`、`DSH_DOUBAO_ACP_HARD_MS` 环境变量覆盖（`0` 表示禁用）。`--resume` 同步放宽到 12 小时；网关 `config.py` / `acp_chat.py` / `acp.py` 同步调整并支持 `0` 禁用计时器。
+- 新增 `tests/acp-project-bootstrap.test.ts`、`tests/doubao-acp-integration.test.ts` 回归用例与网关 `tests/test_project.py`、`tests/test_acp.py`；全量 95 文件测试通过，真实网关 + CLI 冒烟通过。
+
 ## 1.18.1 — 2026-12-25
 
 - **修复对话 400 `no usable message content`**：DSH 声明大量工具时，`buildToolContract` 会把**每个工具的完整 JSON schema** 写进提示词契约，契约本身就能超过 220 KB 的请求预算；`fitPromptToByteBudget` 于是算出 `budget <= 0`，把每一轮都裁剪成空串，shim 直接返回 400 —— 即使用户只发了一句话。

@@ -29,7 +29,7 @@ import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
 
 /** Default idle reclaim window for the CLI subprocess (ms). */
-export const ACP_IDLE_EXIT_MS = 5 * 60 * 1000
+export const ACP_IDLE_EXIT_MS = 30 * 60 * 1000
 /** Single-request default timeout (ms); prompt turns carry their own. */
 export const ACP_DEFAULT_TIMEOUT_MS = 120_000
 /** spawn → initialize handshake budget (ms). */
@@ -173,7 +173,7 @@ export function acpModelId(rawId: string): string {
 interface PendingEntry {
   resolve: (value: Record<string, unknown>) => void
   reject: (error: unknown) => void
-  timer: NodeJS.Timeout
+  timer: NodeJS.Timeout | null
 }
 
 export interface AcpClientOptions {
@@ -367,7 +367,7 @@ export class AcpClient {
     this.initialized = false
     this.openSessions.clear()
     for (const entry of pending) {
-      clearTimeout(entry.timer)
+      if (entry.timer !== null) clearTimeout(entry.timer)
       entry.reject(new AcpError(
         `豆包 CLI 进程退出（${reason}）${this.lastStderr === '' ? '' : `: ${this.lastStderr}`}`,
         'acp_exit',
@@ -412,7 +412,7 @@ export class AcpClient {
     const entry = this.pending.get(id)
     if (entry === undefined) return
     this.pending.delete(id)
-    clearTimeout(entry.timer)
+    if (entry.timer !== null) clearTimeout(entry.timer)
     this.activity(null)
     const err = msg.error as { code?: number; message?: string } | undefined
     if (err !== undefined && err !== null) entry.reject(translateAcpError(err))
@@ -539,12 +539,11 @@ export class AcpClient {
       return
     }
     if (Date.now() < this.idleDeadline) return
-    if (this.pending.size > 0) {
-      // A turn is in flight: reject the pending requests instead of killing the
-      // shared CLI process (CodeRabbit: don't orphan a live process).
-      this.onIdleTimeout()
-      return
-    }
+    // An in-flight RPC owns its own timeout and per-turn idle watchdog. The
+    // client's idle window exists to reclaim an UNUSED subprocess, not to
+    // abort a long generation or a silent tool execution — doing so cut off
+    // multi-hour sessions whenever a silent gap exceeded 5 minutes.
+    if (this.pending.size > 0) return
     this.stop()
   }
 
@@ -553,7 +552,7 @@ export class AcpClient {
     this.pending.clear()
     this.idleDeadline = null
     for (const entry of entries) {
-      clearTimeout(entry.timer)
+      if (entry.timer !== null) clearTimeout(entry.timer)
       entry.reject(new AcpError(`豆包 CLI 空闲超时，已中断本轮。`, 'acp_timeout', 504))
     }
   }
@@ -565,16 +564,16 @@ export class AcpClient {
     }
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id)
         reject(new AcpError(`豆包 CLI 在 ${Math.round(timeoutMs / 1000)} 秒内没有完成 ${method}`, 'acp_timeout', 504))
-      }, timeoutMs)
-      timer.unref?.()
+      }, timeoutMs) : null
+      timer?.unref?.()
       this.pending.set(id, { resolve, reject, timer })
       const sent = this.send({ jsonrpc: '2.0', id, method, params })
       if (!sent) {
         this.pending.delete(id)
-        clearTimeout(timer)
+        if (timer !== null) clearTimeout(timer)
         reject(new AcpError('豆包 CLI 进程不可用', 'acp_unavailable', 502))
         return
       }
@@ -629,7 +628,7 @@ export class AcpClient {
     return this.request('session/set_mode', { sessionId, modeId })
   }
 
-  async prompt(sessionId: string, text: string, timeoutMs = 600_000): Promise<Record<string, unknown>> {
+  async prompt(sessionId: string, text: string, timeoutMs = 43_200_000): Promise<Record<string, unknown>> {
     return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, timeoutMs)
   }
 
@@ -651,7 +650,7 @@ export class AcpClient {
     const entries = [...this.pending.values()]
     this.pending.clear()
     for (const entry of entries) {
-      clearTimeout(entry.timer)
+      if (entry.timer !== null) clearTimeout(entry.timer)
       entry.reject(new AcpError('豆包 CLI 已停止', 'acp_stopped', 502))
     }
     if (child !== null) {

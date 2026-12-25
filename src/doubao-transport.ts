@@ -23,9 +23,11 @@
  *      gateway URL/key is configured, else `direct`.
  *
  * `managedEgress()` is the predicate the shim/upstream use for the stateless
- * short-circuits (single synthetic account, no conversation resume, no project
- * binding): it is true for BOTH `acp` and `gateway`, because neither exposes the
- * per-turn conversation/project surface the direct path drives.
+ * short-circuits (single synthetic account, no direct-path conversation resume,
+ * no direct-path project binding): it is true for BOTH `acp` and `gateway`.
+ * Project binding is still available on the managed paths: `acpStreamChat`
+ * bootstraps a project-bound conversation through `gatewayStreamChat`, and the
+ * companion gateway resolves/creates `dsh-connect-doubao-plus` by name.
  *
  * @module dsh-connect-doubao-plus/transport
  */

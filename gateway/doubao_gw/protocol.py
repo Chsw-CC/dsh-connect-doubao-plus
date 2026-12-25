@@ -33,6 +33,8 @@ DEEP_THINK_OFF = 0
 DEEP_THINK_ON = 3
 THINKING_BLOCK_TYPE = 10040
 CREATION_BLOCK_TYPE = 2074
+GEN_IMAGE_BLOCK_TYPE = 10010
+RICH_MEDIA_LAYOUT_BLOCK_TYPE = 10084
 BLOCK_TEXT = 10000
 BLOCK_ATTACHMENT = 10052
 
@@ -217,16 +219,28 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
     level = preset.pick_effort(effort, cfg["routing"].get("reasoning_default"))
     if deep_think is None:
         deep_think = bool(preset.deep_think)
-    work = preset.is_work
-    agent_mode = preset.agent_mode
-    mode_id = preset.mode_id
+    # Skill turns (imageGen / musicGen / videoGeneration) ride the creation shape:
+    # work-mode markers (agent_mode=1, mode_id="3", conversation_mode=2), no
+    # general_task_param, no deep thinking, and input_token_limit=256k, matching
+    # dock's buildWorkBody(requestMode:'chat', skill:'imageGen'). Carrying the
+    # carrier preset's chat task (server_do_compare) or 10001 thinking makes
+    # Doubao answer as a plain chat turn instead of emitting a 2074 creation block.
+    skill_turn = bool(skill)
+    work = preset.is_work or skill_turn
+    agent_mode = 1 if skill_turn else preset.agent_mode
+    mode_id = "3" if skill_turn else preset.mode_id
     local_message_id = uid()
     local_conversation_id = "local_" + uid()
-    task = build_task_param(local_message_id, prompt, identity, cfg) if work else {"server_do_compare": True}
+    if skill_turn:
+        task = None
+    elif work:
+        task = build_task_param(local_message_id, prompt, identity, cfg)
+    else:
+        task = {"server_do_compare": True}
     # Bind a new session to its Doubao project AT CREATION: the server rejects
     # post-hoc move_conversation with 712017004. Fields transcribed from the
     # plugin's verified doubao-upstream.ts buildChatBody().
-    if project_id:
+    if project_id and task is not None:
         task["project_id"] = project_id
         task["project_version"] = "0"
         task["task_input_json"] = json.dumps({
@@ -239,8 +253,10 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
                 "folders": [],
             },
         }, ensure_ascii=False)
-    ndt = _need_deep_think(preset, deep_think)
+    ndt = DEEP_THINK_OFF if skill_turn else _need_deep_think(preset, deep_think)
     model_extra = _wire_model_extra_params(preset, level)
+    if skill_turn:
+        model_extra.setdefault("input_token_limit", "256k")
     block = {
         "block_type": BLOCK_TEXT,
         "block_id": uid(),
@@ -260,7 +276,7 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
         "agent_mode": str(agent_mode),
         "use_deep_think": str(ndt),
         "sub_conv_firstmet_type": "1",
-        "general_task_param": json.dumps(task, ensure_ascii=False),
+        **({"general_task_param": json.dumps(task, ensure_ascii=False)} if task is not None else {}),
         "collection_id": "",
         "is_finish": "1",
         "conversation_init_option": json.dumps({
@@ -312,10 +328,10 @@ def build_chat_body(preset, prompt: str, identity: DoubaoIdentity, cfg: dict,
             "shared_app_name": "",
             "shared_app_id": "",
             "sse_recv_event_options": {"support_chunk_delta": True},
-            "support_lazy_fetch_stream": True,
+            "support_lazy_fetch_stream": not skill_turn,
             "is_ai_playground": False,
             "is_old_user": True,
-            "general_task_param": task,
+            **({"general_task_param": task} if task is not None else {}),
             "recovery_option": {"is_recovery": False, "req_create_time_sec": int(time.time()), "append_sse_event_scene": 0},
             "message_storage_type": 0,
             "related_deleted_message_ids": {},
@@ -533,6 +549,41 @@ class BlockCollector:
         self.last_summaries: dict[str, str] = {}
         self.active_target: str | None = None
         self.saw_thinking = False
+        self.image_keys: set[str] = set()
+        self.pending_images: list[str] = []
+        self.pending_image_keys: set[str] = set()
+
+    def _collect_images(self, block_type: int, content: dict, images: list):
+        urls = _image_urls_from_block(block_type, content)
+        if not urls:
+            return
+        if block_type == GEN_IMAGE_BLOCK_TYPE:
+            # 10010 carries a watermarked/downscaled preview. Hold it until the
+            # stream ends; a 2074/10084 block with the original asset supersedes it.
+            for url in urls:
+                key = _image_asset_key(url)
+                if key not in self.image_keys and key not in self.pending_image_keys:
+                    self.pending_image_keys.add(key)
+                    self.pending_images.append(url)
+            return
+        self.pending_images.clear()
+        self.pending_image_keys.clear()
+        for url in urls:
+            key = _image_asset_key(url)
+            if key not in self.image_keys:
+                self.image_keys.add(key)
+                images.append(url)
+
+    def flush_pending_images(self) -> list:
+        out = []
+        for url in self.pending_images:
+            key = _image_asset_key(url)
+            if key not in self.image_keys:
+                self.image_keys.add(key)
+                out.append(url)
+        self.pending_images.clear()
+        self.pending_image_keys.clear()
+        return out
 
     @staticmethod
     def _snapshot_delta(prev: str, new: str) -> str:
@@ -562,15 +613,8 @@ class BlockCollector:
             is_thinking = block_type == THINKING_BLOCK_TYPE or (parent_id != "" and parent_id in self.thinking_ids)
             if block_type == THINKING_BLOCK_TYPE and block_id:
                 self.thinking_ids.add(block_id)
-            if block_type == CREATION_BLOCK_TYPE:
-                content = node.get("content") if isinstance(node.get("content"), dict) else {}
-                creations = ((content.get("creation_block") or {}).get("creations")) or []
-                if isinstance(creations, list):
-                    for raw in creations:
-                        url = _image_url_of(raw)
-                        if url:
-                            images.append(url)
             content = node.get("content") if isinstance(node.get("content"), dict) else {}
+            self._collect_images(block_type, content, images)
             tb = content.get("text_block") if isinstance(content.get("text_block"), dict) else None
             th = content.get("thinking_block") if isinstance(content.get("thinking_block"), dict) else None
             if is_thinking:
@@ -669,19 +713,75 @@ class BlockCollector:
         self.collect(payload, thinking, answer, [])
 
 
+def _image_asset_key(url: str) -> str:
+    """Identity of the generated asset, ignoring signed/template URL variants."""
+    try:
+        path = urllib.parse.urlparse(url).path or url
+    except Exception:
+        path = url
+    return path.split("~", 1)[0]
+
+
+def _first_url(value) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item:
+                return item
+            if isinstance(item, dict):
+                for key in ("url", "uri"):
+                    u = item.get(key)
+                    if isinstance(u, str) and u:
+                        return u
+    return None
+
+
+def _image_urls_from_block(block_type: int, content: dict) -> list[str]:
+    if block_type == CREATION_BLOCK_TYPE:
+        block = content.get("creation_block")
+        raws = block.get("creations") if isinstance(block, dict) else None
+    elif block_type == GEN_IMAGE_BLOCK_TYPE:
+        block = content.get("gen_image_block")
+        raws = block.get("images") if isinstance(block, dict) else None
+    elif block_type == RICH_MEDIA_LAYOUT_BLOCK_TYPE:
+        block = content.get("rich_media_layout_block")
+        raws = block.get("media") if isinstance(block, dict) else None
+    else:
+        return []
+    if not isinstance(raws, list):
+        return []
+    urls = []
+    for raw in raws:
+        if not isinstance(raw, dict):
+            continue
+        if block_type == GEN_IMAGE_BLOCK_TYPE:
+            # 10010 gen_image_block.images[]: {uri, thumb_url, full_size_url[]}
+            url = _first_url(raw.get("full_size_url")) or _first_url(raw.get("uri")) or _image_url_of(raw)
+        else:
+            # 2074 creation_block.creations[] and 10084 rich_media_layout_block.media[]
+            # both nest the artwork under image / creation.image.
+            url = _image_url_of(raw)
+        if url:
+            urls.append(url)
+    return urls
+
+
 def _image_url_of(raw) -> str | None:
     if not isinstance(raw, dict):
         return None
     image = raw.get("image")
     if not isinstance(image, dict):
+        creation = raw.get("creation")
+        if isinstance(creation, dict):
+            image = creation.get("image")
+    if not isinstance(image, dict):
         return None
-    for key in ("image_ori", "image_preview", "image_thumb"):
+    for key in ("image_ori_raw", "image_ori", "image_preview", "image_thumb"):
         node = image.get(key)
         if isinstance(node, dict) and isinstance(node.get("url"), str) and node["url"]:
             return node["url"]
-    if isinstance(image.get("url"), str) and image["url"]:
-        return image["url"]
-    return None
+    return _first_url(image.get("url")) or _first_url(image.get("uri"))
 
 
 # --------------------------- usage extraction helper -----------------------
@@ -764,7 +864,11 @@ class MainStreamDecoder:
         return self._handle_frames(frames)
 
     def finish(self):
-        return self._handle_frames(self.parser.finish())
+        out = self._handle_frames(self.parser.finish())
+        pending = self.blocks.flush_pending_images()
+        if pending:
+            out.append(("images", pending))
+        return out
 
     def _handle_frames(self, frames):
         out = []
@@ -870,6 +974,9 @@ class MainStreamDecoder:
             if isinstance(end_type, int):
                 if end_type in (1, 2, 3):
                     self.ended = True
+                    pending = self.blocks.flush_pending_images()
+                    if pending:
+                        out.append(("images", pending))
                     out.append(("end", {"end_type": end_type}))
             return out
 

@@ -26,16 +26,27 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { AcpClient, AcpError, type AcpErrorCode } from './doubao-acp.ts'
 import { cliResumeConversation, gatewayConversationFor } from './doubao-cli-handoff.ts'
+import { gatewayStreamChat } from './doubao-gateway.ts'
 import type { DoubaoChatResult, DoubaoUpstreamError, StreamCallbacks } from './doubao-upstream.ts'
 import type { ChatRequestOptions } from './doubao-upstream.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 
 const TOOL_FENCE_RE = /```doubao-tool[\s\S]*?```\s*$/
 
-/** Idle window before an in-flight ACP turn is cancelled (ms). */
-export const ACP_TURN_IDLE_MS = 180_000
-/** Hard ceiling for a single ACP turn (ms). */
-export const ACP_TURN_HARD_MS = 10 * 60 * 1000
+/**
+ * Timeout budget for a single ACP turn. Both are env-tunable; `0` disables the
+ * watchdog so an arbitrarily long (multi-hour) session is never cut off.
+ * Defaults allow 30 minutes of silence and 12 hours for one turn — long agent
+ * runs and slow tool executions routinely exceed the old 10/600s limits.
+ */
+function turnBudget(envName: string, fallback: number): number {
+  const raw = process.env[envName]?.trim()
+  if (raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+export const ACP_TURN_IDLE_MS = turnBudget('DSH_DOUBAO_ACP_IDLE_MS', 30 * 60 * 1000)
+export const ACP_TURN_HARD_MS = turnBudget('DSH_DOUBAO_ACP_HARD_MS', 12 * 60 * 60 * 1000)
 
 /** Map the shim's string reasoning level onto an ACP `effort` config value. */
 export function effortFromOptions(level: string | number | undefined | null): string | undefined {
@@ -284,7 +295,12 @@ export class AcpChatSession {
     }
   }
 
-  /** Forget a session mapping (used when a turn is cancelled mid-flight). */
+  /**
+   * Forget a session mapping (explicit conversation reset only).
+   *
+   * An interrupted turn must NOT drop the mapping: the next turn calls
+   * `session/load` to revive the same CLI history on the Doubao side.
+   */
   forget(cwd: string, modelKey: string, conversationId: string): void {
     this.client.dropSession(this.keyOf(cwd, modelKey, conversationId))
   }
@@ -405,6 +421,23 @@ export async function acpStreamChat(
   // conversation id. ACP session/load only accepts local UUIDs, so continue
   // such conversations via `doubao --resume <id> -p` WITHOUT declaring --model.
   const handoff = gatewayConversationFor(options.conversationId)
+  // ACP CLI has no project-binding option (`session/new` exposes only
+  // `_permissions` / `model` / `effort`). The companion gateway creates every
+  // new HTTP conversation inside the `dsh-connect-doubao-plus` project and
+  // echoes its numeric `doubao_conversation_id`, which the CLI can resume.
+  // Bootstrap the FIRST turn of a tracked DSH conversation through the gateway
+  // so the Doubao-side thread is born inside the project; later turns take the
+  // `--resume` handoff above. If the gateway is unavailable, fall back to ACP.
+  if (handoff === undefined && options.conversationId !== undefined && options.project !== undefined) {
+    try {
+      const bootstrap = await gatewayStreamChat(prompt, options, ErrorCtor)
+      if (bootstrap.text !== '' || bootstrap.images.length > 0) {
+        return bootstrap
+      }
+    } catch {
+      /* gateway unavailable: continue on the native ACP path */
+    }
+  }
   if (handoff !== undefined) {
     const handoffId = handoff.conversationId
     options.callbacks?.onAccepted?.()
@@ -497,7 +530,7 @@ export async function acpStreamChat(
       })
 
       idleTimer = setInterval(() => {
-        if (Date.now() - lastActivity > ACP_TURN_IDLE_MS) {
+        if (ACP_TURN_IDLE_MS > 0 && Date.now() - lastActivity > ACP_TURN_IDLE_MS) {
           cancelFlag.cancelled = true
           try { client.cancel(sid) } catch { /* best effort */ }
         }
@@ -520,12 +553,11 @@ export async function acpStreamChat(
       try {
         const promptResult = await client.prompt(sid, turnPrompt, ACP_TURN_HARD_MS)
         const stopReason = promptResult.stopReason
-        // CodeRabbit: ACP v1 returns a normal prompt response with stopReason
-        // 'cancelled' when the turn was cancelled — not an RPC error. Treat it as
-        // an interruption, not a success: drop the mapping so the next turn does
-        // not resume a half-finished history.
+        // ACP v1 returns a normal prompt response with stopReason 'cancelled'
+        // when the turn was cancelled — not an RPC error. Treat it as an
+        // interruption, not a success, but KEEP the session mapping so the next
+        // turn resumes the same Doubao conversation via `session/load`.
         if (stopReason === 'cancelled' || cancelFlag.cancelled) {
-          manager.forget(cwd, modelKey, conversationId)
           throw new ErrorCtor('本轮生成已取消', undefined, false, { kind: 'upstream', local: true })
         }
         completed = true
@@ -543,12 +575,12 @@ export async function acpStreamChat(
           images: [],
         }
       } finally {
-        // CodeRabbit: on any exit that is not a clean completion, cancel the CLI's
-        // running turn (the RPC timeout alone only rejects our Promise; the CLI
-        // would keep generating / running tools) and drop the session mapping.
+        // On any exit that is not a clean completion, cancel the CLI's running
+        // turn (the RPC timeout alone only rejects our Promise; the CLI would
+        // keep generating / running tools). Keep the session mapping so the
+        // Doubao-side conversation survives interruption and can be resumed.
         if (!completed) {
           try { client.cancel(sid) } catch { /* best effort */ }
-          manager.forget(cwd, modelKey, conversationId)
         }
         offUpdate()
         offActivity()

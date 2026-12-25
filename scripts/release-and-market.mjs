@@ -70,9 +70,15 @@ function run(command, args, options = {}) {
     log(`  (dry) ${command} ${args.join(' ')}`)
     return ''
   }
-  log(`  $ ${command} ${args.join(' ')}`)
+  // cmd.exe does not preserve argv boundaries: an unquoted `-m chore(release): v1.19.0`
+  // splits into three arguments and `v1.19.0` becomes a pathspec. Quote every
+  // argument that cmd.exe would otherwise split.
+  const shellArgs = NEEDS_SHELL
+    ? args.map((a) => /[\s():"'&|^<>%]/.test(String(a)) ? `"${String(a).replace(/"/g, '\\"')}"` : String(a)).join(' ')
+    : args.join(' ')
+  log(`  $ ${command} ${shellArgs}`)
   try {
-    return execFileSync(command, args, {
+    return execFileSync(NEEDS_SHELL ? `${command} ${shellArgs}` : command, NEEDS_SHELL ? [] : args, {
       cwd: options.cwd ?? ROOT,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -82,7 +88,7 @@ function run(command, args, options = {}) {
     })
   } catch (error) {
     const detail = [error?.stdout, error?.stderr].filter(Boolean).join('\n').trim()
-    fail(`${command} ${args.join(' ')} failed:\n${detail || error?.message}`)
+    fail(`${command} ${shellArgs} failed:\n${detail || error?.message}`)
   }
 }
 

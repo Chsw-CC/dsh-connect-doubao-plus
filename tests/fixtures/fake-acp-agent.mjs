@@ -21,6 +21,7 @@
 import { createInterface } from 'node:readline'
 
 const slow = process.env.FAKE_ACP_SLOW === '1'
+const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
 let cancelled = false
 let pendingPromptId = null
 
@@ -86,6 +87,16 @@ rl.on('line', (line) => {
       const sessionId = params?.sessionId
       pendingPromptId = id
       cancelled = false
+      if (silentMs > 0) {
+        // Silent generation / tool execution: no updates at all until the turn ends.
+        setTimeout(() => {
+          if (!cancelled && pendingPromptId === id) {
+            pendingPromptId = null
+            send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+          }
+        }, silentMs)
+        break
+      }
       const emit = async () => {
         // Thought chunk arrives immediately (so a mid-turn abort still sees it).
         notify('session/update', {

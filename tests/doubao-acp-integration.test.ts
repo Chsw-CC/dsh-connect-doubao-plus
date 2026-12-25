@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { AcpClient } from '../src/doubao-acp.ts'
-import { AcpChatSession, acpStreamChat } from '../src/doubao-acp-chat.ts'
+import { AcpChatSession, ACP_TURN_HARD_MS, ACP_TURN_IDLE_MS, acpStreamChat } from '../src/doubao-acp-chat.ts'
 import { DoubaoUpstreamError } from '../src/doubao-upstream.ts'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -109,6 +109,46 @@ describe('acpStreamChat against a fake agent', () => {
     setTimeout(() => controller.abort(), 30)
     await expect(promise).rejects.toThrow(DoubaoUpstreamError)
   }, 15_000)
+
+  it('keeps the Doubao session alive after an interrupted turn', async () => {
+    const client = makeClient({ FAKE_ACP_SLOW: '1' })
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const opts = { modelKey: '9', workDir: here, client, session, conversationId: 'interrupted-chat' }
+    const controller = new AbortController()
+    const promise = acpStreamChat('slow', { ...opts, signal: controller.signal }, DoubaoUpstreamError)
+    setTimeout(() => controller.abort(), 30)
+    await expect(promise).rejects.toThrow(DoubaoUpstreamError)
+    // The next turn must resume the same CLI session instead of opening a new one.
+    expect(client.getSession(`${here}|9|interrupted-chat`)).toBe('fake-session-1')
+  }, 15_000)
+
+  it('allows long agent turns beyond the old 600s ceiling', () => {
+    expect(ACP_TURN_HARD_MS).toBeGreaterThanOrEqual(12 * 60 * 60 * 1000)
+    expect(ACP_TURN_IDLE_MS).toBeGreaterThanOrEqual(30 * 60 * 1000)
+  })
+
+  it('does not abort a silent in-flight turn on the client idle watchdog', async () => {
+    // A 100ms idle window expires many times during a 700ms silent generation.
+    // The client's idle watchdog must reclaim only UNUSED subprocesses, never
+    // reject an in-flight session/prompt RPC.
+    const client = new AcpClient({
+      exe: process.execPath,
+      args: [FAKE_AGENT],
+      idleMs: 100,
+      workspaceRoot: here,
+      sessionMapPath: join(here, `.fake-acp-sessions-silent-${process.pid}.json`),
+      logger: () => {},
+      env: { FAKE_ACP_SILENT_MS: '700' },
+    })
+    liveClients.push(client)
+    await client.ensureStarted()
+    const { sessionId } = await client.newSession(here)
+    // timeoutMs=0 disables the RPC timer; the 100ms client idle window still
+    // expires several times while the fake agent stays silent for 700ms.
+    const result = await client.prompt(sessionId, 'silent', 0)
+    expect(result.stopReason).toBe('end_turn')
+  })
 })
 
 describe('AcpClient lifecycle against a fake agent', () => {

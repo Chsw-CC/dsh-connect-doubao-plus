@@ -136,7 +136,7 @@ export function cliResumeConversation(
   try {
     const raw = execFileSync(exe, args, {
       encoding: 'utf8',
-      timeout: options.timeoutMs ?? 600_000,
+      timeout: options.timeoutMs ?? 43_200_000,
       windowsHide: true,
       maxBuffer: 20 * 1024 * 1024,
     })

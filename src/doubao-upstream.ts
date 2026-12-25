@@ -2929,36 +2929,59 @@ export async function listProjects(
   options: ProjectCallOptions = {},
 ): Promise<DoubaoProjectSummary[]> {
   if (managedEgress()) return []
-  const body = await postImCommand(
-    credentials,
-    PROJECT_LIST_ENDPOINT,
-    4605,
-    'list_projects_uplink_body',
-    {
-      limit: 50,
-      include_invisible_projects: true,
-      sort_type: 1,
-      group_conversation_filter_param: { exclude_archive: true },
-    },
-    options,
-  )
-  const downlink = body.list_projects_downlink_body as { projects?: unknown } | undefined
-  const rows = Array.isArray(downlink?.projects) ? downlink.projects : []
-  return rows.flatMap((row): DoubaoProjectSummary[] => {
-    if (row === null || typeof row !== 'object') return []
+  // Cross-optimised from dsh-doubao-dock's project.ts/client.ts: follow
+  // `has_more` / `next_cursor` so a project beyond the first 50 is found and
+  // repeated cursors cannot spin forever.
+  const out: DoubaoProjectSummary[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | number | undefined
+  for (let page = 0; page < 20; page += 1) {
+    options.signal?.throwIfAborted?.()
+    const body = await postImCommand(
+      credentials,
+      PROJECT_LIST_ENDPOINT,
+      4605,
+      'list_projects_uplink_body',
+      {
+        limit: 50,
+        include_invisible_projects: true,
+        sort_type: 1,
+        group_conversation_filter_param: { exclude_archive: true },
+        ...(cursor !== undefined ? { cursor } : {}),
+      },
+      options,
+    )
+    const downlink = body.list_projects_downlink_body as {
+      projects?: unknown
+      has_more?: unknown
+      next_cursor?: unknown
+    } | undefined
+    const rows = Array.isArray(downlink?.projects) ? downlink.projects : []
+    for (const row of rows) {
+      if (row === null || typeof row !== 'object') continue
     const record = row as { project_id?: unknown; name?: unknown; conversation_count?: unknown; status?: unknown }
-    if (typeof record.project_id !== 'string') return []
+    if (typeof record.project_id !== 'string') continue
     // `include_invisible_projects: true` also returns tombstones — deleted
     // projects linger with an empty name and `status` 0 (2026-11-29: two rows
     // stayed for minutes after a delete). Filtering them keeps "find project by
     // name" from matching a phantom and keeps the doctor listing honest.
-    if (record.status !== undefined && Number(record.status) !== 1) return []
-    return [{
+    if (record.status !== undefined && Number(record.status) !== 1) continue
+    out.push({
       projectId: record.project_id,
       name: typeof record.name === 'string' ? record.name : '',
       conversationCount: Number(record.conversation_count ?? 0) || 0,
-    }]
-  })
+    })
+    }
+    const more = downlink?.has_more === true || downlink?.has_more === 1 || downlink?.has_more === '1'
+    if (!more) return out
+    const next = downlink?.next_cursor
+    if (typeof next !== 'string' && typeof next !== 'number') return out
+    const key = String(next)
+    if (seenCursors.has(key)) return out
+    seenCursors.add(key)
+    cursor = next
+  }
+  return out
 }
 
 /**

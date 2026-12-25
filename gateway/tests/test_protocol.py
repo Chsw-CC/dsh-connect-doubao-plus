@@ -138,6 +138,24 @@ class TestFlattenAndBodies(unittest.TestCase):
         self.assertEqual(b2["option"]["model_config"]["reasoning_effort"], 5)
         self.assertEqual(b2["option"]["aggregate_params"]["conversation_mode"], "1")
 
+    def test_skill_turn_body_shape(self):
+        p = self.preset(id="doubao-fast", model_item_key="0", menu_type="use_deep_think", agent_mode=2, mode_id="1", deep_think=False, task_only=False, model_extra_params={}, reasoning_effort=3,
+                        reasoning_options=[{"level": 3, "name": "低"}, {"level": 4, "name": "中"}, {"level": 5, "name": "高"}])
+        b = build_chat_body(p, "生成图片：一只橘猫", self.ident, self.cfg, skill="imageGen", project_id="proj-1", project_name="P")
+        opt = b["option"]
+        self.assertEqual(opt["agent_mode"], 1)
+        self.assertEqual(opt["need_deep_think"], 0)
+        self.assertEqual(opt["conversation_mode"], 2)
+        self.assertEqual(opt["conversation_init_ext"]["mode_id"], "3")
+        self.assertEqual(opt["model_config"]["model_extra_params"].get("input_token_limit"), "256k")
+        self.assertFalse(opt["support_lazy_fetch_stream"])
+        self.assertNotIn("general_task_param", opt)
+        self.assertNotIn("project_id", opt["conversation_init_option"])
+        self.assertNotIn("general_task_param", b["ext"])
+        self.assertEqual(b["ext"]["agent_mode"], "1")
+        self.assertEqual(b["ext"]["use_deep_think"], "0")
+        self.assertEqual(__import__("json").loads(b["ext"]["input_skill"]), {"skill_id": "3", "skill_type": 3, "variables": {}})
+
     def test_seed_lite_extra_params(self):
         p = self.preset(id="doubao-2.1-lite", model_item_key="seed-lite-7b", reasoning_effort=8,
                         reasoning_options=[{"level": 8, "name": "自动"}, {"level": 3, "name": "低"}, {"level": 5, "name": "高"}])
@@ -200,6 +218,35 @@ class TestStreamDecoders(unittest.TestCase):
         self.assertEqual("".join(p[1] for p in parts if p[0] == "reasoning"), "Step 1. Step 2.")
         self.assertEqual("".join(p[1] for p in parts if p[0] == "content"), "Hello world!")
         self.assertTrue(dec.ended)
+
+    def test_main_decoder_image_blocks(self):
+        import json as _j
+        dec = MainStreamDecoder()
+        frames = [
+            ("STREAM_CHUNK", {"patch_op": [{"patch_value": {"content_block": [{"block_type": 10010, "block_id": "g1", "is_finish": False, "content": {"gen_image_block": {"summary": "正在生成图片"}}}]}}]}),
+            ("STREAM_CHUNK", {"patch_op": [{"patch_value": {"content_block": [{"block_type": 10010, "block_id": "g1", "is_finish": True, "content": {"gen_image_block": {"images": [{"uri": "https://cdn.example/a.png~tplv-downsize", "full_size_url": ["https://cdn.example/a.png~tplv-downsize"]}]}}}]}}]}),
+            ("STREAM_CHUNK", {"patch_op": [{"patch_value": {"content_block": [{"block_type": 10084, "block_id": "r1", "is_finish": True, "content": {"rich_media_layout_block": {"media": [{"type": 6, "creation": {"type": 1, "image": {"image_ori_raw": {"url": "https://cdn.example/a.png~tplv-raw"}, "image_ori": {"url": "https://cdn.example/a.png~tplv-ori"}, "image_thumb": {"url": "https://cdn.example/a.png~tplv-thumb"}}}}]}}}]}}]}),
+            ("SSE_REPLY_END", {"end_type": 1}),
+        ]
+        parts = []
+        for ev, data in frames:
+            parts.extend(dec.feed(f"event:{ev}\ndata:{_j.dumps(data)}\n\n".encode()))
+        images = [u for p in parts if p[0] == "images" for u in p[1]]
+        self.assertEqual(images, ["https://cdn.example/a.png~tplv-raw"])
+        self.assertTrue(dec.ended)
+
+    def test_main_decoder_gen_image_only_flushes_at_end(self):
+        import json as _j
+        dec = MainStreamDecoder()
+        frames = [
+            ("STREAM_CHUNK", {"patch_op": [{"patch_value": {"content_block": [{"block_type": 10010, "block_id": "g1", "is_finish": True, "content": {"gen_image_block": {"images": [{"uri": "https://cdn.example/b.png~tplv-downsize"}]}}}]}}]}),
+            ("SSE_REPLY_END", {"end_type": 1}),
+        ]
+        parts = []
+        for ev, data in frames:
+            parts.extend(dec.feed(f"event:{ev}\ndata:{_j.dumps(data)}\n\n".encode()))
+        images = [u for p in parts if p[0] == "images" for u in p[1]]
+        self.assertEqual(images, ["https://cdn.example/b.png~tplv-downsize"])
 
     def test_main_decoder_stream_error_classification(self):
         dec = MainStreamDecoder()
