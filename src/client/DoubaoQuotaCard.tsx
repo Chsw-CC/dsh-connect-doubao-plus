@@ -23,7 +23,8 @@
  * @module dsh-connect-doubao-plus/client-card
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactElement } from 'react'
+import type { ReactElement, RefObject } from 'react'
+import { observeCardTheme } from './theme.ts'
 import {
   DOUBAO_CHECKIN_PATH,
   DOUBAO_ENABLED_MODELS_FIELD,
@@ -154,6 +155,21 @@ function useCardStyles(): void {
     el.textContent = DOUBAO_CARD_CSS
     document.head?.appendChild(el)
   }, [])
+}
+
+/**
+ * Keep the card's palette in step with the host's panel background.
+ *
+ * `observeCardTheme` measures what is actually painted behind the element and
+ * tags it `data-dbq-theme`, which is what switches the stylesheet's light
+ * override layer on. Returns a disposer wired to the effect's cleanup.
+ */
+function useCardTheme<T extends HTMLElement>(ref: RefObject<T | null>): void {
+  useEffect(() => {
+    const node = ref.current
+    if (node === null) return
+    return observeCardTheme(node)
+  }, [ref])
 }
 
 /**
@@ -354,6 +370,8 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const t = (props.t ?? fallbackT) as T
   const scope = props.settingsScope
   useCardStyles()
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  useCardTheme(cardRef)
 
   const [quota, setQuota] = useState<DoubaoQuotaView | undefined>(undefined)
   const [quotaLoading, setQuotaLoading] = useState(true)
@@ -875,7 +893,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const quotaFailure = quotaFetchError ?? quota?.error ?? null
 
   return (
-    <div className="dbq-card">
+    <div className="dbq-card" ref={cardRef}>
       <div className="dbq-head">
         <span className="dbq-title">{t('card.title')}</span>
         <span className="dbq-sub">{t('card.subtitle')}</span>
