@@ -38,6 +38,7 @@ afterEach(() => {
 })
 import { DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure } from '../src/doubao-upstream.ts'
 import { buildPrompt, fitPromptToByteBudget, overflowIfOversized } from '../src/doubao-shim.ts'
+import { DOUBAO_CONTRACT_BUDGET_BYTES } from '../src/doubao-prompt.ts'
 
 const first = { role: 'user', content: '第一句话' }
 
@@ -76,8 +77,12 @@ describe('710020202 — a continuation the server rejects', () => {
     }))
     const contract = 'x'.repeat(139_000)
     const fit = fitPromptToByteBudget(turns, contract)
-    const bytes = Buffer.byteLength(buildPrompt(fit.messages), 'utf8') + Buffer.byteLength(contract, 'utf8')
-    expect(bytes).toBeLessThanOrEqual(220_000)
+    // The fitter budgets against the CAPPED contract (a 139 KB contract must not
+    // be able to starve the transcript), so the prompt itself stays inside the
+    // ceiling; whether the full contract can still be appended is the caller's
+    // decision (the shim checks it and drops the contract when it cannot fit).
+    const promptBytes = Buffer.byteLength(fit.prompt, 'utf8')
+    expect(promptBytes).toBeLessThanOrEqual(220_000 - 8_192 - DOUBAO_CONTRACT_BUDGET_BYTES)
     expect(fit.dropped).toBeGreaterThan(0)
     // The turn being answered is never dropped.
     expect(fit.messages[fit.messages.length - 1]!.content).toContain('第199轮')
@@ -88,11 +93,15 @@ describe('710020202 — a continuation the server rejects', () => {
     // vibes: one more turn must break the budget, and the returned prompt must
     // be exactly what buildPrompt would produce for those turns.
     const turn = 'A'.repeat(998)
-    const turns = Array.from({ length: 120 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content: turn }))
+    // 240 turns ≈ 240 KB: with the contract capped at 24 KB the budget is
+    // ~188 KB, so this still overflows and exercises the drop path (120 turns
+    // would now fit entirely, which is the point of the cap).
+    const turns = Array.from({ length: 240 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content: turn }))
     const contract = 'x'.repeat(120_000)
     const fit = fitPromptToByteBudget(turns, contract)
     const kept = Buffer.byteLength(buildPrompt(fit.messages), 'utf8')
-    const budget = 220_000 - 8_192 - contract.length
+    // The contract is capped, so the arithmetic budget uses the capped size.
+    const budget = 220_000 - 8_192 - Math.min(contract.length, DOUBAO_CONTRACT_BUDGET_BYTES)
     expect(kept).toBeLessThanOrEqual(budget)
     // Minimality: putting back the newest DROPPED turn must break the budget,
     // otherwise the fitter dropped history it did not have to.

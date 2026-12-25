@@ -2,8 +2,8 @@ import { DOUBAO_IMAGE_MODEL_ID } from './doubao-catalog.ts'
 import { toolResultAsText } from './doubao-tools.ts'
 import type { TokenizableToolCall } from './doubao-tokens.ts'
 
-const DOUBAO_BODY_SAFETY_BYTES = 8_192
-const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+export const DOUBAO_BODY_SAFETY_BYTES = 8_192
+export const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
 const TURN_SEPARATOR = '\n\n'
 
 /** Text blocks enter the prompt. Image blocks are uploaded separately. */
@@ -190,12 +190,24 @@ function clipTurn<T extends PromptMessage>(message: T, budget: number): { messag
   return { message: clipped, prompt }
 }
 
+/**
+ * Bytes the tool contract may claim before it starts eating the transcript.
+ *
+ * DSH declares dozens of tools and the contract embeds every one's full JSON
+ * schema, which alone can exceed the request budget. When that happens the
+ * fitter's remaining budget goes <= 0 and EVERY turn clips to nothing, so the
+ * turn failed with "no usable message content" even though the user had just
+ * typed a sentence. Capping the contract keeps the transcript reachable.
+ */
+export const DOUBAO_CONTRACT_BUDGET_BYTES = 24_000
+
 /** Keep the longest suffix under the prompt budget, including the tool contract. */
 export function fitPromptToByteBudget<T extends PromptMessage>(
   messages: readonly T[],
   contractText: string,
 ): PromptFit<T> {
-  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText)
+  const contractBytes = Math.min(Buffer.byteLength(contractText), DOUBAO_CONTRACT_BUDGET_BYTES)
+  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - contractBytes
   const turns: string[] = []
   let used = 0
   let keepFrom = 0
@@ -209,9 +221,23 @@ export function fitPromptToByteBudget<T extends PromptMessage>(
     if (used + bytes > budget) {
       if (turns.length === 0) {
         const clipped = clipTurn(message, budget)
-        return clipped === undefined
-          ? { messages: [], dropped: messages.length, truncated: true, prompt: '' }
-          : {
+        if (clipped === undefined) {
+          // Last resort: ship SOMETHING rather than an empty prompt, which the
+          // shim would reject as "no usable message content" and the user would
+          // see as a failed turn with no explanation.
+          const raw = flattenContent(message.content)
+          const hardClipped = utf8Tail(raw, Math.max(1_024, budget))
+          if (hardClipped.trim() !== '') {
+            return {
+              messages: messages.slice(index),
+              dropped: index,
+              truncated: true,
+              prompt: hardClipped,
+            }
+          }
+          return { messages: [], dropped: messages.length, truncated: true, prompt: '' }
+        }
+        return {
               messages: [clipped.message, ...messages.slice(index + 1)],
               dropped: index,
               truncated: true,

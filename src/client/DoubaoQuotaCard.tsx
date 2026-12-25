@@ -1113,13 +1113,19 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </div>
       </div>
 
-      {/* ---- account status ---- */}
+      {/* ---- web-session status (quota / check-in / image generation) ----
+           Deliberately NOT a global "account" verdict: chat rides the CLI's own
+           login and the companion gateway keeps its own identity, both shown in
+           their own sections. This block only reports the sealed WEB session
+           that the quota / check-in / image paths need, so a dead web session no
+           longer reads as "your Doubao login is broken". */}
       <div className="dbq-section">
         <div className="dbq-section-title"><span>{t('account.title')}</span></div>
         <div className="dbq-state">
           <span className={`dbq-dot${stateTone}`} />
           <span className="dbq-state-text">{stateText}</span>
         </div>
+        <div className="dbq-note">{t('account.scopeNote')}</div>
         {quota?.profile !== undefined && (
           <div className="dbq-profile">{t('account.profile')}: {quota.profile}</div>
         )}
