@@ -2,6 +2,14 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.18.0 — 2026-12-25
+
+- **面板 UI 改为宿主设计令牌驱动（参照插件市场设置面板）**：设置面板与插件市场卡片都用宿主的 `--dsw-alias-*` 令牌体系，本卡片此前自带一套私有暗色调色板（64 个硬编码色值）。现改为读取同一套令牌：新增卡片级变量层 `--dbq-text / --dbq-text-2 / --dbq-text-3 / --dbq-surface / --dbq-surface-2 / --dbq-surface-tile / --dbq-line(-soft/-strong) / --dbq-hover / --dbq-accent / --dbq-ok / --dbq-warn / --dbq-bad / --dbq-radius(-sm/-lg)`，全部绑定 `var(--dsw-alias-label-*, --dsw-alias-bg-*, --dsw-alias-border-l*, --dsw-alias-state-*, --dsw-radius-*)` 并保留原暗色值作为回退。80 处色值映射为令牌，圆角映射到宿主半径（8/12/16px）。
+- **液态玻璃随之自适应**：卡片背景的三处渐变与内高光改用 `color-mix(in srgb, var(--dbq-*) …)` 从令牌派生，同一套规则在暗色宿主上仍是玻璃、在亮色宿主上自动变浅，不再依赖固定暗色渐变。
+- **背景亮度自动适配（兜底）**：新增 `src/client/theme.ts`，测量卡片背后实际生效的背景色（沿祖先链混合半透明层）并计算 WCAG 相对亮度，给根元素打 `data-dbq-theme="light|dark"`；`useCardTheme` 在卡片挂载时接管，并监听宿主 class/style 变化、系统配色变化与自身尺寸变化。样式表底部的亮色覆盖层作为宿主未提供令牌时的兜底。
+- 修复 `parseCssColor` 的 `#abc` 短写解析（此前按切片长度判断分支，会把 `#abc` 读成 `r=171,g=12,b=NaN`）；现按整体长度分支，`#abc → #aabbcc`。
+- 新增 `tests/client-theme.test.ts`（9 项：颜色解析、亮度排序、祖先混合、明暗判定、打标签幂等、空元素容错），用最小假元素树覆盖，无需 jsdom。全量 93 文件 / 821 测试通过，`npm run check` 全绿。
+
 ## 1.17.1 — 2026-12-25
 
 - **面板新增「客户端登录」按钮**：网关身份的获取方式从「只能附着已开调试端口的客户端」扩展为两种——「网关登录」附着已有 CDP 端口（保持原行为），「客户端登录」由网关执行 `python -m doubao_gw.identity --launch --port <port>` 自动拉起豆包客户端（可用 `userDataDir` 指定用户数据目录）后再采集登录态。后者解决「客户端没开调试口 → 面板报无法连接 CDP」的死路。
