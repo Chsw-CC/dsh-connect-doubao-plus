@@ -113,7 +113,15 @@ import {
   type InboundTool,
 } from './doubao-tools.ts'
 import { resolveChatUsage, type TokenizableToolCall } from './doubao-tokens.ts'
-import { buildImagePrompt, fitPromptToByteBudget, flattenContent, isImageModel, type PromptFit } from './doubao-prompt.ts'
+import {
+  buildImagePrompt,
+  DOUBAO_BODY_SAFETY_BYTES,
+  DOUBAO_PROMPT_BUDGET_BYTES,
+  fitPromptToByteBudget,
+  flattenContent,
+  isImageModel,
+  type PromptFit,
+} from './doubao-prompt.ts'
 import { releaseText, remainderSeparator, unsentRemainder, FENCE_HOLD_CHARS } from './doubao-live-text.ts'
 import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 import {
@@ -2098,6 +2106,9 @@ function createTurnStopper(): {
       // The tool contract is appended to the prompt, so it has to be known before
       // the transcript is fitted under the byte ceiling.
       const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
+      // The contract is capped inside fitPromptToByteBudget; when the transcript
+      // still came out empty, retry WITHOUT it before giving up, because a
+      // starved contract is the one input we control.
       const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
       // Hard backstop: compaction reasons in tokens against the declared window,
       // but Doubao rejects on request BYTES — and the contract is invisible to
@@ -2117,11 +2128,26 @@ function createTurnStopper(): {
       // 实测白等 1 分 54 秒才出图。这里只取最后一条 user 消息。
       // `fitted.prompt` is the assembly the fitter already produced; rebuilding
       // it here would re-walk (and re-allocate) the whole transcript for nothing.
-      const promptBody = imageModel
+      let promptBody = imageModel
         ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
         : fitted.prompt ?? ''
-      if (!promptBody) {
-        writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
+      if (promptBody === '' && !imageModel && emulatedContractText !== '') {
+        // The tool contract very likely consumed the whole byte budget. Retry
+        // without it: a turn with no tools beats a turn that cannot be sent.
+        const retry = fitPromptToByteBudget(outgoing, '')
+        promptBody = retry.prompt ?? ''
+        if (promptBody !== '' && retry.dropped > 0) {
+          process.stderr.write(
+            `[fit] contract dropped to fit transcript: kept=${retry.messages.length} `
+              + `contract=${Buffer.byteLength(emulatedContractText, 'utf8')}B\n`,
+          )
+        }
+      }
+      if (promptBody === '') {
+        writeOpenAIError(
+          res, 400, 'invalid_request',
+          'no usable message content',
+        )
         return
       }
       /**
@@ -2130,7 +2156,10 @@ function createTurnStopper(): {
        * with its own server-side search skill instead). Never append tool schemas
        * to image-generation prompts, or Doubao replies in text instead of drawing.
        */
-      const prompt = emulate
+      const contractApplied = emulate && promptBody !== '' && emulatedContractText !== ''
+        && Buffer.byteLength(promptBody, 'utf8') + Buffer.byteLength(emulatedContractText, 'utf8')
+          <= DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES
+      const prompt = emulate && contractApplied
         ? `${promptBody}${emulatedContractText}`
         : promptBody
       /**

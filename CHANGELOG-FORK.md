@@ -2,6 +2,15 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.18.1 — 2026-12-25
+
+- **修复对话 400 `no usable message content`**：DSH 声明大量工具时，`buildToolContract` 会把**每个工具的完整 JSON schema** 写进提示词契约，契约本身就能超过 220 KB 的请求预算；`fitPromptToByteBudget` 于是算出 `budget <= 0`，把每一轮都裁剪成空串，shim 直接返回 400 —— 即使用户只发了一句话。
+  - `fitPromptToByteBudget` 现在按 `min(契约, DOUBAO_CONTRACT_BUDGET_BYTES=24 KB)` 计算预算，契约再大也留出至少一半预算给正文；
+  - 单轮裁剪失败时新增兜底：直接从最新消息硬裁剪出非空提示词，绝不返回空串；
+  - shim 在正文仍为空且存在契约时，**去掉契约重试一次**，并在拼接前校验「正文 + 契约」是否仍在预算内（放不下就不附契约）。
+- **账号状态区块不再冒充全局登录态**：该区块此前叫「账号状态」，实际读的是**网页密封会话**（额度 / 签到 / 生图所需），而对话早已走 CLI 自己的登录、网关另有身份——于是出现「CLI 与网关都显示已登录，这里却说登录态已失效，请重新扫码」。现改名为「网页会话（额度 / 签到 / 生图）」，`session_dead` / `signed_out` / `unreadable` 三条文案都点明「仅影响额度、签到与生图；对话走豆包 CLI，不受影响」，并新增说明指向 CLI 与网关两个区块。
+- 新增 `tests/doubao-prompt-budget.test.ts`（4 项：构造超出预算的契约、契约超预算仍返回可用提示词、保留最新轮并报告丢弃数、契约上限留足正文空间）；同步更新 `tests/session.test.ts` 两个按旧「契约不限量」语义编写的用例。全量 94 文件 / 825 测试通过，locale 232 键。
+
 ## 1.18.0 — 2026-12-25
 
 - **面板 UI 改为宿主设计令牌驱动（参照插件市场设置面板）**：设置面板与插件市场卡片都用宿主的 `--dsw-alias-*` 令牌体系，本卡片此前自带一套私有暗色调色板（64 个硬编码色值）。现改为读取同一套令牌：新增卡片级变量层 `--dbq-text / --dbq-text-2 / --dbq-text-3 / --dbq-surface / --dbq-surface-2 / --dbq-surface-tile / --dbq-line(-soft/-strong) / --dbq-hover / --dbq-accent / --dbq-ok / --dbq-warn / --dbq-bad / --dbq-radius(-sm/-lg)`，全部绑定 `var(--dsw-alias-label-*, --dsw-alias-bg-*, --dsw-alias-border-l*, --dsw-alias-state-*, --dsw-radius-*)` 并保留原暗色值作为回退。80 处色值映射为令牌，圆角映射到宿主半径（8/12/16px）。
