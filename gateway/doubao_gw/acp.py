@@ -99,7 +99,7 @@ def acp_model_id(raw_id: str) -> str:
 class AcpClient:
     """One `doubao acp serve` subprocess, lazily started and idle-reclaimed."""
 
-    def __init__(self, exe: str | None = None, idle_seconds: float = 300.0,
+    def __init__(self, exe: str | None = None, idle_seconds: float = 1800.0,
                  permission: str = "allow_once", logger=None, workspace_root: str | None = None):
         self.exe = exe or find_cli()
         self.args = ["acp", "serve"]
@@ -288,12 +288,12 @@ class AcpClient:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                # Only stop the CLI when there is no pending prompt; an in-flight
-                # prompt should be cancelled (session/cancel), not killed.
+                # An in-flight RPC owns its own timeout and per-turn idle watchdog.
+                # The client's idle window exists to reclaim an UNUSED subprocess,
+                # not to abort a long generation or a silent tool execution.
                 if self.pending:
-                    self._on_idle_timeout()
-                else:
-                    self.stop()
+                    return
+                self.stop()
                 return
             time.sleep(min(remaining, 5.0))
 
@@ -376,9 +376,11 @@ class AcpClient:
             self.next_id += 1
         event = threading.Event()
         box: dict = {}
-        timer = threading.Timer(timeout, lambda: (box.update({"timeout": True}), event.set()))
-        timer.daemon = True
-        timer.start()
+        timer = None
+        if timeout > 0:
+            timer = threading.Timer(timeout, lambda: (box.update({"timeout": True}), event.set()))
+            timer.daemon = True
+            timer.start()
         entry = {
             "resolve": lambda r: (box.update({"result": r}), event.set()),
             "reject": lambda e: (box.update({"error": e}), event.set()),
@@ -390,11 +392,13 @@ class AcpClient:
         if not sent:
             with self.lock:
                 self.pending.pop(rid, None)
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
         self.touch()
-        event.wait(timeout + 2)
-        timer.cancel()
+        event.wait(None if timeout <= 0 else timeout + 2)
+        if timer is not None:
+            timer.cancel()
         if box.get("error") is not None:
             raise box["error"]
         if box.get("timeout"):
@@ -440,7 +444,7 @@ class AcpClient:
     def set_mode(self, session_id: str, mode_id: str) -> dict:
         return self.request("session/set_mode", {"sessionId": session_id, "modeId": mode_id})
 
-    def prompt(self, session_id: str, text: str, timeout: float = 600.0) -> dict:
+    def prompt(self, session_id: str, text: str, timeout: float = 43200.0) -> dict:
         return self.request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}, timeout=timeout)
 
     def cancel(self, session_id: str):

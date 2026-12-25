@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,22 @@ def make_preset(**kw):
 
 
 class TestAcpModelId(unittest.TestCase):
+    def test_idle_watchdog_keeps_inflight_prompt(self):
+        """A silent in-flight session/prompt must not be rejected by idle reclaim."""
+        import threading as _threading
+        client = object.__new__(AcpClient)
+        client.lock = _threading.RLock()
+        client._idle_lock = _threading.Lock()
+        client.pending = {}
+        reject = MagicMock()
+        client.pending[1] = {"reject": reject, "timer": None}
+        client._idle_deadline = time.monotonic() - 1
+        with patch.object(client, "stop") as stop:
+            client._watchdog_loop()
+        reject.assert_not_called()
+        stop.assert_not_called()
+        self.assertIn(1, client.pending)
+
     def test_prefix_and_slug(self):
         self.assertEqual(acp_model_id("person-glm-5-4"), "acp-glm-5-4")
         self.assertEqual(acp_model_id("person-deepseek-v4.1-flash"), "acp-deepseek-v4-1-flash")

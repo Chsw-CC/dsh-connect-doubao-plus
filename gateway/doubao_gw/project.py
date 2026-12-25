@@ -49,20 +49,46 @@ def _im_cmd(ident, cfg, path: str, cmd: int, uplink_key: str, uplink_body: dict,
 
 
 def list_projects(ident, cfg) -> list[dict]:
-    res = _im_cmd(ident, cfg, LIST_PATH, LIST_CMD, "list_projects_uplink_body", {
-        "limit": 50,
-        "include_invisible_projects": True,
-        "sort_type": 1,
-        "group_conversation_filter_param": {"exclude_archive": True},
-    })
-    rows = (res.get("list_projects_downlink_body") or {}).get("projects") or []
-    out = []
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("project_id"), str):
-            continue
-        if row.get("status") is not None and int(row["status"]) != 1:
-            continue  # skip tombstones
-        out.append(row)
+    """List all projects, following the server's cursor pagination.
+
+    Cross-optimised from dsh-doubao-dock's project.ts/client.ts: a single
+    `limit: 50` page silently misses the target project on accounts with many
+    projects, which made `resolve_project` return None and placed new sessions
+    outside `dsh-connect-doubao-plus`.
+    """
+    out: list[dict] = []
+    seen_cursors: set[str] = set()
+    cursor = None
+    for _ in range(20):
+        uplink = {
+            "limit": 50,
+            "include_invisible_projects": True,
+            "sort_type": 1,
+            "group_conversation_filter_param": {"exclude_archive": True},
+        }
+        if cursor is not None:
+            uplink["cursor"] = cursor
+        res = _im_cmd(ident, cfg, LIST_PATH, LIST_CMD, "list_projects_uplink_body", uplink)
+        downlink = res.get("list_projects_downlink_body") or {}
+        rows = downlink.get("projects") or []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("project_id"), str):
+                continue
+            if row.get("status") is not None and int(row["status"]) != 1:
+                continue  # skip tombstones
+            out.append(row)
+        has_more = downlink.get("has_more")
+        more = has_more is True or has_more == 1 or has_more == "1"
+        if not more:
+            return out
+        nxt = downlink.get("next_cursor")
+        if nxt is None or nxt == "" or isinstance(nxt, (dict, list, bool)):
+            return out
+        key = str(nxt)
+        if key in seen_cursors:
+            return out  # guard against a paginating loop
+        seen_cursors.add(key)
+        cursor = nxt
     return out
 
 

@@ -807,8 +807,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 try:
                     parts = list(stream_acp_parts(
                         st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
-                        idle_ms=int(tr_cfg.get("idle_ms") or 180000),
-                        hard_ms=int(tr_cfg.get("hard_ms") or 600000),
+                        idle_ms=int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000,
+                        hard_ms=int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000,
                         logger=log,
                     ))
                 except AcpError as exc:

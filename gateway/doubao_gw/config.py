@@ -27,8 +27,8 @@ DEFAULT_CONFIG = {
         "cli_path": "",
         "permission": "allow_once",   # allow_once | deny
         "idle_exit_seconds": 300,
-        "idle_ms": 180000,
-        "hard_ms": 600000,
+        "idle_ms": 1800000,
+        "hard_ms": 43200000,
         "work_dir": "",
     },
     "upstream": {

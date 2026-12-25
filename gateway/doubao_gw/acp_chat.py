@@ -8,8 +8,8 @@ from urllib.parse import unquote
 
 from .acp import AcpError, AcpClient
 
-DEFAULT_IDLE_MS = 180_000
-DEFAULT_HARD_MS = 10 * 60 * 1000
+DEFAULT_IDLE_MS = 30 * 60 * 1000
+DEFAULT_HARD_MS = 12 * 60 * 60 * 1000
 
 WORK_DIR_HEADERS = [
     "x-magpie-work-dir", "x-magpie-cwd", "x-working-directory",
@@ -245,7 +245,7 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
 
     def idle_watchdog():
         while not done_event.is_set():
-            if time.monotonic() - last_activity[0] > idle_ms / 1000.0:
+            if idle_ms > 0 and time.monotonic() - last_activity[0] > idle_ms / 1000.0:
                 state["error"] = AcpError(
                     f"豆包 CLI 已有 {idle_ms // 1000} 秒没有输出，已中断本轮生成。",
                     "acp_idle_timeout", 504)
@@ -310,7 +310,7 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
                 if cancel_event is not None and cancel_event.is_set():
                     state["error"] = AcpError("请求已被客户端取消", "acp_cancelled", 499)
                     break
-                if time.monotonic() - t0 > hard_ms / 1000.0:
+                if hard_ms > 0 and time.monotonic() - t0 > hard_ms / 1000.0:
                     state["error"] = AcpError("豆包 CLI 生成本轮超时", "acp_timeout", 504)
                     try:
                         manager.client.cancel(sid)
@@ -337,17 +337,12 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
     finally:
         off_update()
         off_activity()
-        # CodeRabbit: cancel the CLI turn on abnormal exit (consumer stopped
-        # iterating, gateway error, client disconnect, RPC timeout). Without
-        # this the CLI keeps generating for nobody — and a half-finished turn
-        # must NOT be reused as a completed session, so the mapping is dropped
-        # and the next turn gets a fresh session.
+        # Cancel the CLI turn on abnormal exit (consumer stopped iterating,
+        # gateway error, client disconnect, RPC timeout). Keep the session
+        # mapping so the next turn revives the same Doubao conversation via
+        # session/load instead of starting a new one.
         if not completed:
             try:
                 manager.client.cancel(sid)
-            except Exception:
-                pass
-            try:
-                manager.forget(cwd, preset.model_item_key)
             except Exception:
                 pass
