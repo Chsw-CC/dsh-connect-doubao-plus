@@ -370,7 +370,11 @@ function githubRelease(version) {
     log(`  (dry) will attach ${filename}`)
   } else {
     try {
-      const parsed = JSON.parse(packed)
+      // `prepack` (tsdown) prints build logs before npm's JSON; take the trailing
+      // JSON object/array instead of parsing the whole stdout.
+      const jsonStart = packed.search(/(?:^|\n)\s*[\[{]/g)
+      const match = /(?:^|\n)(\s*(?:\[\s*\{[\s\S]*\}\s*\]|\{[\s\S]*\})\s*)$/.exec(packed)
+      const parsed = JSON.parse(match ? match[1] : packed.slice(jsonStart < 0 ? 0 : jsonStart))
       // npm 12 keys pack results by package name. Older versions return an array.
       filename = (parsed?.[PKG] ?? parsed?.[0])?.filename
     } catch {
