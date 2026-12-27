@@ -31,4 +31,17 @@ describe('package.json identity', () => {
   it('declares a semver version', () => {
     expect(manifest.version).toMatch(/^\d+\.\d+\.\d+/)
   })
+
+  it('declares engines.dsh covering 0.3 and 0.4 (including prereleases)', () => {
+    // DSH checks engines.dsh against the exact running version, including the
+    // prerelease suffix (0.3.0-rc.5 / 0.4.0-rc.1). When engines.dsh is present
+    // it alone decides compatibility; peerDependencies become advisory.
+    const engines = manifest.engines as Record<string, unknown> | undefined
+    expect(typeof engines?.dsh).toBe('string')
+    const range = engines?.dsh as string
+    expect(range).toMatch(/^>=0\.1\.7-rc\.1 <0\.5\.0-0$/)
+    const peers = manifest.peerDependencies as Record<string, string> | undefined
+    expect(peers?.['@deepseek-ai/dsh-llm-pi-ai']).toContain('>=0.4.0-alpha.1 <0.5.0-0')
+    expect(peers?.['@earendil-works/pi-ai']).toContain('>=1.1.0 <2.0.0')
+  })
 })

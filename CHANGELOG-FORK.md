@@ -2,6 +2,12 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.21.0 — 2026-12-27
+
+- **适配 DeepSeek Harness 0.4.0**：按 0.4.0-rc.1 的升级指南逐项核对插件实际使用的宿主面（`PiAiAdapter`、`resolveRetryPolicy`、`schemastery`、`pi-ai` 1.11.0、Client 注入与 `cordis.patch.yml`）；使用 0.4.0-rc.1 依赖建立隔离环境验证，宿主与客户端 `tsc --noEmit` 均为 0 错误，运行时测试无 API 失败。
+- `package.json` 新增明确的 `engines.dsh: ">=0.1.7-rc.1 <0.5.0-0"`（覆盖当前 0.3.0-rc.5 与 0.4.0-rc.1 / 0.4.0，含预发布后缀），避免 DSH 因缺少声明而逐条比对 peerDependencies；同步新增清单回归测试。
+- 0.4.0 升级指南中 `cordis` 关联服务键 `.`→`:`、`ctx.on()` 布尔第三参数、pi-ai 1.11 内置模型目录变更均不涉及本插件（`cordis.patch.yml` 无关联服务键、`ctx.on` 仅两参数调用、模型目录由插件自身动态发现）。
+
 ## 1.20.0 — 2026-12-27
 
 - **合并 PR #29 并修复网关 API key 自愈**：`ensureGateway()` 不再把 `admin.json` 的管理令牌写进 `apiKey`；改用管理接口签发 `sk-doubao-…` 本地 key，并保留已有可用 key（幂等）。审查修复进一步区分认证拒绝（401/403）与临时探测失败（超时/网络/5xx），按 `gatewayConfig()` 的实际密钥优先级检查 `DOUBAO_GW_API_KEY` / `apiKey` / `key` / `DOUBAO_GW_KEY_FILE`，并发修复合并、写回前重读文件、以 `0600` 权限落盘，且仅本机地址在自动路径上发送管理令牌。新增 4 项回归测试。
