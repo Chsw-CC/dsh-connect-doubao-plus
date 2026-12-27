@@ -28,7 +28,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { GATEWAY_CONFIG_PATH, gatewayConfig } from './doubao-gateway.ts'
+import { GATEWAY_CONFIG_PATH, gatewayConfig, invalidateGatewayConfig } from './doubao-gateway.ts'
 import { gatewayDataDir } from './doubao-credential-fallback.ts'
 import { homeDir } from './doubao-profile.ts'
 
@@ -131,6 +131,93 @@ export function readAdminTokenFrom(dataDir: string): string | null {
   }
 }
 
+const LOCAL_KEY_PREFIX = 'sk-doubao-'
+const ADMIN_TOKEN_PREFIX = 'adm_'
+
+/**
+ * Whether a stored token is the gateway admin token. The admin token only
+ * opens `/admin/api/*`; `/v1/*` rejects it with 401 `invalid_api_key`, so it
+ * must never be persisted as `apiKey` (doing so makes quota/models look like
+ * an expired Doubao session even when the gateway identity is perfectly fine).
+ */
+export function isAdminToken(token: unknown): token is string {
+  return typeof token === 'string' && token.startsWith(ADMIN_TOKEN_PREFIX)
+}
+
+/** True when the gateway accepts this local API key on `/v1/models`. */
+async function localApiKeyWorks(url: string, apiKey: string): Promise<boolean> {
+  if (apiKey === '' || isAdminToken(apiKey)) return false
+  try {
+    const res = await fetch(`${url}/v1/models`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(2_000),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Mint a plugin-owned local API key through the gateway's admin API.
+ *
+ * The gateway keeps its key table in process memory, so creating a key with a
+ * separate `python -m doubao_gw.cli keys create` process would write keys.json
+ * without the running gateway ever seeing it. The admin endpoint mutates the
+ * live KeyStore, so the returned `sk-doubao-…` token works immediately.
+ * Never call this with anything other than the admin token from `admin.json`.
+ */
+export async function mintGatewayApiKey(url: string, adminToken: string, label = 'dsh-desktop-plugin'): Promise<string | null> {
+  if (!isAdminToken(adminToken)) return null
+  try {
+    const res = await fetch(`${url}/admin/api/keys`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ label, scopes: ['models:read', 'chat:write'] }),
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!res.ok) return null
+    const body = (await res.json()) as { token?: unknown }
+    return typeof body.token === 'string' && body.token.startsWith(LOCAL_KEY_PREFIX) ? body.token : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Persist the resolved url/dataDir and make sure `apiKey` is a local API key
+ * the running gateway accepts. Exported for tests.
+ *
+ * - an existing working `sk-doubao-…` key is left untouched (idempotent);
+ * - a missing key, a key the gateway rejects, or the admin token written by
+ *   older versions is replaced with a freshly minted local key;
+ * - when minting is impossible (gateway unreachable, admin token missing) an
+ *   existing non-admin key is kept as-is, but a stored admin token is dropped
+ *   so callers report "API key 未配置" instead of a bogus "登录态已失效".
+ */
+export async function persistGatewayConfig(url: string, dataDir: string): Promise<void> {
+  try {
+    const file = GATEWAY_CONFIG_PATH()
+    mkdirSync(dirname(file), { recursive: true })
+    const doc = existsSync(file)
+      ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
+      : {}
+    doc.url = url
+    doc.dataDir = dataDir
+    const existing = typeof doc.apiKey === 'string' ? doc.apiKey.trim() : ''
+    if (!(await localApiKeyWorks(url, existing))) {
+      const adminToken = readAdminTokenFrom(dataDir)
+      const minted = adminToken === null ? null : await mintGatewayApiKey(url, adminToken)
+      if (minted !== null) doc.apiKey = minted
+      else if (isAdminToken(existing)) delete doc.apiKey
+    }
+    writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', 'utf8')
+  } catch {
+    // Config write is best-effort; the gateway itself is already up.
+  }
+  invalidateGatewayConfig()
+}
+
 async function healthz(url: string, timeoutMs = 1_500): Promise<boolean> {
   try {
     const res = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(timeoutMs) })
@@ -160,6 +247,8 @@ export async function ensureGateway(): Promise<GatewayLifecycleStatus> {
   }
   if (status.reachable) {
     status.action = 'already-running'
+    // The panel calls this on every load: also repair a missing/rejected apiKey.
+    await persistGatewayConfig(url, dataDir)
     return status
   }
   if (gatewayDir === null) {
@@ -220,23 +309,9 @@ export async function ensureGateway(): Promise<GatewayLifecycleStatus> {
     status.action = 'start-failed'
     status.detail = `网关启动失败：${(error as Error).message.slice(0, 200)}`
   }
-  // 4) persist the resolved config so every code path agrees.
-  try {
-    const file = GATEWAY_CONFIG_PATH()
-    mkdirSync(dirname(file), { recursive: true })
-    const doc = existsSync(file)
-      ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
-      : {}
-    doc.url = url
-    doc.dataDir = dataDir
-    if (typeof doc.apiKey !== 'string' || doc.apiKey === '') {
-      const token = readAdminTokenFrom(dataDir)
-      if (token !== null) doc.apiKey = token
-    }
-    writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', 'utf8')
-  } catch {
-    // Config write is best-effort; the gateway itself is already up.
-  }
+  // 4) persist the resolved config so every code path agrees, provisioning a
+  //    local API key when needed (the admin token is not valid on /v1/*).
+  await persistGatewayConfig(url, dataDir)
   return status
 }
 

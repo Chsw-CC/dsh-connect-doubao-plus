@@ -6,7 +6,10 @@
  * status line the panel renders. Spawning a real gateway is covered by the
  * manual fresh-install probe, not by the suite.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -15,6 +18,9 @@ import {
   GATEWAY_DEFAULT_PORT,
   bundledGatewayDir,
   gatewayLifecycleStatusLine,
+  isAdminToken,
+  mintGatewayApiKey,
+  persistGatewayConfig,
   readAdminTokenFrom,
   resolveGatewayDataDir,
 } from '../src/doubao-gateway-lifecycle.ts'
@@ -111,5 +117,178 @@ describe('gatewayLifecycleStatusLine', () => {
       detail: null,
     })
     expect(line).toContain('未找到')
+  })
+})
+
+interface FakeGatewayState {
+  accepted: Set<string>
+  mintCalls: number
+  modelsCalls: number
+  lastMintBody: { label?: string; scopes?: string[] } | null
+}
+
+/** Minimal in-process doubao-gw: /v1/models checks keys, /admin/api/keys mints them. */
+async function startFakeGateway(
+  initialKeys: string[],
+  adminToken = 'adm_test',
+): Promise<{ url: string; state: FakeGatewayState; close: () => Promise<void> }> {
+  const state: FakeGatewayState = { accepted: new Set(initialKeys), mintCalls: 0, modelsCalls: 0, lastMintBody: null }
+  const server: Server = createServer((req, res) => {
+    const auth = req.headers.authorization ?? ''
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      state.modelsCalls += 1
+      const key = auth.replace(/^Bearer\s+/i, '')
+      res.writeHead(state.accepted.has(key) ? 200 : 401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(state.accepted.has(key) ? { object: 'list', data: [] } : { error: { code: 'invalid_api_key' } }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/admin/api/keys') {
+      state.mintCalls += 1
+      if (auth !== `Bearer ${adminToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end('{}')
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk) => { raw += chunk })
+      req.on('end', () => {
+        state.lastMintBody = JSON.parse(raw) as { label?: string; scopes?: string[] }
+        const token = `sk-doubao-${state.mintCalls}`
+        state.accepted.add(token)
+        res.writeHead(201, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ token, record: { prefix: token.slice(0, 14) } }))
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const port = (server.address() as AddressInfo).port
+  return {
+    url: `http://127.0.0.1:${port}`,
+    state,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  }
+}
+
+function writeAdmin(dataDir: string, token: string): void {
+  mkdirSync(dataDir, { recursive: true })
+  writeFileSync(join(dataDir, 'admin.json'), JSON.stringify({ token }), 'utf8')
+}
+
+describe('isAdminToken', () => {
+  it('recognises only the adm_ admin token prefix', () => {
+    expect(isAdminToken('adm_abc')).toBe(true)
+    expect(isAdminToken('sk-doubao-abc')).toBe(false)
+    expect(isAdminToken(undefined)).toBe(false)
+  })
+})
+
+describe('mintGatewayApiKey', () => {
+  it('mints a local sk-doubao key through the admin API', async () => {
+    const gw = await startFakeGateway([])
+    try {
+      expect(await mintGatewayApiKey(gw.url, 'adm_test')).toBe('sk-doubao-1')
+      expect(gw.state.mintCalls).toBe(1)
+      expect(gw.state.lastMintBody).toEqual({ label: 'dsh-desktop-plugin', scopes: ['models:read', 'chat:write'] })
+    } finally {
+      await gw.close()
+    }
+  })
+
+  it('returns null for a rejected admin token and never sends a non-admin token', async () => {
+    const gw = await startFakeGateway([])
+    try {
+      expect(await mintGatewayApiKey(gw.url, 'adm_wrong')).toBeNull()
+      expect(await mintGatewayApiKey(gw.url, 'sk-doubao-1')).toBeNull()
+      expect(gw.state.mintCalls).toBe(1)
+    } finally {
+      await gw.close()
+    }
+  })
+})
+
+describe('persistGatewayConfig', () => {
+  it('replaces an inherited admin token with a minted local api key, idempotently', async () => {
+    const gw = await startFakeGateway([])
+    try {
+      const dataDir = join(sandbox, 'gw-data')
+      writeAdmin(dataDir, 'adm_test')
+      const cfgPath = join(sandbox, 'doubao-gw.json')
+      writeFileSync(cfgPath, JSON.stringify({ url: 'http://127.0.0.1:1', apiKey: 'adm_test' }), 'utf8')
+      process.env.DOUBAO_GW_CONFIG = cfgPath
+
+      await persistGatewayConfig(gw.url, dataDir)
+      const written = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+      expect(written.apiKey).toBe('sk-doubao-1')
+      expect(written.url).toBe(gw.url)
+      expect(written.dataDir).toBe(dataDir)
+      expect(gw.state.mintCalls).toBe(1)
+
+      // Second run: the minted key is accepted, so nothing new is created.
+      await persistGatewayConfig(gw.url, dataDir)
+      const again = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+      expect(again.apiKey).toBe('sk-doubao-1')
+      expect(gw.state.mintCalls).toBe(1)
+      // The stored admin token never reaches /v1/models; only the second run probes the minted key.
+      expect(gw.state.modelsCalls).toBe(1)
+    } finally {
+      await gw.close()
+    }
+  })
+
+  it('keeps an already working api key untouched and mints nothing', async () => {
+    const gw = await startFakeGateway(['sk-doubao-existing'])
+    try {
+      const dataDir = join(sandbox, 'gw-data')
+      writeAdmin(dataDir, 'adm_test')
+      const cfgPath = join(sandbox, 'doubao-gw.json')
+      writeFileSync(cfgPath, JSON.stringify({ apiKey: 'sk-doubao-existing' }), 'utf8')
+      process.env.DOUBAO_GW_CONFIG = cfgPath
+
+      await persistGatewayConfig(gw.url, dataDir)
+      const written = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+      expect(written.apiKey).toBe('sk-doubao-existing')
+      expect(gw.state.mintCalls).toBe(0)
+      expect(gw.state.modelsCalls).toBe(1)
+    } finally {
+      await gw.close()
+    }
+  })
+
+  it('provisions a key for a fresh config that has none', async () => {
+    const gw = await startFakeGateway([])
+    try {
+      const dataDir = join(sandbox, 'gw-data')
+      writeAdmin(dataDir, 'adm_test')
+      const cfgPath = join(sandbox, 'doubao-gw.json')
+      process.env.DOUBAO_GW_CONFIG = cfgPath
+
+      await persistGatewayConfig(gw.url, dataDir)
+      const written = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+      expect(written.apiKey).toBe('sk-doubao-1')
+      expect(gw.state.mintCalls).toBe(1)
+    } finally {
+      await gw.close()
+    }
+  })
+
+  it('drops a stored admin token when the admin API rejects it', async () => {
+    const gw = await startFakeGateway([])
+    try {
+      const dataDir = join(sandbox, 'gw-data')
+      writeAdmin(dataDir, 'adm_wrong')
+      const cfgPath = join(sandbox, 'doubao-gw.json')
+      writeFileSync(cfgPath, JSON.stringify({ apiKey: 'adm_wrong' }), 'utf8')
+      process.env.DOUBAO_GW_CONFIG = cfgPath
+
+      await persistGatewayConfig(gw.url, dataDir)
+      const written = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+      expect('apiKey' in written).toBe(false)
+      expect(gw.state.mintCalls).toBe(1)
+    } finally {
+      await gw.close()
+    }
   })
 })
