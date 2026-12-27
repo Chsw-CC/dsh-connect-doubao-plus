@@ -27,6 +27,7 @@ import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-
 import { MAX_IMAGES_PER_TURN, MAX_IMAGE_BYTES } from './doubao-image-input.ts'
 import type { DoubaoShim } from './doubao-shim.ts'
 import { DOUBAO_STREAM_IDLE_TIMEOUT_MS, doubaoStreamIdleMs } from './doubao-http-response.ts'
+import { assertSupportedPiAiVersion } from './pi-ai-version.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
@@ -208,6 +209,11 @@ export interface DoubaoAdapterOptions {
  * applies from the first snapshot after startup.
  */
 export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapter {
+  // The provider and the Harness exchange pi-ai context objects. If Node
+  // resolved an older copy than the host expects, fail here with the version
+  // and the supported range instead of surfacing an opaque error on the first
+  // message that carries a system prompt.
+  assertSupportedPiAiVersion()
   const { shim } = options
   const providerId = DOUBAO_PROVIDER
   const providerName = DOUBAO_PROVIDER_DISPLAY_NAME

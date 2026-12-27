@@ -17,7 +17,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { reportOk } from '../src/cli-doctor.ts'
+import { piAiVersionCheck, reportOk } from '../src/cli-doctor.ts'
 
 const doctorSource = readFileSync(new URL('../src/cli-doctor.ts', import.meta.url), 'utf8')
 
@@ -51,5 +51,26 @@ describe('doctor stays runnable outside the host', () => {
   it('explains the skip instead of calling it a failure', () => {
     // The reason has to say WHY, or the user reads a bare "skip" as a fault.
     expect(doctorSource).toContain('OUTSIDE the Harness host')
+  })
+})
+
+describe('piAiVersionCheck', () => {
+  it('reports a supported resolved version', () => {
+    const check = piAiVersionCheck('1.11.0')
+    expect(check.status).toBe('ok')
+    expect(check.detail).toContain('@earendil-works/pi-ai@1.11.0')
+  })
+
+  it('fails with the resolved version and recovery guidance when unsupported', () => {
+    const check = piAiVersionCheck('0.82.1')
+    expect(check.status).toBe('fail')
+    expect(check.detail).toContain('@earendil-works/pi-ai@0.82.1')
+    expect(check.detail).toContain('restart DeepSeek Harness')
+  })
+
+  it('fails when the resolved version cannot be read', () => {
+    const check = piAiVersionCheck(undefined)
+    expect(check.status).toBe('fail')
+    expect(check.detail).toContain('could not be read')
   })
 })
