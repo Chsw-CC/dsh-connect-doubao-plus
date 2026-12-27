@@ -2,6 +2,12 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.20.0 — 2026-12-27
+
+- **合并 PR #29 并修复网关 API key 自愈**：`ensureGateway()` 不再把 `admin.json` 的管理令牌写进 `apiKey`；改用管理接口签发 `sk-doubao-…` 本地 key，并保留已有可用 key（幂等）。审查修复进一步区分认证拒绝（401/403）与临时探测失败（超时/网络/5xx），按 `gatewayConfig()` 的实际密钥优先级检查 `DOUBAO_GW_API_KEY` / `apiKey` / `key` / `DOUBAO_GW_KEY_FILE`，并发修复合并、写回前重读文件、以 `0600` 权限落盘，且仅本机地址在自动路径上发送管理令牌。新增 4 项回归测试。
+- **合并 PR #30 并修复账号池后台签到**：`startDoubaoAutoCheckin()` 遍历账号池中已登录成员，按账号独立重试与结算、预检后领取、账号间随机停顿与全局冷却即停。审查修复补齐 `__active__` 路径的网关凭据回退、所有提前结束分支的账号间等待、上游操作前重新确认池资格、预检触发冷却后立即停止、本地凭据加载失败与 `needs_login` 不再误记为当日已结算（重新登录可当日恢复）。
+- 两项 PR 的 CodeRabbit 审查意见均已处理，全量 95 文件 / 836 测试通过，locale 232 键。
+
 ## 1.19.0 — 2026-12-25
 
 - **生图接口恢复可用**：网关 `build_chat_body` 现在把 `imageGen` / `musicGen` / `videoGeneration` 技能轮次按创作模式组装（`agent_mode=1`、`mode_id="3"`、`conversation_mode=2`、去掉 `general_task_param`、关闭深度思考、补 `input_token_limit=256k`），与 `dsh-doubao-dock` 的 `buildWorkBody` 对齐；`BlockCollector` / `_image_urls_from_block` 新增解析 `10010 gen_image_block` 与 `10084 rich_media_layout_block`，优先取 `image_ori_raw` 并按资源路径去重。实测流式与非流式均返回 `doubao_images`，新增 3 项协议回归测试。
