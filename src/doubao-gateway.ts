@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
 import { DOUBAO_DEFAULT_MODEL_ID, DOUBAO_IMAGE_MODEL_ID, SKILL_CARRIER_MODEL_ID } from './doubao-catalog.ts'
+import { readFrames, StreamSilenceError } from './doubao-stream.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 import type {
   ChatRequestOptions,
@@ -41,6 +42,14 @@ export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18791'
 export const GATEWAY_CONFIG_PATH = (): string => process.env.DOUBAO_GW_CONFIG ?? join(homeDir(), '.dsh', 'doubao-gw.json')
 
 import { rememberGatewayConversation } from './doubao-cli-handoff.ts'
+
+/** Env-tunable millisecond budget; `0` disables. Malformed values fall back. */
+function gatewayEnvMs(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  if (raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
 
 export interface GatewayConfig {
   url: string
@@ -417,18 +426,12 @@ export async function gatewayStreamChat(
     options.callbacks?.onAccepted?.()
     options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
   }
-  const handleEvent = (raw: string): void => {
-    const dataLines: string[] = []
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trimEnd()
-      if (trimmed.startsWith('data:')) dataLines.push(trimmed.slice(5).trimStart())
-    }
-    if (dataLines.length === 0) return
-    const data = dataLines.join('\n').trim()
-    if (data === '' || data === '[DONE]') return
+  const handleEvent = (data: string): void => {
+    const trimmed = data.trim()
+    if (trimmed === '' || trimmed === '[DONE]') return
     let payload: unknown
     try {
-      payload = JSON.parse(data)
+      payload = JSON.parse(trimmed)
     } catch {
       return
     }
@@ -478,24 +481,20 @@ export async function gatewayStreamChat(
     }
   }
 
-  const decoder = new TextDecoder()
-  let buffer = ''
+  // Per-read idle budgets, the rule magpie-doubao-work-auth settled on: every
+  // chunk the gateway sends renews the deadline, so a long task that only
+  // occasionally emits is never cut off mid-run; a dead socket still surfaces
+  // instead of hanging the turn forever. Both are env-tunable; 0 disables.
+  const firstEventMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS', 240_000)
+  const idleMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_IDLE_MS', 1_800_000)
   try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let boundary = buffer.indexOf('\n\n')
-      while (boundary !== -1) {
-        const raw = buffer.slice(0, boundary)
-        buffer = buffer.slice(boundary + 2)
-        handleEvent(raw)
-        boundary = buffer.indexOf('\n\n')
-      }
+    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+      handleEvent(frame.data)
     }
-    buffer += decoder.decode()
-    if (buffer.trim() !== '') handleEvent(buffer)
   } catch (error) {
+    if (error instanceof StreamSilenceError) {
+      throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
+    }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
     if (options.signal?.aborted === true) throw error
     throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, {

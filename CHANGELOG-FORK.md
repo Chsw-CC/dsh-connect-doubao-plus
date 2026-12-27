@@ -2,6 +2,13 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.22.0 — 2026-12-28
+
+- **参考 magpie-doubao-work-auth 同步每一步骤**：ACP 传输下豆包 CLI 的 `tool_call` / `tool_call_update` / `plan` 更新现在会格式化为简洁的步骤行（`🔧 工具执行中：Bash`、`✅ 工具完成：…`、`📋 计划更新（N 项）`），经 `reasoning_content` 实时进入 DSH 的思考面板——长任务不再「黑箱运行」；步骤行同时为各级空闲看门狗续期。格式化器按状态去重、跨更新记住工具名，Python 网关的 ACP 通道同步实现（`create_step_formatter`）。新增 TS 单测 6 项、fake-agent 集成测试 1 项、Python 单测 3 项。
+- **修复长会话中断（根因）**：`doubao-http-response.ts` 的请求生命周期空闲计时器原为 5 分钟，且只有正文/思考增量续期——ACP 长时间执行工具（>5 分钟无输出）时它先于栈内所有看门狗触发，把运行中的轮次掐断；该常量同时供给 pi-ai 适配器的 `streamIdleTimeoutMs`，DSH 侧也会在同一静默期放弃。现默认提至 30 分钟（与 ACP 轮次预算一致），支持 `DSH_DOUBAO_REQUEST_IDLE_MS` 覆盖（`0` 禁用），适配器改为按调用时解析环境变量。
+- **shim 任意上游事件续期**：流式回调新增 `onEvent`，任何上游事件（ACP 工具/计划步骤、网关注释）都会刷新生命周期空闲计时器，静默的工具执行不再被误判为上游卡死。
+- **网关客户端按读取续期的空闲预算**：`doubao-gateway.ts` 的 SSE 读取循环原无任何超时（死 socket 会永久挂起轮次），现复用 `readFrames` 的按读取预算——网关每发一块即续期，长任务不被切断，死 socket 会报错而非挂死；`DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS`（默认 240s）/ `DSH_DOUBAO_GATEWAY_IDLE_MS`（默认 30 分钟）可调，`0` 禁用。
+
 ## 1.21.0 — 2026-12-27
 
 - **适配 DeepSeek Harness 0.4.0**：按 0.4.0-rc.1 的升级指南逐项核对插件实际使用的宿主面（`PiAiAdapter`、`resolveRetryPolicy`、`schemastery`、`pi-ai` 1.11.0、Client 注入与 `cordis.patch.yml`）；使用 0.4.0-rc.1 依赖建立隔离环境验证，宿主与客户端 `tsc --noEmit` 均为 0 错误，运行时测试无 API 失败。

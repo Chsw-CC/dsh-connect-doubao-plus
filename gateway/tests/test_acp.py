@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from doubao_gw.acp import AcpClient, AcpError, acp_model_id, find_cli, translate_acp_error
-from doubao_gw.acp_chat import AcpChatSession, effort_to_acp, last_user_text, work_dir_of
+from doubao_gw.acp_chat import AcpChatSession, create_step_formatter, effort_to_acp, last_user_text, work_dir_of
 from doubao_gw.models import DoubaoModelPreset
 
 
@@ -249,6 +249,56 @@ def stream_sync(manager, preset, text, effort=5):
         return original_prompt(sid, txt, timeout=timeout)
     manager.client.prompt = prompt_with_updates
     return mod.stream_acp_parts(manager, cwd="/tmp", preset=preset, prompt_text=text, effort=effort, idle_ms=60000)
+
+
+class TestStepFormatter(unittest.TestCase):
+    """Tool/plan updates become reasoning lines (mirrors the plugin's
+    createAcpStepFormatter): visible progress during a long agent run, and
+    each line renews the idle watchdog."""
+
+    def test_tool_states_remember_name_and_dedupe(self):
+        fmt = create_step_formatter()
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}),
+            "🔧 工具执行中：Bash\n",
+        )
+        # Status-only update still knows the name from the first update.
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
+            "✅ 工具完成：Bash\n",
+        )
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "failed"}),
+            "❌ 工具失败：Bash\n",
+        )
+        # Repeated state emits nothing.
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "failed"}))
+
+    def test_kind_fallback_and_unknown_calls(self):
+        fmt = create_step_formatter()
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call", "toolCallId": "c2", "kind": "execute", "status": "in_progress"}),
+            "🔧 工具执行中：execute\n",
+        )
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "ghost", "status": "completed"}))
+        self.assertIsNone(fmt({"sessionUpdate": "agent_message_chunk"}))
+        self.assertIsNone(fmt({}))
+
+    def test_plan_entries_capped(self):
+        fmt = create_step_formatter()
+        plan = fmt({"sessionUpdate": "plan", "entries": [
+            {"content": "第一步", "status": "completed"},
+            {"content": "第二步", "status": "in_progress"},
+        ]})
+        self.assertIsNotNone(plan)
+        self.assertIn("📋 计划更新（2 项）", plan)
+        self.assertIn("- [x] 第一步", plan)
+        self.assertIn("- [ ] 第二步", plan)
+        many = fmt({"sessionUpdate": "plan", "entries": [
+            {"content": f"项{i}", "status": "pending"} for i in range(10)
+        ]})
+        self.assertIn("…等共 10 项", many)
+        self.assertIsNone(fmt({"sessionUpdate": "plan", "entries": []}))
 
 
 if __name__ == "__main__":

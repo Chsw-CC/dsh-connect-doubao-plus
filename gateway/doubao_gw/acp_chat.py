@@ -18,6 +18,57 @@ WORK_DIR_HEADERS = [
 TOOL_FENCE_RE = re.compile(r"```doubao-tool[\s\S]*?```\s*$")
 
 
+def create_step_formatter():
+    """Format ACP tool/plan updates into concise reasoning lines.
+
+    Mirrors the plugin's ``createAcpStepFormatter`` (doubao-acp-chat.ts):
+    reference magpie-doubao-work-auth, every upstream step is surfaced to
+    the client instead of swallowed, so a long agent run shows progress and
+    each line renews the idle watchdogs. Remembers each call's name across
+    updates and emits one line per state change.
+    """
+    names: dict = {}
+    last_state: dict = {}
+
+    def format_step(update: dict) -> str | None:
+        kind = update.get("sessionUpdate")
+        if kind in ("tool_call", "tool_call_update"):
+            call_id = str(update.get("toolCallId") or "")
+            title = str(update.get("title") or "").strip()
+            tool_kind = str(update.get("kind") or "").strip()
+            if title:
+                names[call_id] = title
+            elif tool_kind and call_id not in names:
+                names[call_id] = tool_kind
+            name = names.get(call_id, "")
+            if not name:
+                return None
+            status = str(update.get("status") or "in_progress")
+            state = "failed" if status == "failed" else "completed" if status == "completed" else "in_progress"
+            dedupe = f"{call_id}|{state}"
+            if last_state.get(call_id) == dedupe:
+                return None
+            last_state[call_id] = dedupe
+            mark = "❌" if state == "failed" else "✅" if state == "completed" else "🔧"
+            label = {"failed": "失败", "completed": "完成"}.get(state, "执行中")
+            return f"{mark} 工具{label}：{name}\n"
+        if kind == "plan":
+            entries = update.get("entries") or []
+            if not isinstance(entries, list) or not entries:
+                return None
+            lines = []
+            for entry in entries[:8]:
+                row = entry if isinstance(entry, dict) else {}
+                content = str(row.get("content") or "")
+                done = row.get("status") == "completed"
+                lines.append(f"- [{'x' if done else ' '}] {content}")
+            more = f"\n- …等共 {len(entries)} 项" if len(entries) > 8 else ""
+            return f"📋 计划更新（{len(entries)} 项）：\n" + "\n".join(lines) + more + "\n"
+        return None
+
+    return format_step
+
+
 def work_dir_of(headers: dict, fallback: str) -> str:
     for name in WORK_DIR_HEADERS:
         value = headers.get(name)
@@ -257,6 +308,10 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
                 return
             done_event.wait(2.0)
 
+    # Tool/plan steps become reasoning lines: visible progress during a long
+    # run, and each line renews the idle watchdog above.
+    format_step = create_step_formatter()
+
     def on_update(params: dict):
         # CodeRabbit: only process updates for OUR session, not every CLI session.
         if params.get("sessionId") and params["sessionId"] != sid:
@@ -272,8 +327,14 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             piece = str((update.get("content") or {}).get("text") or "")
             if piece:
                 q.put(("reasoning", piece))
-        elif kind and "tool" in str(kind):
-            logger(f"[acp] tool event: {kind}")
+        else:
+            # Tool calls / plans: surface as step lines (the CLI executes them
+            # locally, so they are never OpenAI tool_calls).
+            step = format_step(update)
+            if step:
+                q.put(("reasoning", step))
+            if kind and "tool" in str(kind):
+                logger(f"[acp] tool event: {kind}")
 
     off_update = manager.client.on_update(on_update)
     # CodeRabbit round 2: on_activity now carries the originating sessionId —

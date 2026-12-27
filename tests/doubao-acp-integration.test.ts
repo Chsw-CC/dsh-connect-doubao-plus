@@ -128,6 +128,41 @@ describe('acpStreamChat against a fake agent', () => {
     expect(ACP_TURN_IDLE_MS).toBeGreaterThanOrEqual(30 * 60 * 1000)
   })
 
+  it('surfaces tool and plan steps as reasoning lines mid-turn', async () => {
+    // Reference: magpie-doubao-work-auth shows every step. The CLI's tool
+    // updates must reach the client as reasoning-panel lines (and renew the
+    // idle watchdogs), while the answer text itself stays untouched.
+    const client = makeClient({ FAKE_ACP_TOOL: '1' })
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const thinkChunks: string[] = []
+    const events: string[] = []
+    const result = await acpStreamChat(
+      'run it',
+      {
+        modelKey: '9',
+        workDir: here,
+        client,
+        session,
+        callbacks: {
+          onThinking: (delta) => { thinkChunks.push(delta) },
+          onEvent: (event) => { events.push(event) },
+        },
+      },
+      DoubaoUpstreamError,
+    )
+    const steps = thinkChunks.join('')
+    expect(steps).toContain('🔧 工具执行中：Bash')
+    expect(steps).toContain('✅ 工具完成：Bash')
+    expect(steps).toContain('📋 计划更新（2 项）')
+    // The repeated in_progress update must not duplicate the step line.
+    expect(steps.split('🔧 工具执行中：Bash')).toHaveLength(2)
+    expect(events).toContain('[acp] tool_call')
+    // The answer itself is untouched by the step lines.
+    expect(result.text).toBe('Hello from the fake agent.')
+    expect(result.reasoningText).toBe('thinking… ')
+  })
+
   it('does not abort a silent in-flight turn on the client idle watchdog', async () => {
     // A 100ms idle window expires many times during a 700ms silent generation.
     // The client's idle watchdog must reclaim only UNUSED subprocesses, never
