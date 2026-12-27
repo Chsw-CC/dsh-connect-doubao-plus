@@ -127,7 +127,7 @@ dsh plugin --profile desktop add "<路径>/dsh-connect-doubao-plus.tgz"
 
 没有登录态时插件会提示「还没有浏览器登录态……」。在设置中打开豆包，点击「重新登录」并扫码。
 
-`@earendil-works/pi-ai` 由 DSH 宿主提供。插件启动时会检查实际解析到的副本：若 profile 根被其他插件提升到不受支持的版本（例如 `0.82.x`），provider 不会装配，错误日志会给出解析到的版本、支持范围和修复办法；`dsh-connect-doubao-plus-doctor` 也会把 `pi-ai` 标为失败。修复方式是在 DSH profile 根安装受支持版本（例如 `@earendil-works/pi-ai@1.11.0`），然后重启 DSH。详见[受支持的宿主范围](#受支持的宿主范围)。
+`@earendil-works/pi-ai` 由 DSH 宿主提供。插件启动时会检查实际解析到的副本：若 profile 根被其他插件提升到不受支持的版本（例如 `0.82.x`），只会禁用 provider 装配，设置页、诊断路由和自动签到仍会加载；错误日志会给出解析到的版本、支持范围和修复办法，`dsh-connect-doubao-plus-doctor` 也会把 `pi-ai` 标为失败。修复方式是在 DSH profile 根安装受支持版本（例如 `@earendil-works/pi-ai@1.11.0`），然后重启 DSH。详见[受支持的宿主范围](#受支持的宿主范围)。
 
 **长对话**由 DSH 按配置压缩，无需安装 bili 代理。普通对话直连时，Plus 会核对已保存的历史前缀。若压缩或编辑改变了前缀，插件会放弃旧绑定，用当前消息重新开始。重发内容超过字节预算时，插件会优先裁掉最早的历史。
 
@@ -431,7 +431,7 @@ dsh plugin --profile desktop add "路径\dsh-connect-doubao-plus"
 官方 `@deepseek-ai/*` 依赖全部声明为 **`peerDependencies`**（不打包，由宿主提供），
 这既是插件市场的硬性要求，也保证运行期用的是宿主那一份。
 
-插件启动时会用 `import.meta.resolve` 检查实际解析到的 `@earendil-works/pi-ai` 版本。若解析结果不在上述范围内（常见原因是同一 profile 里另一个插件把旧版提升到了 profile 根），`createDoubaoAdapter` 会在装配时抛出带版本号与支持范围的错误，`doctor` 的 `pi-ai` 检查也会失败，从而避免到第一条带 system prompt 的消息才报 `Cannot read properties of undefined (reading 'length')`。恢复方法：在 DSH profile 根安装受支持版本（例如 `@earendil-works/pi-ai@1.11.0`），重启 DSH，再用 `dsh-connect-doubao-plus-doctor` 确认 `pi-ai` 为 ok。
+插件启动时会用 `import.meta.resolve` 检查实际解析到的 `@earendil-works/pi-ai` 版本。若解析结果不在上述范围内（常见原因是同一 profile 里另一个插件把旧版提升到了 profile 根），`createDoubaoAdapter` 会在装配时抛出带版本号与支持范围的错误；该错误只禁用 provider，设置页、诊断路由和自动签到仍会加载，`doctor` 的 `pi-ai` 检查也会失败，从而避免到第一条带 system prompt 的消息才报 `Cannot read properties of undefined (reading 'length')`。恢复方法：在 DSH profile 根安装受支持版本（例如 `@earendil-works/pi-ai@1.11.0`），重启 DSH，再用 `dsh-connect-doubao-plus-doctor` 确认 `pi-ai` 为 ok。
 
 ---
 

@@ -126,13 +126,37 @@ function missingPeer(name: string): boolean {
   }
 }
 
+interface PiAiDoctorState {
+  missing: boolean
+  version: string | undefined
+  supported: boolean
+}
+
+/**
+ * Add the pi-ai check to a report before it branches into direct/gateway mode.
+ * A missing peer is the normal state outside the Harness host; keep it as a
+ * skip (no pi-ai check) rather than turning an unsupported standalone run into
+ * a failure.
+ */
+function appendPiAiCheck(checks: DoctorCheck[]): PiAiDoctorState {
+  if (missingPeer('@earendil-works/pi-ai')) {
+    return { missing: true, version: undefined, supported: false }
+  }
+  const version = resolvedPiAiVersion()
+  checks.push(piAiVersionCheck(version))
+  return {
+    missing: false,
+    version,
+    supported: version !== undefined && isSupportedPiAiVersion(version),
+  }
+}
+
 /**
  * Gateway-mode doctor: the plugin's reverse-proxy egress is now doubao-gw, so the
  * account/session/fingerprint checks of the direct path are replaced by gateway
  * reachability, API-key validity, model menu and read-only quota.
  */
-async function runGatewayDoctor(): Promise<DoctorReport> {
-  const checks: DoctorCheck[] = []
+async function runGatewayDoctor(checks: DoctorCheck[]): Promise<DoctorReport> {
   const cfg = gatewayConfig()
   const probe = await gatewayProbe()
   checks.push({
@@ -164,8 +188,9 @@ async function runGatewayDoctor(): Promise<DoctorReport> {
 
 /** Run every check. Never throws: a failed check is data, not a crash. */
 export async function runDoctor(): Promise<DoctorReport> {
-  if (gatewayEnabled()) return runGatewayDoctor()
   const checks: DoctorCheck[] = []
+  const piAi = appendPiAiCheck(checks)
+  if (gatewayEnabled()) return runGatewayDoctor(checks)
 
   // ---- 1. credentials -------------------------------------------------
   // The session comes from the browser sign-in, so a missing Doubao profile is
@@ -249,12 +274,9 @@ export async function runDoctor(): Promise<DoctorReport> {
   // host — running `node lib/cli-doctor.js` from the installed profile died with
   // `ERR_MODULE_NOT_FOUND: @earendil-works/pi-ai` before ONE check could run,
   // which is exactly where a user goes when something is wrong.
-  const piAiMissing = missingPeer('@earendil-works/pi-ai')
-  const piAiVersion = piAiMissing ? undefined : resolvedPiAiVersion()
-  const piAiSupported = piAiVersion !== undefined && isSupportedPiAiVersion(piAiVersion)
-  if (!piAiMissing) {
-    checks.push(piAiVersionCheck(piAiVersion))
-  }
+  const piAiMissing = piAi.missing
+  const piAiVersion = piAi.version
+  const piAiSupported = piAi.supported
   const needsPiAi = piAiMissing ||
     missingPeer('@deepseek-ai/dsh-llm-pi-ai') ||
     missingPeer('@deepseek-ai/dsh-llm')

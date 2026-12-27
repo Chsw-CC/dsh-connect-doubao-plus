@@ -15,9 +15,25 @@
  * is the normal state on a user's machine and cannot be reproduced on a CI box.
  */
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
-import { piAiVersionCheck, reportOk } from '../src/cli-doctor.ts'
+vi.mock('../src/doubao-gateway.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/doubao-gateway.ts')>()
+  return {
+    ...actual,
+    gatewayEnabled: vi.fn(() => true),
+    gatewayConfig: vi.fn(() => ({ url: 'http://127.0.0.1:1', apiKey: '' })),
+    gatewayProbe: vi.fn(async () => ({ ok: false, detail: 'offline fixture' })),
+  }
+})
+
+vi.mock('../src/pi-ai-version.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/pi-ai-version.ts')>()
+  return { ...actual, resolvedPiAiVersion: vi.fn(() => '0.82.1') }
+})
+
+import { piAiVersionCheck, reportOk, runDoctor } from '../src/cli-doctor.ts'
+import { resolvedPiAiVersion } from '../src/pi-ai-version.ts'
 
 const doctorSource = readFileSync(new URL('../src/cli-doctor.ts', import.meta.url), 'utf8')
 
@@ -72,5 +88,18 @@ describe('piAiVersionCheck', () => {
     const check = piAiVersionCheck(undefined)
     expect(check.status).toBe('fail')
     expect(check.detail).toContain('could not be read')
+  })
+})
+
+describe('runDoctor gateway path', () => {
+  it('includes the pi-ai version check before the gateway early return', async () => {
+    vi.mocked(resolvedPiAiVersion).mockReturnValue('0.82.1')
+
+    const report = await runDoctor()
+    const check = report.checks.find((entry) => entry.name === 'pi-ai')
+
+    expect(check?.status).toBe('fail')
+    expect(check?.detail).toContain('@earendil-works/pi-ai@0.82.1')
+    expect(report.ok).toBe(false)
   })
 })

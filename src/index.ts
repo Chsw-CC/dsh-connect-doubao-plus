@@ -349,6 +349,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
         .catch(() => { /* the shim logs its own bind failure */ })
     }
     let invalidateAdapter: (() => void) | undefined
+    let setEnabledModelIds: ((ids: string[] | undefined) => void) | undefined
     notifyAdapters = (): void => {
       if (disposed) return
       invalidateAdapter?.()
@@ -358,27 +359,48 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
         /* registration may have already been disposed */
       }
     }
-    const { adapter, invalidate, setEnabledModelIds } = createDoubaoAdapter({
-      shim,
-      enabledModelIds: effectiveIds(current),
-      modelsProvider: liveModels,
-      resolveAttachments: () => ctx.get?.('attachments'),
-      onBaseUrlReady: notifyAdapters,
-    })
-    invalidateAdapter = invalidate
-
-    // Register the adapter first: an empty INITIAL registration is invalid
-    // (`INVALID_ADAPTER`), whereas releasing a landed one is always legal.
-    adapterRelease = ctx.llm.registerAdapter([DOUBAO_PROVIDER], adapter)
-    directoryRelease = ctx.llm.registerConfigurableProviders([
-      {
-        provider: DOUBAO_PROVIDER,
-        displayName: DOUBAO_PROVIDER_DISPLAY_NAME,
-        settingsNs,
-        settingsPath: [],
-        declared: false,
-      },
-    ])
+    // Adapter creation and provider registration are optional to the rest of
+    // the plugin. Keep their failure isolated: settings, routes and check-in
+    // still need to run so the user can inspect and repair the installation.
+    try {
+      const { adapter, invalidate, setEnabledModelIds: applyEnabledModelIds } = createDoubaoAdapter({
+        shim,
+        enabledModelIds: effectiveIds(current),
+        modelsProvider: liveModels,
+        resolveAttachments: () => ctx.get?.('attachments'),
+        onBaseUrlReady: notifyAdapters,
+      })
+      invalidateAdapter = invalidate
+      let adapterRegistration: DoubaoAdapterRelease | undefined
+      let directoryRegistration: (() => void) | undefined
+      try {
+        // Register the adapter first: an empty INITIAL registration is invalid
+        // (`INVALID_ADAPTER`), whereas releasing a landed one is always legal.
+        adapterRegistration = ctx.llm.registerAdapter([DOUBAO_PROVIDER], adapter)
+        adapterRelease = adapterRegistration
+        directoryRegistration = ctx.llm.registerConfigurableProviders([
+          {
+            provider: DOUBAO_PROVIDER,
+            displayName: DOUBAO_PROVIDER_DISPLAY_NAME,
+            settingsNs,
+            settingsPath: [],
+            declared: false,
+          },
+        ])
+        directoryRelease = directoryRegistration
+      } catch (error) {
+        // Roll back whichever half of the provider registration landed.
+        try { directoryRegistration?.() } catch { /* already released */ }
+        try { adapterRegistration?.() } catch { /* already released */ }
+        adapterRelease = undefined
+        directoryRelease = undefined
+        invalidateAdapter = undefined
+        throw error
+      }
+      setEnabledModelIds = applyEnabledModelIds
+    } catch (error: unknown) {
+      ctx.logger.error('dsh-connect-doubao-plus: provider registration failed', error)
+    }
 
     // Daily check-in. Started unconditionally, gated by the LIVE setting instead:
     // `enabled` is re-read on every tick, so turning the switch on or off in the
@@ -394,7 +416,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
 
     // The shim's port is ephemeral and resolved per model read, so the first
     // snapshot after startup already points at the live port.
-    invalidate()
+    invalidateAdapter?.()
 
     // Warm the quota cache before the first turn. The shim bounds a cold read
     // (see `quotaGate`), but a warm cache removes the wait entirely — and this
@@ -540,7 +562,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
       const previousProfile = profileDirOf(current)
       current = withStoredSettings(config)
       if (profileDirOf(current) !== previousProfile) setProfileOverride(profileDirOf(current))
-      setEnabledModelIds(effectiveIds(current))
+      setEnabledModelIds?.(effectiveIds(current))
       notifyAdapters()
     }
     try {
@@ -613,7 +635,7 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
       }
     })
   } catch (error: unknown) {
-    ctx.logger.error('dsh-connect-doubao-plus: provider registration failed', error)
+    ctx.logger.error('dsh-connect-doubao-plus: plugin initialization failed', error)
     disposeProvider()
   }
 }
