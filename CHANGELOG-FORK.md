@@ -2,6 +2,11 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.23.0 — 2026-12-28
+
+- **合并 PR #31（IYun001）：pi-ai 版本不支持时快速失败**。当 Node 实际解析到的 `@earendil-works/pi-ai` 副本不在支持范围（`>=0.85.0 <0.88.0 || >=1.1.0 <2.0.0`，常见于同一 profile 内其他插件把旧版提升到根目录）时，`createDoubaoAdapter` 装配期即抛出带解析版本、支持范围与修复步骤的错误，取代首条带 system prompt 的消息才出现的 `Cannot read properties of undefined (reading 'length')`  opaque 失败；`dsh-connect-doubao-plus-doctor` 新增 `pi-ai` 检查（gateway 模式同样生效），provider 检查在不支持时跳过并说明原因。
+- **provider 注册失败与插件其余部分隔离**：适配器创建/注册失败只禁用 provider，设置卡、HTTP 路由与签到定时器照常运行以便诊断修复；部分落地的注册（adapter 已注册、directory 注册失败）会回滚。新增 `tests/pi-ai-version.test.ts`、`tests/provider-registration-isolation.test.ts` 与 doctor 检查测试；合并树 98 文件 / 872 测试通过。
+
 ## 1.22.0 — 2026-12-28
 
 - **参考 magpie-doubao-work-auth 同步每一步骤**：ACP 传输下豆包 CLI 的 `tool_call` / `tool_call_update` / `plan` 更新现在会格式化为简洁的步骤行（`🔧 工具执行中：Bash`、`✅ 工具完成：…`、`📋 计划更新（N 项）`），经 `reasoning_content` 实时进入 DSH 的思考面板——长任务不再「黑箱运行」；步骤行同时为各级空闲看门狗续期。格式化器按状态去重、跨更新记住工具名，Python 网关的 ACP 通道同步实现（`create_step_formatter`）。新增 TS 单测 6 项、fake-agent 集成测试 1 项、Python 单测 3 项。
