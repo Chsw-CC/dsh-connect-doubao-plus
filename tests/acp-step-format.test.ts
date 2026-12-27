@@ -32,6 +32,19 @@ describe('createAcpStepFormatter', () => {
     expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress' })).toBeNull()
   })
 
+  it('keeps the last known state when an update omits status', () => {
+    const format = createAcpStepFormatter()
+    expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c1', title: 'Bash', status: 'in_progress' }))
+      .toBe('🔧 工具执行中：Bash\n')
+    expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed' }))
+      .toBe('✅ 工具完成：Bash\n')
+    // A rawOutput patch without status must NOT resurrect in_progress after
+    // the call already finished (ACP updates carry only changed fields).
+    expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', rawOutput: 'done' })).toBeNull()
+    // An update before any status arrives has nothing to show yet.
+    expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'Read' })).toBeNull()
+  })
+
   it('falls back to the tool kind when no title arrives', () => {
     const format = createAcpStepFormatter()
     expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', kind: 'execute', status: 'in_progress' }))
@@ -59,6 +72,14 @@ describe('createAcpStepFormatter', () => {
     const rendered = format({ sessionUpdate: 'plan', entries: many })
     expect(rendered).toContain('📋 计划更新（10 项）')
     expect(rendered).toContain('…等共 10 项')
+    // Exactly the first eight entries render as checkbox lines: the eighth
+    // is present, the ninth and tenth are not. Removing `.slice(0, 8)` must
+    // fail this test, not slip through the total-count hint alone.
+    const checkboxLines = (rendered ?? '').split('\n').filter((line) => line.startsWith('- ['))
+    expect(checkboxLines).toHaveLength(8)
+    expect(rendered).toContain('项7')
+    expect(rendered).not.toContain('项8')
+    expect(rendered).not.toContain('项9')
     expect(format({ sessionUpdate: 'plan', entries: [] })).toBeNull()
   })
 

@@ -43,12 +43,25 @@ def create_step_formatter():
             name = names.get(call_id, "")
             if not name:
                 return None
-            status = str(update.get("status") or "in_progress")
-            state = "failed" if status == "failed" else "completed" if status == "completed" else "in_progress"
-            dedupe = f"{call_id}|{state}"
-            if last_state.get(call_id) == dedupe:
+            # ACP updates carry only the fields that changed: an omitted
+            # `status` keeps the call's last known state instead of resetting
+            # a finished call to in_progress (e.g. a rawOutput patch after
+            # `completed`).
+            raw_status = update.get("status")
+            raw_status = str(raw_status) if isinstance(raw_status, str) else None
+            if raw_status == "failed":
+                state = "failed"
+            elif raw_status == "completed":
+                state = "completed"
+            elif raw_status is None:
+                state = last_state.get(call_id)
+            else:
+                state = "in_progress"
+            if not state:
                 return None
-            last_state[call_id] = dedupe
+            if last_state.get(call_id) == state:
+                return None
+            last_state[call_id] = state
             mark = "❌" if state == "failed" else "✅" if state == "completed" else "🔧"
             label = {"failed": "失败", "completed": "完成"}.get(state, "执行中")
             return f"{mark} 工具{label}：{name}\n"

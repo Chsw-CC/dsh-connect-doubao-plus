@@ -60,6 +60,10 @@ export function createRequestLifecycle(
   const onActivity = (): void => {
     if (released || abort.signal.aborted) return
     disarm()
+    // A budget of 0 disables the idle abort entirely. Arming a 0 ms timer
+    // here would abort every request immediately instead — the opposite of
+    // what `DSH_DOUBAO_REQUEST_IDLE_MS=0` promises.
+    if (idleMs <= 0) return
     timer = setTimeout(() => abortUpstream(new DoubaoRequestTimeoutError(idleMs)), idleMs)
     timer.unref?.()
   }

@@ -274,6 +274,21 @@ class TestStepFormatter(unittest.TestCase):
         # Repeated state emits nothing.
         self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "failed"}))
 
+    def test_omitted_status_keeps_last_state(self):
+        fmt = create_step_formatter()
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}),
+            "🔧 工具执行中：Bash\n",
+        )
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}),
+            "✅ 工具完成：Bash\n",
+        )
+        # A rawOutput patch without status must NOT resurrect in_progress.
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "rawOutput": "done"}))
+        # An update before any status arrives has nothing to show yet.
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read"}))
+
     def test_kind_fallback_and_unknown_calls(self):
         fmt = create_step_formatter()
         self.assertEqual(
@@ -298,6 +313,13 @@ class TestStepFormatter(unittest.TestCase):
             {"content": f"项{i}", "status": "pending"} for i in range(10)
         ]})
         self.assertIn("…等共 10 项", many)
+        # Exactly the first eight entries render: removing entries[:8] must
+        # fail this test, not slip through the total-count hint alone.
+        checkbox_lines = [line for line in many.split("\n") if line.startswith("- [")]
+        self.assertEqual(len(checkbox_lines), 8)
+        self.assertIn("项7", many)
+        self.assertNotIn("项8", many)
+        self.assertNotIn("项9", many)
         self.assertIsNone(fmt({"sessionUpdate": "plan", "entries": []}))
 
 

@@ -100,7 +100,7 @@ export function effortToAcp(level: number | undefined | null): string | undefine
  */
 export function createAcpStepFormatter(): (update: Record<string, unknown>) => string | null {
   const names = new Map<string, string>()
-  const lastState = new Map<string, string>()
+  const lastState = new Map<string, 'in_progress' | 'completed' | 'failed'>()
   return (update: Record<string, unknown>): string | null => {
     if (update === null || typeof update !== 'object') return null
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
@@ -112,11 +112,17 @@ export function createAcpStepFormatter(): (update: Record<string, unknown>) => s
       else if (toolKind !== '' && !names.has(callId)) names.set(callId, toolKind)
       const name = names.get(callId) ?? ''
       if (name === '') return null
-      const status = typeof update.status === 'string' ? update.status : 'in_progress'
-      const state = status === 'failed' ? 'failed' : status === 'completed' ? 'completed' : 'in_progress'
-      const dedupeKey = `${callId}|${state}`
-      if (lastState.get(callId) === dedupeKey) return null
-      lastState.set(callId, dedupeKey)
+      // ACP updates carry only the fields that changed: an omitted `status`
+      // keeps the call's last known state instead of resetting a finished
+      // call to in_progress (e.g. a rawOutput patch after `completed`).
+      const statusRaw = typeof update.status === 'string' ? update.status : undefined
+      const state = statusRaw === 'failed' ? 'failed'
+        : statusRaw === 'completed' ? 'completed'
+        : statusRaw === undefined ? lastState.get(callId)
+        : 'in_progress'
+      if (state === undefined) return null
+      if (lastState.get(callId) === state) return null
+      lastState.set(callId, state)
       const mark = state === 'failed' ? '❌' : state === 'completed' ? '✅' : '🔧'
       const label = state === 'failed' ? '失败' : state === 'completed' ? '完成' : '执行中'
       return `${mark} 工具${label}：${name}\n`

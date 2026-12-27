@@ -136,8 +136,15 @@ describe('acpStreamChat against a fake agent', () => {
     liveClients.push(client)
     const session = new AcpChatSession(client)
     const thinkChunks: string[] = []
+    const textChunks: string[] = []
     const events: string[] = []
-    const result = await acpStreamChat(
+    // The fake agent holds the answer until `test/release`, so the test can
+    // prove the step arrives DURING the turn: if an implementation buffered
+    // steps to the end, `stepSeen` would never resolve before the answer and
+    // the text assertion below would fail.
+    let markStepSeen: () => void = () => {}
+    const stepSeen = new Promise<void>((resolve) => { markStepSeen = resolve })
+    const turn = acpStreamChat(
       'run it',
       {
         modelKey: '9',
@@ -145,12 +152,21 @@ describe('acpStreamChat against a fake agent', () => {
         client,
         session,
         callbacks: {
-          onThinking: (delta) => { thinkChunks.push(delta) },
+          onThinking: (delta) => {
+            thinkChunks.push(delta)
+            if (delta.includes('🔧')) markStepSeen()
+          },
+          onText: (delta) => { textChunks.push(delta) },
           onEvent: (event) => { events.push(event) },
         },
       },
       DoubaoUpstreamError,
     )
+    await stepSeen
+    // The tool step is visible while the answer is still held back.
+    expect(textChunks).toHaveLength(0)
+    client.notify('test/release', {})
+    const result = await turn
     const steps = thinkChunks.join('')
     expect(steps).toContain('🔧 工具执行中：Bash')
     expect(steps).toContain('✅ 工具完成：Bash')
