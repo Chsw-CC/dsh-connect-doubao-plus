@@ -24,7 +24,7 @@
  * @module dsh-connect-doubao-plus/gateway-lifecycle
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -144,19 +144,68 @@ export function isAdminToken(token: unknown): token is string {
   return typeof token === 'string' && token.startsWith(ADMIN_TOKEN_PREFIX)
 }
 
-/** True when the gateway accepts this local API key on `/v1/models`. */
-async function localApiKeyWorks(url: string, apiKey: string): Promise<boolean> {
-  if (apiKey === '' || isAdminToken(apiKey)) return false
+type KeyProbe = 'ok' | 'rejected' | 'transient' | 'missing'
+
+/**
+ * Probe a candidate local API key without mistaking a slow upstream catalog
+ * refresh for an invalid key. The gateway authenticates before calling
+ * `catalog.ensure_fresh()` (up to ~20 s), so only an explicit 401/403 proves
+ * the key is rejected; timeouts, network errors and 5xx preserve it.
+ */
+async function probeLocalApiKey(url: string, apiKey: string, timeoutMs = 25_000): Promise<KeyProbe> {
+  if (apiKey === '') return 'missing'
+  if (isAdminToken(apiKey)) return 'rejected'
   try {
     const res = await fetch(`${url}/v1/models`, {
       headers: { authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(2_000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
-    return res.ok
+    if (res.ok) return 'ok'
+    return res.status === 401 || res.status === 403 ? 'rejected' : 'transient'
+  } catch {
+    return 'transient'
+  }
+}
+
+/** Resolve the key that `gatewayConfig()` actually uses, in its own priority order. */
+function effectiveGatewayKey(doc: Record<string, unknown>): string {
+  const envKey = (process.env.DOUBAO_GW_API_KEY ?? '').trim()
+  if (envKey !== '') return envKey
+  const fileKey = typeof doc.apiKey === 'string'
+    ? doc.apiKey
+    : (typeof doc.key === 'string' ? doc.key : '')
+  if (fileKey.trim() !== '') return fileKey.trim()
+  const keyFile = (process.env.DOUBAO_GW_KEY_FILE ?? '').trim()
+  if (keyFile !== '' && existsSync(keyFile)) {
+    try {
+      return readFileSync(keyFile, 'utf8').trim()
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+/** Only loopback URLs may receive the admin token on an automatic status path. */
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
   } catch {
     return false
   }
 }
+
+function configWritable(file: string): boolean {
+  try {
+    accessSync(existsSync(file) ? file : dirname(file), constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const repairInFlight = new Map<string, Promise<void>>()
 
 /**
  * Mint a plugin-owned local API key through the gateway's admin API.
@@ -195,27 +244,67 @@ export async function mintGatewayApiKey(url: string, adminToken: string, label =
  *   existing non-admin key is kept as-is, but a stored admin token is dropped
  *   so callers report "API key 未配置" instead of a bogus "登录态已失效".
  */
-export async function persistGatewayConfig(url: string, dataDir: string): Promise<void> {
-  try {
-    const file = GATEWAY_CONFIG_PATH()
-    mkdirSync(dirname(file), { recursive: true })
-    const doc = existsSync(file)
-      ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
-      : {}
-    doc.url = url
-    doc.dataDir = dataDir
-    const existing = typeof doc.apiKey === 'string' ? doc.apiKey.trim() : ''
-    if (!(await localApiKeyWorks(url, existing))) {
+export async function persistGatewayConfig(
+  url: string,
+  dataDir: string,
+  options: { allowMint?: boolean } = {},
+): Promise<void> {
+  const file = GATEWAY_CONFIG_PATH()
+  const dedupeKey = `${file}|${url}|${dataDir}|${options.allowMint ?? true}`
+  const existingRepair = repairInFlight.get(dedupeKey)
+  if (existingRepair !== undefined) return await existingRepair
+  const repair = (async () => {
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      const initial = existsSync(file)
+        ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
+        : {}
+      const candidate = effectiveGatewayKey(initial)
+      const probe = await probeLocalApiKey(url, candidate)
+      if (probe !== 'rejected' && probe !== 'missing') {
+        // Keep transient failures and valid keys untouched; never mint or
+        // rewrite the key file on a slow/errored probe.
+        if (initial.url === url && initial.dataDir === dataDir) return
+        const latest = existsSync(file)
+          ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
+          : {}
+        latest.url = url
+        latest.dataDir = dataDir
+        writeFileSync(file, JSON.stringify(latest, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+        try { chmodSync(file, 0o600) } catch { /* Windows or read-only mount */ }
+        invalidateGatewayConfig()
+        return
+      }
+      if (options.allowMint === false || !isLoopbackUrl(url) || !configWritable(file)) return
       const adminToken = readAdminTokenFrom(dataDir)
       const minted = adminToken === null ? null : await mintGatewayApiKey(url, adminToken)
-      if (minted !== null) doc.apiKey = minted
-      else if (isAdminToken(existing)) delete doc.apiKey
+      if (minted === null && !(isAdminToken(initial.apiKey) || isAdminToken(initial.key))) return
+      // Re-read after network operations so operator edits are not clobbered.
+      const latest = existsSync(file)
+        ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)
+        : {}
+      latest.url = url
+      latest.dataDir = dataDir
+      if (minted !== null) {
+        latest.apiKey = minted
+        delete latest.key
+      } else {
+        if (isAdminToken(latest.apiKey)) delete latest.apiKey
+        if (isAdminToken(latest.key)) delete latest.key
+      }
+      writeFileSync(file, JSON.stringify(latest, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+      try { chmodSync(file, 0o600) } catch { /* Windows or read-only mount */ }
+      invalidateGatewayConfig()
+    } catch {
+      // Config write is best-effort; the gateway itself is already up.
     }
-    writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', 'utf8')
-  } catch {
-    // Config write is best-effort; the gateway itself is already up.
+  })()
+  repairInFlight.set(dedupeKey, repair)
+  try {
+    await repair
+  } finally {
+    repairInFlight.delete(dedupeKey)
   }
-  invalidateGatewayConfig()
 }
 
 async function healthz(url: string, timeoutMs = 1_500): Promise<boolean> {
@@ -248,7 +337,7 @@ export async function ensureGateway(): Promise<GatewayLifecycleStatus> {
   if (status.reachable) {
     status.action = 'already-running'
     // The panel calls this on every load: also repair a missing/rejected apiKey.
-    await persistGatewayConfig(url, dataDir)
+    await persistGatewayConfig(url, dataDir, { allowMint: isLoopbackUrl(url) })
     return status
   }
   if (gatewayDir === null) {
@@ -321,4 +410,3 @@ export function gatewayLifecycleStatusLine(status: GatewayLifecycleStatus): stri
   if (status.detail !== null && status.detail !== '') parts.push(status.detail)
   return parts.join('；') + '。'
 }
-
