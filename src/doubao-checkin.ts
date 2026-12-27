@@ -917,8 +917,26 @@ export function startDoubaoAutoCheckin(deps: {
       id: '__active__',
       label: null,
       userId: null,
-      load: () => loadDoubaoCredentials(),
+      // Legacy single-session path keeps its gateway identity fallback.
+      load: () => resolveCheckinCredentials().credentials,
     }]
+  }
+
+  /** Common inter-account pacing for every target that was actually visited. */
+  const waitBeforeNext = async (index: number, targets: readonly SweepTarget[]): Promise<void> => {
+    if (index >= targets.length - 1 || stopped || campaignCoolingDown()) return
+    const span = Math.max(0, interAccountMaxMs - interAccountMinMs)
+    const gap = interAccountMinMs + Math.floor(Math.random() * (span + 1))
+    if (gap > 0) await sleep(gap)
+  }
+
+  /** Re-confirm pool eligibility immediately before acting on a pool member. */
+  const stillEligible = (target: SweepTarget): boolean => {
+    if (target.id === '__active__') return true
+    const view = listAccounts()
+    if (!view.ok) return false
+    const current = view.accounts.find((account) => account.id === target.id)
+    return current !== undefined && current.signedIn && (current.inPool || current.active)
   }
 
   const sweep = async (): Promise<DoubaoCheckinView | null> => {
@@ -935,6 +953,10 @@ export function startDoubaoAutoCheckin(deps: {
       if (!deps.enabled()) break
       if (campaignCoolingDown()) break
       const target = targets[index]!
+      if (!stillEligible(target)) {
+        await waitBeforeNext(index, targets)
+        continue
+      }
       const credentials = target.load()
       // The legacy single-session path has no stable account id; key its state
       // by the session, exactly like the caches above, so switching accounts
@@ -942,19 +964,30 @@ export function startDoubaoAutoCheckin(deps: {
       const stateKey = target.id === '__active__'
         ? (credentials !== undefined ? checkinAccountKey(credentials) : '__active__')
         : target.id
-      if (settledDayByAccount.get(stateKey) === day) continue
+      if (settledDayByAccount.get(stateKey) === day) {
+        await waitBeforeNext(index, targets)
+        continue
+      }
       let state = attemptsByAccount.get(stateKey)
       if (state === undefined || state.day !== day) {
         state = { day, attempts: 0, lastAttemptAt: 0, lastFailed: false }
         attemptsByAccount.set(stateKey, state)
       }
-      if (state.attempts >= maxAttempts) continue
+      if (state.attempts >= maxAttempts) {
+        await waitBeforeNext(index, targets)
+        continue
+      }
       // Only a FAILED attempt is rate-limited; the first attempt of a fresh day
       // runs immediately even if yesterday ended in failure.
-      if (state.lastFailed && Date.now() - state.lastAttemptAt < retryGapMs) continue
+      if (state.lastFailed && Date.now() - state.lastAttemptAt < retryGapMs) {
+        await waitBeforeNext(index, targets)
+        continue
+      }
 
       if (credentials === undefined || !credentials.ok) {
-        rememberAccountValue(settledDayByAccount, stateKey, day)
+        // A local credential load failure is not a server-side answer for the day.
+        // Never settle it, so a retry or re-login can recover on the same day.
+        await waitBeforeNext(index, targets)
         continue
       }
 
@@ -972,9 +1005,11 @@ export function startDoubaoAutoCheckin(deps: {
        * to the browser claim, which is the path that can actually confirm a grant.
        */
       const panel = await readDoubaoCheckin({ credentials }).catch(() => undefined)
-      if (panel !== undefined && (panel.outcome === 'already' || panel.outcome === 'needs_login'
+      if (campaignCoolingDown()) break
+      if (panel !== undefined && (panel.outcome === 'already'
         || panel.outcome === 'no_task' || panel.outcome === 'sealed')) {
         rememberAccountValue(settledDayByAccount, stateKey, day)
+        await waitBeforeNext(index, targets)
         continue
       }
 
@@ -1026,14 +1061,11 @@ export function startDoubaoAutoCheckin(deps: {
       // day's grant, so a later tick may try again -- within the budget above.
       // Everything else is a definite answer for the day.
       state.lastFailed = result.outcome === 'failed'
-      if (result.outcome !== 'failed') {
+      // needs_login is recoverable the same day after a re-scan; do not settle it.
+      if (result.outcome !== 'failed' && result.outcome !== 'needs_login') {
         rememberAccountValue(settledDayByAccount, stateKey, day)
       }
-      if (index < targets.length - 1 && !stopped && !campaignCoolingDown()) {
-        const span = Math.max(0, interAccountMaxMs - interAccountMinMs)
-        const gap = interAccountMinMs + Math.floor(Math.random() * (span + 1))
-        if (gap > 0) await sleep(gap)
-      }
+      await waitBeforeNext(index, targets)
     }
     return lastResult
   }
