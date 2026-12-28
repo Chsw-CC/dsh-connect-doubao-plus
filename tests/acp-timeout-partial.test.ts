@@ -186,4 +186,39 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     expect(chunks.join('')).toBe('Hello from the fake agent.')
     expect(chunks.join('')).not.toContain('LATE-LEAK')
   })
+
+  it('drains a late update arriving beyond the quiet window before a retry', async () => {
+    // CodeRabbit round 25: the fake agent flushes the old-turn update 250ms
+    // after the cancel — BEYOND the 150ms quiet window a fixed-window drain
+    // would use. Such a drain ends at 150ms (no updates yet) and leaks the
+    // update into the retry. The completion-signal drain waits for the agent's
+    // late 'cancelled' prompt response (which the agent sends right after the
+    // update), so the update is still received and discarded before the retry
+    // subscribes. Without waitForLateSettle this test fails (LATE-LEAK leaks).
+    const client = makeClient({
+      FAKE_ACP_LATE_UPDATE: '1',
+      FAKE_ACP_LATE_UPDATE_DELAY_MS: '250',
+      FAKE_ACP_SLOW: '1',
+    }, 'drain-late')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const first = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session, conversationId: 'drain-late-conv' },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(first).toBeInstanceOf(DoubaoUpstreamError)
+    const chunks: string[] = []
+    const result = await acpStreamChat(
+      'run it',
+      {
+        modelKey: '9', workDir: here, client, session, conversationId: 'drain-late-conv',
+        callbacks: { onText: (delta) => { chunks.push(delta); return true } },
+      },
+      DoubaoUpstreamError,
+    )
+    expect(result.text).toBe('Hello from the fake agent.')
+    expect(chunks.join('')).toBe('Hello from the fake agent.')
+    expect(chunks.join('')).not.toContain('LATE-LEAK')
+  })
 })

@@ -495,7 +495,22 @@ export async function gatewayStreamChat(
       conversationId = record.doubao_conversation_id
     }
     if (record.error !== undefined) {
-      throw gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
+      const failure = gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
+      // CodeRabbit round 25: the gateway marks an error truncated when the turn
+      // already ran a tool (a real side effect) or delivered answer content
+      // before failing. A dispatch resend would re-execute the tool or repeat
+      // output, so carry the flag onto the error — the gateway dispatch retry
+      // honors !error.truncated.
+      const errRec = record.error as { truncated?: unknown }
+      if (errRec.truncated === true) {
+        throw new ErrorCtor(failure.message, failure.code, failure.rateLimited, {
+          ...(failure.kindHint === undefined ? {} : { kind: failure.kindHint }),
+          ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
+          ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+          truncated: true,
+        })
+      }
+      throw failure
     }
     if (Array.isArray(record.doubao_images)) {
       let fresh = false

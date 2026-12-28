@@ -1030,6 +1030,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             emitted_images: list = []
             conversation_id = ""
             tool_chunk_guard = False  # never emit an empty tool_calls array
+            # CodeRabbit round 25: a tool/plan step is a real side effect. If the
+            # turn fails after one, a plugin dispatch resend would run the tool
+            # again — so an error after a step is marked truncated (terminal).
+            tool_step_emitted = False
 
             def send_delta(delta: dict):
                 nonlocal role_sent
@@ -1058,6 +1062,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         # mirrors the TS round-6 fix).
                         if first_token_ms is None:
                             first_token_ms = int((time.time() - t0) * 1000)
+                        tool_step_emitted = True
                         send_delta({"reasoning_content": part[1]})
                     elif kind == "usage":
                         usage = part[1]
@@ -1088,10 +1093,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if account is not None:
                     st.pool.mark_failure(account.id, f.error.kind, str(f.error))
                 record("error", code, error_code=_kind_to_http(f.error.kind)[1], error_message=str(f.error), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
-                sw.error(f.error, status=code if code != 200 else 502)
+                # CodeRabbit round 25: a tool step or delivered answer before the
+                # failure makes a resend unsafe (tool re-execution / repeated
+                # output) — mark it truncated so the dispatch does not retry.
+                sw.error(f.error, status=code if code != 200 else 502,
+                         truncated=tool_step_emitted or emitted_content > 0)
                 return
             except Exception as exc:
-                sw.error(StreamError(str(exc), kind="server"), status=502)
+                sw.error(StreamError(str(exc), kind="server"), status=502,
+                         truncated=tool_step_emitted or emitted_content > 0)
                 record("error", 502, error_code="stream_error", error_message=str(exc), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
                 return
             finally:
@@ -1436,9 +1446,18 @@ class _SseWriter:
         'Expose the server-side conversation id so the plugin can hand the session to doubao --resume.'
         self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_conversation_id": str(cid)})
 
-    def error(self, error: StreamError, status: int = 502):
+    def error(self, error: StreamError, status: int = 502, truncated: bool = False):
         code, _ = _kind_to_http(error.kind)
-        self.frame({"error": {"message": str(error), "type": "upstream_error", "code": error.code or error.kind}})
+        payload = {"message": str(error), "type": "upstream_error", "code": error.code or error.kind}
+        # CodeRabbit round 25: the turn already ran a tool (a real side effect)
+        # or delivered answer content before failing. A resend by the plugin's
+        # dispatch would re-execute the tool or repeat output, so mark the error
+        # truncated (terminal) instead of leaving it a retryable transport
+        # failure. The plugin reads this flag and sets DoubaoUpstreamError
+        # .truncated, which the gateway dispatch retry honors (!error.truncated).
+        if truncated:
+            payload["truncated"] = True
+        self.frame({"error": payload})
         self.done()
 
     def done(self):

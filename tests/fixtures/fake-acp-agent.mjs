@@ -43,6 +43,10 @@ const holdAnswer = process.env.FAKE_ACP_HOLD_ANSWER === '1'
 // notification. A later prompt completes normally, so a drain test can prove the
 // late update was discarded before the retry subscribed.
 const lateUpdate = process.env.FAKE_ACP_LATE_UPDATE === '1'
+// How long after the cancel the late old-turn update is flushed (CodeRabbit
+// round 25). Default 60ms; a test can push it past the drain's quiet window to
+// prove the completion-signal drain (not a fixed window) is what catches it.
+const lateUpdateDelayMs = Number(process.env.FAKE_ACP_LATE_UPDATE_DELAY_MS ?? '60') || 60
 // Safety timeout for a held answer (tests may shorten it).
 const holdMs = Number(process.env.FAKE_ACP_HOLD_MS ?? '10000') || 10000
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
@@ -110,7 +114,7 @@ rl.on('line', (line) => {
             })
             finishPrompt(lateState, 'cancelled')
             lateState.waiter?.()
-          }, 60)
+          }, lateUpdateDelayMs)
           continue
         }
         finishPrompt(state, 'cancelled')

@@ -211,6 +211,15 @@ export class AcpClient {
   private agentInfo: Record<string, unknown> | null = null
   private nextId = 1
   private readonly pending = new Map<number, PendingEntry>()
+  /**
+   * CodeRabbit round 25: prompt RPC ids that timed out client-side, mapped to
+   * their sessionId, plus per-session waiters. A well-behaved agent still sends
+   * the prompt's 'cancelled' response after a `session/cancel`; that late reply
+   * is the cancelled turn's completion signal, so the ACP turn drain waits for
+   * it (bounded) instead of guessing with a fixed quiet window.
+   */
+  private readonly timedOutPrompts = new Map<number, string>()
+  private readonly sessionLateSettled = new Map<string, Array<() => void>>()
   private readonly updateListeners = new Set<UpdateListener>()
   private readonly activityListeners = new Set<ActivityListener>()
   private readonly openSessions = new Set<string>()
@@ -410,8 +419,26 @@ export class AcpClient {
     // Client → server response.
     if (id === undefined || id === null) return
     const entry = this.pending.get(id)
-    if (entry === undefined) return
+    if (entry === undefined) {
+      // CodeRabbit round 25: a response for a prompt that already timed out
+      // client-side. Settle any drain waiting on this session's late
+      // cancellation so the retry does not pick up the cancelled turn's
+      // trailing updates.
+      const sid = this.timedOutPrompts.get(id)
+      if (sid !== undefined) {
+        this.timedOutPrompts.delete(id)
+        const waiters = this.sessionLateSettled.get(sid)
+        if (waiters !== undefined && waiters.length > 0) {
+          this.sessionLateSettled.delete(sid)
+          for (const notify of waiters) {
+            try { notify() } catch { /* listener errors must not break the protocol */ }
+          }
+        }
+      }
+      return
+    }
     this.pending.delete(id)
+    this.timedOutPrompts.delete(id)
     if (entry.timer !== null) clearTimeout(entry.timer)
     this.activity(null)
     const err = msg.error as { code?: number; message?: string } | undefined
@@ -566,6 +593,11 @@ export class AcpClient {
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id)
+        // CodeRabbit round 25: remember this prompt's session so the agent's
+        // LATE 'cancelled' response can settle the turn's drain (see
+        // dispatch's late-response branch and waitForLateSettle).
+        const sid = (params as Record<string, unknown>).sessionId
+        if (typeof sid === 'string' && sid !== '') this.timedOutPrompts.set(id, sid)
         reject(new AcpError(`豆包 CLI 在 ${Math.round(timeoutMs / 1000)} 秒内没有完成 ${method}`, 'acp_timeout', 504))
       }, timeoutMs) : null
       timer?.unref?.()
@@ -594,6 +626,37 @@ export class AcpClient {
   onActivity(listener: ActivityListener): () => void {
     this.activityListeners.add(listener)
     return () => this.activityListeners.delete(listener)
+  }
+
+  /**
+   * Resolve when a prompt that timed out client-side for `sessionId` delivers
+   * its LATE response (CodeRabbit round 25), or after `timeoutMs` — whichever
+   * comes first. The ACP turn drain awaits this after `session/cancel` so the
+   * cancelled turn's trailing updates are received and discarded BEFORE a retry
+   * reuses the session; a misbehaving agent that never replies simply hits the
+   * timeout and the drain falls back to its quiet window. Never rejects.
+   */
+  waitForLateSettle(sessionId: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (): void => {
+        if (done) return
+        done = true
+        if (timer !== null) clearTimeout(timer)
+        const waiters = this.sessionLateSettled.get(sessionId)
+        if (waiters !== undefined) {
+          const idx = waiters.indexOf(finish)
+          if (idx >= 0) waiters.splice(idx, 1)
+          if (waiters.length === 0) this.sessionLateSettled.delete(sessionId)
+        }
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      timer.unref?.()
+      const list = this.sessionLateSettled.get(sessionId)
+      if (list === undefined) this.sessionLateSettled.set(sessionId, [finish])
+      else list.push(finish)
+    })
   }
 
   async newSession(cwd: string): Promise<Record<string, unknown>> {
@@ -652,6 +715,16 @@ export class AcpClient {
     for (const entry of entries) {
       if (entry.timer !== null) clearTimeout(entry.timer)
       entry.reject(new AcpError('豆包 CLI 已停止', 'acp_stopped', 502))
+    }
+    // CodeRabbit round 25: drop the late-settle tracking and wake any drain
+    // waiters so they fall back instead of lingering until their timeout.
+    this.timedOutPrompts.clear()
+    const lateWaiters = [...this.sessionLateSettled.values()]
+    this.sessionLateSettled.clear()
+    for (const waiters of lateWaiters) {
+      for (const notify of waiters) {
+        try { notify() } catch { /* ignore */ }
+      }
     }
     if (child !== null) {
       try {

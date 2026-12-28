@@ -452,32 +452,25 @@ export function stageAcpImages(
 }
 
 /**
- * CodeRabbit round 24: wait until a session's update stream goes quiet after a
- * cancellation. ACP v1 lets the CLI emit the cancelled turn's FINAL updates
- * after the `session/cancel` notification; the dispatch retry reuses the same
- * session and subscribes a fresh listener, and that listener filters by
- * sessionId only — so late old-turn updates arriving after the retry
- * subscribes would leak into the new round's content/reasoning. Draining here,
- * under the per-session lock, receives and discards those updates before the
- * retry can subscribe. Bounded on both sides: a quiet window drains the late
- * updates, a hard cap keeps a chatty CLI from stalling the turn.
+ * CodeRabbit rounds 24/25: hold the session lock until a cancelled turn FULLY
+ * finishes, so a dispatch retry reusing the session cannot pick up the
+ * cancelled turn's trailing updates. ACP v1 lets the CLI emit the cancelled
+ * turn's FINAL updates after the `session/cancel` notification; the retry
+ * reuses the same session and subscribes a fresh listener that filters by
+ * sessionId only, so those late updates would otherwise leak into the new
+ * round's content/reasoning.
+ *
+ * The completion signal is the agent's LATE 'cancelled' prompt response
+ * (client.waitForLateSettle). The turn's trailing updates precede that
+ * response, so while this holds the lock they arrive and are dropped — this
+ * round's listener was already removed and no other listener exists for a
+ * locked session. A fixed quiet window (round 24) could end BEFORE a slow
+ * finalization's update and leak it; waiting for the signal cannot. Bounded by
+ * a hard cap for a misbehaving agent that never replies.
  */
-const ACP_CANCEL_DRAIN_QUIET_MS = 150
 const ACP_CANCEL_DRAIN_MAX_MS = 1_000
 async function drainSessionUpdates(client: AcpClient, sid: string): Promise<void> {
-  let lastUpdate = Date.now()
-  const off = client.onUpdate((params) => {
-    const paramsSession = params.sessionId
-    if (typeof paramsSession === 'string' && paramsSession === sid) lastUpdate = Date.now()
-  })
-  try {
-    const deadline = Date.now() + ACP_CANCEL_DRAIN_MAX_MS
-    while (Date.now() - lastUpdate < ACP_CANCEL_DRAIN_QUIET_MS && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25))
-    }
-  } finally {
-    off()
-  }
+  await client.waitForLateSettle(sid, ACP_CANCEL_DRAIN_MAX_MS)
 }
 
 /**

@@ -285,6 +285,18 @@ beforeAll(async () => {
           sse(res, [{ error: { message: 'invalid param', code: 710020202 } }])
           return
         }
+        if (prompt.includes('GW_TOOL_THEN_FAIL')) {
+          // CodeRabbit round 25: a tool/plan step (a real side effect) is
+          // emitted, then the turn fails. The gateway marks the error truncated
+          // so the plugin dispatch does NOT resend — a resend would re-run the
+          // tool. The error class (upstream_timeout → 502 upstream) would
+          // otherwise be a retryable transient failure.
+          sse(res, [
+            chunk({ reasoning_content: '[tool] Bash' }),
+            { error: { message: 'connection reset after tool', code: 'upstream_timeout', truncated: true } },
+          ])
+          return
+        }
         if (prompt === 'GW_RETRY_AFTER now') {
           const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now').length
           if (attempts <= 1) {
@@ -750,6 +762,31 @@ describe('doubao-upstream delegation in gateway mode', () => {
     // so the terminal rejection is sent exactly once.
     expect(retries).toBe(0)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_NUMERIC_PARAM_FAIL now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn that failed after a tool step', async () => {
+    // CodeRabbit round 25: the gateway emitted a tool/plan step (a real side
+    // effect) and then the turn failed. The error class (upstream_timeout → 502
+    // upstream) would otherwise be a retryable transient failure and the
+    // dispatch would resend — re-executing the tool. The gateway marks it
+    // truncated, so the dispatch honors !error.truncated and sends once. A
+    // non-stream caller (no onText/onThinking) means the partial-answer check
+    // alone would NOT block the resend, so this pins the gateway-side signal.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_THEN_FAIL now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_THEN_FAIL now')
     expect(attempts).toHaveLength(1)
   })
 
