@@ -309,19 +309,34 @@ describe('terminal verdict', () => {
     // CodeRabbit PR #33 (major): the old conversion passed `retryable` into
     // the `rateLimited` slot — a plain timeout cooled the account as a risk
     // hit AND the missing transport flag made it non-retryable.
+    // CodeRabbit round 23: a FRESH stream per fetch call — the dispatch retries
+    // a silent direct timeout once, and reusing the first attempt's (locked/
+    // cancelled) stream would make the second attempt fail with a fixture
+    // TypeError instead of a real silence timeout. The fetch/onRetry counts
+    // prove the retry happened and the FINAL error is still a classified
+    // transport failure, not a fixture artifact.
     process.env.DSH_DOUBAO_FIRST_EVENT_MS = '20'
-    try {
+    const fetchMock = vi.fn(() => {
       const never = new ReadableStream<Uint8Array>({ start() { /* never enqueues, never closes */ } })
-      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(never, {
+      return Promise.resolve(new Response(never, {
         status: 200, headers: { 'content-type': 'text/event-stream' },
-      }))))
-      const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+      }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let retries = 0
+    try {
+      const error = await streamChat('hi', {
+        credentials,
+        callbacks: { onRetry: () => { retries += 1 } },
+      }).catch((caught: unknown) => caught)
       expect(error).toBeInstanceOf(DoubaoUpstreamError)
       const failure = error as DoubaoUpstreamError
       expect(classifyDoubaoFailure(failure)).toBe('network')
       expect(isRetryableFailure(failure)).toBe(true)
       expect(failure.rateLimited).toBe(false)
       expect(failure.truncated).toBe(false)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(retries).toBe(1)
     } finally {
       delete process.env.DSH_DOUBAO_FIRST_EVENT_MS
     }

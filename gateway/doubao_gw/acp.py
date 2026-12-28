@@ -17,7 +17,6 @@ Line protocol (newline-delimited JSON):
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import subprocess
@@ -27,6 +26,28 @@ from pathlib import Path
 from typing import Iterator
 
 from .config import data_dir
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """Read a positive-float timeout from the environment, falling back to `default`."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# CodeRabbit round 23: a hung CLI (not reading stdin) fills the pipe and blocks
+# the stdin write. Bound both the write and the request-gate wait so
+# abort_session() and other sessions can still proceed instead of stalling
+# forever. The gate is held for at most the send bound, which keeps the
+# abort-check -> registration -> send ordering atomic w.r.t. abort_session().
+# GATE must exceed SEND so a blocked send always releases the gate first.
+ACP_SEND_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0)
+ACP_GATE_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_GATE_TIMEOUT_SECONDS", 30.0)
 
 
 class AcpError(RuntimeError):
@@ -287,6 +308,35 @@ class AcpClient:
         except Exception:
             return False
 
+    def _send_bounded(self, obj: dict, timeout: float) -> bool:
+        """Run {@link _send} with a BOUNDED wait.
+
+        A hung CLI (not reading stdin) fills the pipe and blocks the write.
+        Doing the write in a daemon thread and joining with a timeout keeps a
+        stalled pipe from holding the request gate forever: on timeout the
+        caller reports failure and releases the gate, while the abandoned
+        write thread finishes (or dies with the process) without blocking
+        anyone else. The fast path (CLI reading normally) joins immediately.
+        A late write, if the CLI ever recovers, lands on a request whose
+        pending entry is already gone, so its response is simply dropped.
+        """
+        result = {"sent": False}
+
+        def do_write() -> None:
+            try:
+                result["sent"] = self._send(obj)
+            except Exception:
+                result["sent"] = False
+
+        worker = threading.Thread(target=do_write, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            # Timed out: the CLI is not reading. The write is still in flight
+            # in the daemon thread, which does NOT hold the request gate.
+            return False
+        return result["sent"]
+
     def _activity(self, session_id: str | None = None):
         self.touch()
         for listener in list(self.activity_listeners):
@@ -408,8 +458,21 @@ class AcpClient:
         # abort_session() WITHOUT holding self.lock across the potentially
         # blocking stdin write: the reader thread still takes self.lock to
         # resolve pending responses and drain the pipe.
+        #
+        # CodeRabbit round 23: the gate acquisition AND the stdin write are
+        # both BOUNDED. A hung CLI fills the pipe and the write would block
+        # forever, holding the gate so abort_session() and other sessions
+        # stall. _send_bounded() writes in a daemon thread and joins with a
+        # timeout; on timeout the gate is released and the request fails
+        # cleanly. The ordering guarantee holds because the gate is held for
+        # at most the send bound (ACP_GATE_TIMEOUT > ACP_SEND_TIMEOUT).
         gate = getattr(self, "_request_gate", None)
-        with gate if gate is not None else contextlib.nullcontext():
+        gated = False
+        if gate is not None:
+            gated = gate.acquire(timeout=ACP_GATE_TIMEOUT_SECONDS)
+            if not gated:
+                raise AcpError("豆包 CLI 请求门控等待超时", "acp_unavailable", 502)
+        try:
             with self.lock:
                 if session_id is not None and session_id in self._aborted_sessions:
                     raise AcpError("豆包 CLI 会话已中止", "acp_cancelled", 499)
@@ -432,13 +495,19 @@ class AcpClient:
                 self.pending[rid] = entry
             if timer is not None:
                 timer.start()
-            sent = self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            sent = self._send_bounded(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
+                ACP_SEND_TIMEOUT_SECONDS,
+            )
             if not sent:
                 with self.lock:
                     self.pending.pop(rid, None)
                 if timer is not None:
                     timer.cancel()
                 raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
+        finally:
+            if gated:
+                gate.release()
         self.touch()
         event.wait(None if timeout <= 0 else timeout + 2)
         if timer is not None:
@@ -509,8 +578,16 @@ class AcpClient:
         session aborted so late updates are dropped, and let the caller forget
         its persisted mapping. Other sessions keep their process and RPCs.
         """
+        # CodeRabbit round 23: bounded gate wait. The request gate is held for
+        # at most the bounded send (ACP_SEND_TIMEOUT_SECONDS < this timeout),
+        # so this normally acquires immediately; the bound only matters if a
+        # holder misbehaves, and even then abort degrades to a best-effort
+        # lock-only reject instead of blocking forever.
         guard = getattr(self, "_request_gate", None)
-        with guard if guard is not None else contextlib.nullcontext():
+        gated = False
+        if guard is not None:
+            gated = guard.acquire(timeout=ACP_GATE_TIMEOUT_SECONDS)
+        try:
             with self.lock:
                 self._aborted_sessions.add(session_id)
                 self.open_sessions.discard(session_id)
@@ -526,6 +603,9 @@ class AcpClient:
                     entry["reject"](AcpError(reason, "acp_cancelled", 499))
                 except Exception:
                     pass
+        finally:
+            if gated:
+                guard.release()
         return len(entries)
 
     def stop(self):

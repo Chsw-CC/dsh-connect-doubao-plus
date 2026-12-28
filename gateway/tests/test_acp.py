@@ -768,6 +768,46 @@ class TestAcpClientAbortSession(unittest.TestCase):
         self.assertIsInstance(request_errors[0], AcpError)
         self.assertEqual(request_errors[0].code, "acp_cancelled")
 
+    def test_bounded_send_releases_gate_when_cli_stops_reading(self):
+        """CodeRabbit round 23: a hung CLI (stdin write blocks forever) must not
+        hold the request gate indefinitely. The bounded send times out, request()
+        fails cleanly with acp_unavailable, and the gate is released so
+        abort_session() and other sessions can still proceed."""
+        client = object.__new__(AcpClient)
+        client.lock = threading.RLock()
+        client._request_gate = threading.Lock()
+        client._aborted_sessions = set()
+        client.open_sessions = set()
+        client.pending = {}
+        client.next_id = 1
+        client.logger = lambda msg: None
+        client.touch = lambda: None
+        client._activity = lambda sid=None: None
+        # stdin whose write blocks until released — the CLI stopped reading.
+        block = threading.Event()
+        stdin = MagicMock()
+        stdin.closed = False
+        stdin.write.side_effect = lambda _data: block.wait(10)
+        stdin.flush.side_effect = lambda: None
+        client.child = MagicMock()
+        client.child.stdin = stdin
+        # Short send bound so the test does not wait the 15s default.
+        with patch("doubao_gw.acp.ACP_SEND_TIMEOUT_SECONDS", 0.2):
+            started = time.monotonic()
+            with self.assertRaises(AcpError) as ctx:
+                client.request("session/prompt", {"sessionId": "sess-A"}, timeout=30)
+            elapsed = time.monotonic() - started
+        self.assertEqual(ctx.exception.code, "acp_unavailable")
+        # Bounded: failed near the send bound, not the 30s RPC timeout.
+        self.assertLess(elapsed, 5.0)
+        # The pending entry was cleaned up and the gate released.
+        self.assertEqual(client.pending, {})
+        block.set()  # let the abandoned writer thread finish
+        self.assertTrue(client._request_gate.acquire(timeout=1.0))
+        client._request_gate.release()
+        # abort_session() can now run and rejects nothing (no pending) cleanly.
+        self.assertEqual(client.abort_session("sess-A"), 0)
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

@@ -2728,7 +2728,7 @@ export async function streamChat(
   }
 
   /** A failure another egress could plausibly fix, as the planner sees it. */
-  const failureOf = (error: unknown): RouteFailure => ({
+  const failureOf = (error: unknown, egress: PlannedAttempt['egress']): RouteFailure => ({
     // A risk challenge on the direct path counts here; on the page path it does
     // not, because the page IS the rescue and a second one would just repeat.
     riskChallenge: isRiskChallengeFailure(error)
@@ -2747,7 +2747,14 @@ export async function streamChat(
     // eligible: planAttempts itself also refuses after emittedText/ack.
     // Image generation is NOT idempotent: a resend regenerates and charges
     // the account twice (CodeRabbit round 21).
-    transientNetwork: !isImageGen
+    //
+    // CodeRabbit round 23: only a DIRECT attempt's transport failure qualifies.
+    // A page-rescue transport error must not schedule a direct network retry —
+    // the direct channel's circuit breaker (opened by the original risk
+    // failure) would reject it and the local cooldown error would overwrite
+    // the page failure the user actually needs to hear about.
+    transientNetwork: egress === 'direct'
+      && !isImageGen
       && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
       && error instanceof DoubaoUpstreamError
       && !error.truncated
@@ -2776,7 +2783,7 @@ export async function streamChat(
     } catch (error) {
       options.signal?.throwIfAborted()
       lastError = error
-      const next = nextAttempt(facts, failureOf(error), tried)
+      const next = nextAttempt(facts, failureOf(error, plan.egress), tried)
       if (next === undefined) break
       tried.add(next.reason)
       if (next.reason === 'task-fallback') {
@@ -4038,7 +4045,11 @@ export function isRetryableFailure(error: unknown): boolean {
  * verification and throttling decisions are terminal for this dispatch.
  */
 function isTransientGatewayFailure(error: DoubaoUpstreamError): boolean {
-  if (error.truncated || !isRetryableFailure(error)) return false
+  // CodeRabbit round 23: a recognized parameter rejection (710020202) is a
+  // permanent business verdict. gatewayStreamChat wraps SSE error frames in a
+  // synthetic 502, which would otherwise make it look like a transient
+  // upstream 5xx and get resent — the synthetic status must not decide.
+  if (error.truncated || isInvalidParamFailure(error) || !isRetryableFailure(error)) return false
   const kind = classifyDoubaoFailure(error)
   if (kind === 'network') return true
   return kind === 'upstream' && (error.httpStatus ?? 0) >= 500

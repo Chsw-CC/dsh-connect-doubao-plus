@@ -73,7 +73,11 @@ describe('doctor stays runnable outside the host', () => {
     const peerFree = ['cli-doctor.ts', 'doubao-store.ts', 'doubao-status.ts', 'cli-probe.ts', 'doubao-config-values.ts']
     for (const file of peerFree) {
       const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
-      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+[^\n]*?from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      // CodeRabbit round 23: the binding list may span multiple lines
+      // (`import {\n  Schema,\n} from '...'`), so the match must not stop at
+      // the first newline. The binding forms are explicit: braced (newlines
+      // allowed inside, no nested braces), namespace, or a default identifier.
+      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|\*\s+as\s+[\w$]+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
       expect(source, file).not.toMatch(/from\s+['"]\.\/doubao-config\.ts['"]/)
     }
     const valuesSource = readFileSync(new URL('../src/doubao-config-values.ts', import.meta.url), 'utf8')

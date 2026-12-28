@@ -151,9 +151,16 @@ describe('nextAttempt', () => {
   const clean = { riskChallenge: false, taskRuntimeMissing: false, emittedText: false }
 
   it('keeps a later recovery path available after an earlier one failed', () => {
-    // A failed network retry must not suppress a still-eligible page rescue.
+    // CodeRabbit round 23: the failure must enable BOTH recovery paths so the
+    // tried network-retry actually precedes the page rescue in the candidate
+    // plan. With only riskChallenge, network-retry is never planned and a
+    // degenerate nextAttempt (returning planAttempts[0] unfiltered) would
+    // still pass. planAttempts orders network-retry before risk-rescue, so
+    // skipping the tried network-retry must yield the page rescue.
+    const failure = { ...clean, transientNetwork: true, riskChallenge: true }
+    expect(planAttempts(base, failure).map((a) => a.reason)).toEqual(['network-retry', 'risk-rescue'])
     const tried = new Set(['primary', 'network-retry'] as const)
-    expect(nextAttempt(base, { ...clean, riskChallenge: true }, tried)).toMatchObject({
+    expect(nextAttempt(base, failure, tried)).toMatchObject({
       egress: 'page',
       reason: 'risk-rescue',
     })
