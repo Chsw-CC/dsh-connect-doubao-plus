@@ -1685,6 +1685,10 @@ function createTurnStopper(): {
           turnAccepted = true
           flushEmulatedText()
         }
+        // The ACK can be the event that flushes buffered prose to the client
+        // (CodeRabbit round 17): report the ACTUAL delivery state, not the
+        // return value of the earlier onText call that only buffered it.
+        return visibleContentSent
       },
       // The desktop bridge has no thread id, so it reports acceptance itself.
       // Without this an emulated desktop turn held its prose until the task

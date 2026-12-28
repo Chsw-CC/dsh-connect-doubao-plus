@@ -19,11 +19,18 @@
  * Set FAKE_ACP_SLOW=1 to delay message chunks (cancellation tests).
  */
 import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
 
 const slow = process.env.FAKE_ACP_SLOW === '1'
 // Emit tool_call / tool_call_update / plan updates mid-turn so integration
 // tests can assert the step formatter surfaces them as reasoning lines.
 const toolMode = process.env.FAKE_ACP_TOOL === '1'
+// Tool execution counter: one line appended per prompt that reaches the tool
+// step, so a dispatch-layer test can prove a retry did not re-run the tool.
+const toolCountFile = process.env.FAKE_ACP_TOOL_COUNT_FILE
+// Hold-answer mode: emit a message chunk then wait (no tool activity), so a
+// non-stream caller fills local buffers without any client delivery or side effect.
+const holdAnswer = process.env.FAKE_ACP_HOLD_ANSWER === '1'
 // Mid-turn delivery tests: in tool mode the fake agent holds the answer
 // until the client sends a `test/release` notification, so a test can prove
 // tool steps arrive BEFORE the answer instead of being buffered to the end.
@@ -139,8 +146,19 @@ rl.on('line', (line) => {
               { content: '运行测试', status: 'in_progress' },
             ] },
           })
+          if (toolCountFile) appendFileSync(toolCountFile, '1\n')
           // Hold the answer until released. The safety timeout keeps a broken
           // test from hanging the suite forever.
+          await Promise.race([
+            new Promise((resolve) => { releaseWaiter = resolve }),
+            new Promise((resolve) => setTimeout(resolve, 10_000)),
+          ])
+          releaseWaiter = null
+        } else if (holdAnswer) {
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } },
+          })
           await Promise.race([
             new Promise((resolve) => { releaseWaiter = resolve }),
             new Promise((resolve) => setTimeout(resolve, 10_000)),

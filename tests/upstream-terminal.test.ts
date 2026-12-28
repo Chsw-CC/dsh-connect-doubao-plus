@@ -86,6 +86,7 @@ afterEach(() => {
   delete process.env.DSH_DOUBAO_MIN_INTERVAL_MS
   delete process.env.DSH_DOUBAO_RISK_COOLDOWN_MS
   delete process.env.DSH_DOUBAO_RISK_STATE_PATH
+  delete process.env.DSH_DOUBAO_IDLE_MS
   vi.unstubAllGlobals()
 })
 
@@ -157,6 +158,46 @@ describe('terminal verdict', () => {
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('treats prose flushed by SSE_ACK as delivered when the stream then goes silent', async () => {
+    // CodeRabbit round 17: tool emulation buffers prose until the ACK lands.
+    // onText reports false (buffered); onTurnIds then flushes the prose and
+    // reports true. A silence timeout after that is a TRUNCATED answer, not a
+    // retryable transport failure — the client already saw the prose.
+    process.env.DSH_DOUBAO_IDLE_MS = '120'
+    const encoder = new TextEncoder()
+    const fetchMock = vi.fn(() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(frame('STREAM_CHUNK', { content: { content_block: [textBlock('Cached prose')] } })))
+        controller.enqueue(encoder.encode(ACK))
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    let buffered = ''
+    let delivered = ''
+    const error = await streamChat('hi', {
+      credentials,
+      callbacks: {
+        onText: (delta) => {
+          buffered += delta
+          return false
+        },
+        onTurnIds: () => {
+          if (buffered !== '') {
+            delivered += buffered
+            buffered = ''
+          }
+          return delivered !== ''
+        },
+      },
+    }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(delivered).toBe('Cached prose')
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('counts streamed reasoning as a partial answer for overflow', async () => {

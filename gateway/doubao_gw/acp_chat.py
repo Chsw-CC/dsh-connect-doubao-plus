@@ -10,6 +10,9 @@ from .acp import AcpError, AcpClient
 
 DEFAULT_IDLE_MS = 30 * 60 * 1000
 DEFAULT_HARD_MS = 12 * 60 * 60 * 1000
+# How long a cancelled turn may take to actually stop before the CLI process
+# is torn down (CodeRabbit round 17).
+CANCEL_GRACE_SECONDS = 5.0
 
 WORK_DIR_HEADERS = [
     "x-magpie-work-dir", "x-magpie-cwd", "x-working-directory",
@@ -443,3 +446,23 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
                 manager.client.cancel(sid)
             except Exception:
                 pass
+            # CodeRabbit round 17: session/cancel is only a NOTIFICATION — the
+            # CLI may keep the old turn running and emit late updates. Wait for
+            # the worker thread (blocked in client.prompt) to exit BEFORE the
+            # per-session lock is released, so the next request on the same
+            # cwd|model cannot start alongside or receive updates from the old
+            # turn. If the CLI ignores the cancel for the grace period, stop
+            # the client: AcpClient.stop() rejects all pending RPCs (the worker
+            # exits) and kills the child; the next prepare() restarts a CLI
+            # and reloads the persisted session mapping.
+            worker.join(timeout=CANCEL_GRACE_SECONDS)
+            if worker.is_alive():
+                logger(
+                    "[acp] cancelled turn did not stop within %.1fs; stopping the CLI"
+                    % CANCEL_GRACE_SECONDS
+                )
+                try:
+                    manager.client.stop()
+                except Exception:
+                    pass
+                worker.join(timeout=1.0)

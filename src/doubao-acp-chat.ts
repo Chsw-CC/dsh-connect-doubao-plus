@@ -557,6 +557,12 @@ export async function acpStreamChat(
    * THIS, not the buffers and not callback existence.
    */
   let clientSawOutput = false
+  /**
+   * Set when the CLI reported a tool call/update (CodeRabbit round 17). Tools
+   * may already have had side effects even though no answer was delivered, so
+   * a timeout after this must NOT resend the turn (which would re-run them).
+   */
+  let sawToolActivity = false
   let accepted = false
   const cancelFlag = { cancelled: false }
   // Tool/plan steps become reasoning-panel lines: visible progress during a
@@ -634,6 +640,7 @@ export async function acpStreamChat(
             if (options.callbacks?.onThinking?.(padded) === true) clientSawOutput = true
           }
           if (typeof kind === 'string' && kind.includes('tool')) {
+            sawToolActivity = true
             options.callbacks?.onEvent?.(`[acp] ${kind}`)
           }
         }
@@ -726,6 +733,21 @@ export async function acpStreamChat(
     if (clientSawOutput) {
       const message = error instanceof Error ? error.message : String(error)
       throw new ErrorCtor(message, undefined, false, { kind: 'upstream', truncated: true })
+    }
+    // CodeRabbit round 17: tool activity precedes any answer delivery in a
+    // non-stream caller. A 504/transport failure after a tool ran must not be
+    // retried — resending the turn would execute the same tool again. Keep
+    // the failure's classification but drop retryability (no httpStatus /
+    // transport; mark truncated).
+    if (sawToolActivity) {
+      const mapped = toUpstreamError(error, ErrorCtor)
+      if (mapped.transport || (mapped.httpStatus ?? 0) >= 500) {
+        throw new ErrorCtor(mapped.message, mapped.code, false, {
+          ...(mapped.kindHint === undefined ? {} : { kind: mapped.kindHint }),
+          truncated: true,
+        })
+      }
+      throw mapped
     }
     throw toUpstreamError(error, ErrorCtor)
   }

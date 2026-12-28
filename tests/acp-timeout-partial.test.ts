@@ -64,10 +64,11 @@ describe('acpStreamChat timeout partial-answer contract', () => {
   })
 
   it('keeps a non-stream timeout retryable even after local buffers filled', async () => {
-    // CodeRabbit round 14: the non-stream shim path passes NO onText /
+    // CodeRabbit rounds 14/17: the non-stream shim path passes NO onText /
     // onThinking — the result object is the only delivery, and it never
-    // happens on a failed turn. The local buffers must not block the retry.
-    const client = makeClient({ FAKE_ACP_TOOL: '1' }, 'nonstream')
+    // happens on a failed turn. Hold-answer mode fills the local reasoning and
+    // content buffers WITHOUT tool activity, so the retry stands.
+    const client = makeClient({ FAKE_ACP_HOLD_ANSWER: '1' }, 'buffered')
     liveClients.push(client)
     const session = new AcpChatSession(client)
     const error = await acpStreamChat(
@@ -79,6 +80,24 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(false)
     expect(isRetryableFailure(failure)).toBe(true)
+  })
+
+  it('does not retry a non-stream timeout after tool activity', async () => {
+    // CodeRabbit round 17: a tool already ran its side effects before the
+    // timeout even though no answer was delivered. Resending the turn would
+    // execute the tool again, so the failure must not stay retryable.
+    const client = makeClient({ FAKE_ACP_TOOL: '1' }, 'tool-side-effect')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const error = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
   })
 
   it('keeps a timeout before any delivery a retryable 504, not a risk hit', async () => {

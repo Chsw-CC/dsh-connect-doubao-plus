@@ -349,6 +349,145 @@ class TestStreamingParts(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 
+    def test_next_request_waits_for_cancelled_turn_and_ignores_late_updates(self):
+        """CodeRabbit round 17: session/cancel is only a notification. Closing
+        the response stream must wait until the old worker (client.prompt) has
+        actually exited BEFORE the session lock is released, so the next
+        request on the same cwd|model cannot overlap the old turn or receive
+        its late updates."""
+        import doubao_gw.acp_chat as acp_chat_mod
+        from doubao_gw.gateway import _AcpResponseStream
+
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        listeners: list = []
+        cancelled_old = threading.Event()
+        old_finished = threading.Event()
+        calls: list = []
+        second_saw_old_finished: list = []
+
+        def prompt(sid, text, timeout=None):
+            call_no = len(calls) + 1
+            calls.append(call_no)
+            if call_no == 1:
+                for fn in list(listeners):
+                    fn({"sessionId": sid, "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": "c1",
+                        "title": "Bash", "status": "in_progress",
+                    }})
+                cancelled_old.wait(5)
+                time.sleep(0.15)
+                # Delayed update from the OLD turn while the next request is
+                # blocked on the session lock.
+                for fn in list(listeners):
+                    fn({"sessionId": sid, "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"text": "OLD-LATE "},
+                    }})
+                old_finished.set()
+                return {"stopReason": "cancelled"}
+            second_saw_old_finished.append(old_finished.is_set())
+            for fn in list(listeners):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "FRESH"},
+                }})
+            return {"stopReason": "end_turn"}
+
+        def on_update(fn):
+            listeners.append(fn)
+            return lambda: listeners.remove(fn) if fn in listeners else None
+
+        client.prompt.side_effect = prompt
+        client.cancel.side_effect = lambda sid: cancelled_old.set()
+        client.on_update.side_effect = on_update
+        client.on_activity.side_effect = lambda fn: (lambda: None)
+
+        manager = AcpChatSession(client)
+        preset = make_preset()
+        gen1 = acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp", preset=preset, prompt_text="first",
+            effort=5, idle_ms=60000,
+        )
+        meta1 = next(gen1)
+        step1 = next(gen1)
+        self.assertEqual(step1[0], "steps")
+        ps = _AcpResponseStream([meta1, step1], gen1)
+        self.assertEqual(next(ps)[0], "meta")
+        self.assertEqual(next(ps)[0], "steps")
+        ps.close()
+
+        # close() waited for the old worker to exit before returning.
+        self.assertTrue(old_finished.is_set())
+        client.cancel.assert_called_with("sess-1")
+        # Next same-session request starts only after the old worker exited.
+        parts2 = list(acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp", preset=preset, prompt_text="second",
+            effort=5, idle_ms=60000,
+        ))
+        self.assertEqual(second_saw_old_finished, [True])
+        delivered = "".join(p[1] for p in parts2 if p[0] == "content")
+        self.assertEqual(delivered, "FRESH")
+        self.assertNotIn("OLD-LATE", delivered)
+
+    def test_cancelled_turn_ignoring_cancel_is_stopped_before_lock_release(self):
+        """CodeRabbit round 17: if the CLI ignores session/cancel, the old
+        worker is still blocked in client.prompt. After the grace period the
+        client is stopped (rejecting pending RPCs and killing the child), and
+        the lock is released only once the worker has exited."""
+        import doubao_gw.acp_chat as acp_chat_mod
+        from doubao_gw.gateway import _AcpResponseStream
+
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        listeners: list = []
+        cancelled = threading.Event()
+        stop_called = threading.Event()
+        prompt_exited = threading.Event()
+
+        def prompt(sid, text, timeout=None):
+            for fn in list(listeners):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "c1",
+                    "title": "Bash", "status": "in_progress",
+                }})
+            # Ignores cancel; only stop()/process teardown rejects the RPC.
+            stop_called.wait(5)
+            prompt_exited.set()
+            return {"stopReason": "cancelled"}
+
+        client.prompt.side_effect = prompt
+        client.cancel.side_effect = lambda sid: cancelled.set()
+        client.stop.side_effect = lambda: stop_called.set()
+        client.on_update.side_effect = lambda fn: (
+            listeners.append(fn), lambda: listeners.remove(fn) if fn in listeners else None)[1]
+        client.on_activity.side_effect = lambda fn: (lambda: None)
+
+        manager = AcpChatSession(client)
+        gen = acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp", preset=make_preset(), prompt_text="run",
+            effort=5, idle_ms=60000,
+        )
+        meta = next(gen)
+        step = next(gen)
+        ps = _AcpResponseStream([meta, step], gen)
+        next(ps)
+        next(ps)
+        with patch.object(acp_chat_mod, "CANCEL_GRACE_SECONDS", 0.05):
+            ps.close()
+
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(stop_called.is_set())
+        client.stop.assert_called_once()
+        self.assertTrue(prompt_exited.is_set())
+        lock = manager.acquire("/tmp", "wk-1")
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

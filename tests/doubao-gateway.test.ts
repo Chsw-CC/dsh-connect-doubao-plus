@@ -51,6 +51,11 @@ let gatewayUrl = ''
 let requests: Recorded[] = []
 let home = ''
 let shim: DoubaoShim | undefined
+// CodeRabbit round 17: the GW_SILENT_FIRST server watchdog drops the socket at
+// 800ms. If the client first-event timeout were not effective, that drop alone
+// would produce a retryable error and let the test pass. The client assertions
+// require this flag to still be false.
+let silentFirstFallbackFired = false
 const savedEnv: Record<string, string | undefined> = {}
 const ENV_KEYS = [
   'DOUBAO_GW_CONFIG', 'DOUBAO_GW_URL', 'DOUBAO_GW_API_KEY', 'DOUBAO_GW_KEY_FILE',
@@ -220,7 +225,7 @@ beforeAll(async () => {
           if (attempts <= 1) {
             res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
             res.flushHeaders()
-            setTimeout(() => res.destroy(), 800).unref()
+            setTimeout(() => { silentFirstFallbackFired = true; res.destroy() }, 800).unref()
             return
           }
           sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
@@ -529,17 +534,24 @@ describe('doubao-upstream delegation in gateway mode', () => {
     // it. First gateway request sends headers and no bytes (first-event
     // timeout); the second succeeds; the client sees only the success.
     process.env.DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS = '120'
+    silentFirstFallbackFired = false
     const chunks: string[] = []
     let retries = 0
     const result = await chat('GW_SILENT_FIRST now', {
       callbacks: {
         onText: (delta) => { chunks.push(delta); return true },
-        onRetry: () => { retries += 1 },
+        onRetry: () => {
+          retries += 1
+          // The retry must be caused by the 120ms client-side first-event
+          // timeout, not by the server's 800ms fallback destroy.
+          expect(silentFirstFallbackFired).toBe(false)
+        },
       },
     })
     expect(result.text).toBe('Recovered')
     expect(chunks.join('')).toBe('Recovered')
     expect(retries).toBe(1)
+    expect(silentFirstFallbackFired).toBe(false)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now')
     expect(attempts).toHaveLength(2)
   })

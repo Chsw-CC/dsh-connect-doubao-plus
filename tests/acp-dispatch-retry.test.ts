@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const FAKE_AGENT = join(here, 'fixtures', 'fake-acp-agent.mjs')
@@ -17,7 +18,7 @@ process.env.DSH_DOUBAO_ACP_IDLE_MS = '30000'
 
 const { AcpClient } = await import('../src/doubao-acp.ts')
 const { AcpChatSession, setSharedAcp, sharedAcp } = await import('../src/doubao-acp-chat.ts')
-const { chat } = await import('../src/doubao-upstream.ts')
+const { chat, DoubaoUpstreamError, isRetryableFailure } = await import('../src/doubao-upstream.ts')
 
 const liveClients: Array<{ stop(): void }> = []
 afterEach(() => {
@@ -62,5 +63,48 @@ describe('ACP dispatch retry', () => {
     expect(chunks.join('')).toBe('Hello from the fake agent.')
     expect(promptSpy).toHaveBeenCalledTimes(2)
     expect(retries).toBe(1)
+  })
+
+  it('does not resend a timed-out turn after a tool already ran', async () => {
+    // CodeRabbit round 17: non-stream callers have no delivery callbacks and
+    // the CLI reports tool steps BEFORE any answer prose. A timeout after a
+    // tool ran must not trigger the dispatch retry — that would execute the
+    // tool a second time. The fake agent appends one line per prompt that
+    // reaches its tool step; the total must stay at one.
+    const toolCountFile = join(here, `.fake-acp-tool-count-${process.pid}.txt`)
+    rmSync(toolCountFile, { force: true })
+    const client = new AcpClient({
+      exe: process.execPath,
+      args: [FAKE_AGENT],
+      idleMs: 30_000,
+      workspaceRoot: here,
+      sessionMapPath: join(here, `.fake-acp-timeout-tool-${process.pid}.json`),
+      logger: () => {},
+      env: { FAKE_ACP_TOOL: '1', FAKE_ACP_TOOL_COUNT_FILE: toolCountFile },
+    })
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    sharedAcp(() => {}, here)
+    setSharedAcp(client, session)
+    const promptSpy = vi.spyOn(client, 'prompt')
+    let retries = 0
+    const request = {
+      modelKey: '9',
+      conversationId: 'acp-tool-side-effect',
+      workDir: here,
+      callbacks: { onRetry: () => { retries += 1 } },
+    } as unknown as Parameters<typeof chat>[1]
+    const error = await chat('run it', request).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(promptSpy).toHaveBeenCalledTimes(1)
+    expect(retries).toBe(0)
+    const executions = existsSync(toolCountFile)
+      ? readFileSync(toolCountFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).length
+      : 0
+    expect(executions).toBe(1)
+    rmSync(toolCountFile, { force: true })
   })
 })

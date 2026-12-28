@@ -1397,8 +1397,15 @@ export interface StreamCallbacks {
   /** Private reasoning deltas (deep-think turns); never part of the answer. Same return contract as onText. */
   onThinking?: (delta: string) => boolean | void
   onEvent?: (event: string) => void
-  /** Turn identity from `SSE_ACK`; feeds the server-side stop request. */
-  onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => void
+  /**
+   * Turn identity from `SSE_ACK`; feeds the server-side stop request.
+   *
+   * RETURN CONTRACT (CodeRabbit round 17): return `true` when this acceptance
+   * ALSO wrote previously buffered text/reasoning to the end client (the shim
+   * flushes pre-ACK prose here). Callback existence or a local buffer alone is
+   * not delivery.
+   */
+  onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => boolean | void
   /**
    * The upstream has accepted this turn and will produce output.
    *
@@ -2625,7 +2632,12 @@ export async function streamChat(
     // the shim can never address a stop at the active turn.
     onTurnIds: (ids) => {
       acknowledged = true
-      options.callbacks?.onTurnIds?.(ids)
+      // An acceptance can flush buffered prose (CodeRabbit round 17): follow
+      // the callback's reported write so a later failure is classified as
+      // truncated instead of retrying a turn the client already saw.
+      const written = options.callbacks?.onTurnIds?.(ids)
+      if (written === true) emittedText = true
+      return written
     },
   }
   /**
@@ -3458,7 +3470,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // its question id.
       questionId = ack.query_list?.[0]?.question_id ?? questionId
       messageId = ack.query_list?.[0]?.question_id ?? messageId
-      callbacks?.onTurnIds?.({ conversationId, questionId })
+      if (callbacks?.onTurnIds?.({ conversationId, questionId }) === true) deliveredText = true
       return
     }
 
