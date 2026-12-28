@@ -38,6 +38,18 @@ describe('doubaoStreamIdleMs', () => {
     process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '-5'
     expect(doubaoStreamIdleMs()).toBe(1_800_000)
   })
+
+  it('rejects budgets above the Node timer ceiling (clamped to 1 ms otherwise)', () => {
+    // Node clamps setTimeout delays above 2^31-1 to 1 ms, so an oversized
+    // value would abort immediately instead of waiting longer (CodeRabbit,
+    // 2026-12-28). Out-of-range values fall back to the default; 0 still disables.
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '2147483648'
+    expect(doubaoStreamIdleMs()).toBe(1_800_000)
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '999999999999999'
+    expect(doubaoStreamIdleMs()).toBe(1_800_000)
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '2147483647'
+    expect(doubaoStreamIdleMs()).toBe(2_147_483_647)
+  })
 })
 
 describe('hostStreamIdleTimeoutMs', () => {
@@ -53,6 +65,15 @@ describe('hostStreamIdleTimeoutMs', () => {
     process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '0'
     expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
     expect(HOST_STREAM_IDLE_DISABLED_MS).toBe(86_400_000)
+  })
+
+  it('never forwards an out-of-range raw value to the host', () => {
+    // An out-of-range value falls back to the default budget, which passes
+    // through unchanged; only the disabled budget (0) maps to the host ceiling.
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '2147483648'
+    expect(hostStreamIdleTimeoutMs()).toBe(1_800_000)
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '0'
+    expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
   })
 
   it('passes a positive budget through unchanged', () => {

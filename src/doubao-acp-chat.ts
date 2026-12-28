@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { AcpClient, AcpError, type AcpErrorCode } from './doubao-acp.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import { cliResumeConversation, gatewayConversationFor } from './doubao-cli-handoff.ts'
 import { gatewayStreamChat } from './doubao-gateway.ts'
 import type { DoubaoChatResult, DoubaoUpstreamError, StreamCallbacks } from './doubao-upstream.ts'
@@ -45,7 +46,9 @@ function turnBudget(envName: string, fallback: number): number {
   const raw = process.env[envName]?.trim()
   if (raw === undefined || raw === '') return fallback
   const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : fallback
+  // Above MAX_TIMER_DELAY_MS, Node clamps the setTimeout to 1 ms: an
+  // out-of-range value would abort immediately, not wait longer.
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS ? n : fallback
 }
 export const ACP_TURN_IDLE_MS = turnBudget('DSH_DOUBAO_ACP_IDLE_MS', 30 * 60 * 1000)
 export const ACP_TURN_HARD_MS = turnBudget('DSH_DOUBAO_ACP_HARD_MS', 12 * 60 * 60 * 1000)

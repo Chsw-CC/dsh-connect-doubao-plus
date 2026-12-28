@@ -15,12 +15,21 @@ import type { ServerResponse } from 'node:http'
  */
 export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 1_800_000
 
+/**
+ * Node clamps `setTimeout` delays above 2^31-1 ms to 1 ms, so a budget larger
+ * than this would abort immediately instead of waiting longer. Every env
+ * budget parser caps at this value (CodeRabbit review, 2026-12-28).
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647
+
 /** Resolve the idle budget at call time so the env knob works per profile. */
 export function doubaoStreamIdleMs(): number {
   const raw = process.env.DSH_DOUBAO_REQUEST_IDLE_MS?.trim()
   if (raw === undefined || raw === '') return DOUBAO_STREAM_IDLE_TIMEOUT_MS
   const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS
+    ? n
+    : DOUBAO_STREAM_IDLE_TIMEOUT_MS
 }
 
 /**

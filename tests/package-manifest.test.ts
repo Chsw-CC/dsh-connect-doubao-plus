@@ -10,6 +10,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
+import semver from 'semver'
+
 const manifest = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ) as Record<string, unknown>
@@ -43,5 +45,24 @@ describe('package.json identity', () => {
     const peers = manifest.peerDependencies as Record<string, string> | undefined
     expect(peers?.['@deepseek-ai/dsh-llm-pi-ai']).toContain('>=0.4.0-alpha.1 <0.5.0-0')
     expect(peers?.['@earendil-works/pi-ai']).toContain('>=1.1.0 <2.0.0')
+  })
+
+  it('actually matches the running and target DSH versions under the host matcher', () => {
+    // The text assertion above pins the range; this verifies it BEHAVES.
+    // DSH's compatibility check (dsh-app-boot `satisfies()`) evaluates
+    // engines.dsh with `semver.satisfies(version, range, { includePrerelease:
+    // true })` — verified against the shipped app.asar on 2026-12-28 (CodeRabbit
+    // review). Under node-semver DEFAULT rules the prerelease endpoints would
+    // reject 0.3.0-rc.5 / 0.4.0-rc.1; the host's includePrerelease option is
+    // what makes the range work, so mirror it here.
+    const engines = manifest.engines as Record<string, unknown> | undefined
+    const range = engines?.dsh as string
+    const options = { includePrerelease: true } as const
+    for (const version of ['0.1.7-rc.1', '0.2.2', '0.3.0', '0.3.0-rc.5', '0.4.0', '0.4.0-rc.1']) {
+      expect(semver.satisfies(version, range, options), version).toBe(true)
+    }
+    for (const version of ['0.1.6', '0.5.0-rc.1', '0.5.0', '0.6.0', '1.0.0']) {
+      expect(semver.satisfies(version, range, options), version).toBe(false)
+    }
   })
 })

@@ -28,6 +28,7 @@ import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
 import { DOUBAO_DEFAULT_MODEL_ID, DOUBAO_IMAGE_MODEL_ID, SKILL_CARRIER_MODEL_ID } from './doubao-catalog.ts'
 import { readFrames, StreamSilenceError } from './doubao-stream.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 import type {
   ChatRequestOptions,
@@ -48,7 +49,9 @@ function gatewayEnvMs(name: string, fallback: number): number {
   const raw = process.env[name]?.trim()
   if (raw === undefined || raw === '') return fallback
   const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : fallback
+  // Above MAX_TIMER_DELAY_MS, Node clamps the setTimeout to 1 ms: an
+  // out-of-range value would abort immediately, not wait longer.
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS ? n : fallback
 }
 
 export interface GatewayConfig {
