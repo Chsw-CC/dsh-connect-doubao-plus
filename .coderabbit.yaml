@@ -58,7 +58,8 @@ reviews:
     # release/0.x.y is a squashed publish branch that duplicates main;
     # reviewing it would spend the same budget twice.
     base_branches:
-      - "^main$"
+      - "^main$
+      - "^review-base-v120$"
 
   path_filters:
     # Generated or vendored.
