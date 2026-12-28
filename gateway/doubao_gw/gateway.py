@@ -804,13 +804,36 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if acp_eligible:
                 cwd = work_dir_of(self.headers, tr_cfg.get("work_dir") or os.getcwd())
                 turn_text = build_full_prompt(body["messages"], self.headers.get("x-doubao-turn-text"))
+                acp_idle = int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000
+                acp_hard = int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000
+                acp_gen = None
+                first_parts: list = []
                 try:
-                    parts = list(stream_acp_parts(
-                        st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
-                        idle_ms=int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000,
-                        hard_ms=int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000,
-                        logger=log,
-                    ))
+                    if stream:
+                        # Consume incrementally (CodeRabbit PR #33): the whole
+                        # turn used to be buffered with list() BEFORE the SSE
+                        # response started, so tool/plan steps only reached the
+                        # client after generation finished. Peek the FIRST part
+                        # here — it is the session-setup boundary (prepare +
+                        # meta), so the `auto` fallback stays honest — then let
+                        # the streaming loop deliver everything else as the CLI
+                        # produces it. Mid-turn ACP failures after the first
+                        # delivery can no longer fall back to HTTP (the
+                        # response has started); they surface as stream errors.
+                        acp_gen = stream_acp_parts(
+                            st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
+                            idle_ms=acp_idle, hard_ms=acp_hard,
+                            logger=log,
+                        )
+                        first = next(acp_gen, None)
+                        if first is not None:
+                            first_parts = [first]
+                    else:
+                        first_parts = list(stream_acp_parts(
+                            st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
+                            idle_ms=acp_idle, hard_ms=acp_hard,
+                            logger=log,
+                        ))
                 except AcpError as exc:
                     if mode == "auto":
                         log(f"[transport] ACP failed ({exc.code}: {exc}); falling back to HTTP reverse proxy")
@@ -819,9 +842,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             "acp_cli_missing" if exc.code == "acp_cli_missing" else "upstream_error")
                         raise RequestError(str(exc), exc.status, code)
                 else:
-                    ps = iter(parts)
+                    if acp_gen is not None:
+                        def _acp_stream():
+                            try:
+                                yield from first_parts
+                                yield from acp_gen
+                            finally:
+                                # The consumer may abandon us mid-turn (gateway
+                                # error, client disconnect): close the ACP
+                                # generator so its own finally cancels the CLI
+                                # turn (stream_acp_parts cancel-on-exit).
+                                try:
+                                    acp_gen.close()
+                                except Exception:
+                                    pass
+                        ps = _acp_stream()
+                    else:
+                        ps = iter(first_parts)
                     transport_used = "acp"
-                    log(f"[transport] ACP cwd={cwd} model={preset.model_item_key} effort={effort_level} parts={len(parts)}")
+                    log(f"[transport] ACP cwd={cwd} model={preset.model_item_key} effort={effort_level} buffering={'off' if acp_gen is not None else 'full'}")
 
             if ps is None:
                 # ---- account selection + rotation on auth/verify/rate_limit ----
@@ -1007,6 +1046,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 sw.error(StreamError(str(exc), kind="server"), status=502)
                 record("error", 502, error_code="stream_error", error_message=str(exc), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
                 return
+            finally:
+                # Close the parts source so an abandoned ACP stream cancels
+                # the CLI turn (the generator's own finally does the cancel);
+                # no-op for exhausted or buffered iterators.
+                close = getattr(ps, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
             finish_reason = "length" if "length" in str(finish_raw).lower() else "stop"
             # Record BEFORE the terminal [DONE] so a client that immediately reads /admin/api/usage sees the row.

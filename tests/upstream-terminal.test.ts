@@ -185,6 +185,75 @@ describe('terminal verdict', () => {
     expect(failure.truncated).toBe(false)
     expect(isRetryableFailure(failure)).toBe(true)
   })
+
+  it('completes a turn whose end marker lands before same-chunk garbage', async () => {
+    // CodeRabbit PR #33 probe scenario: answer + SSE_REPLY_END, then an
+    // overflowing line. The consumer breaks on the end marker before the
+    // stashed overflow can fire — the complete answer must resolve.
+    const garbage = `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`
+    stubFetch(() => sseResponse([ACK, frame('STREAM_CHUNK', textBlock('完整')), frame('SSE_REPLY_END', {}), garbage]))
+    const result = await streamChat('hi', { credentials })
+    expect(result.text).toBe('完整')
+  })
+
+  it('reports an overflow that lands before the end marker as truncated', async () => {
+    // Garbage between the answer and SSE_REPLY_END: readFrames raises the
+    // stashed overflow on the next pull, the end frame is never reached, and
+    // the partial answer is reported as truncated (no auto-retry).
+    stubFetch(() => sseResponse([
+      ACK,
+      frame('STREAM_CHUNK', textBlock('一半')),
+      `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
+      frame('SSE_REPLY_END', {}),
+    ]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('surfaces the task-runtime failure instead of a generic network error on overflow', async () => {
+    // CodeRabbit PR #33: the agent_err_real_answer placeholder is retained in
+    // notifyTexts but never delivered (no onText), so it must not count as a
+    // partial answer. With nothing delivered and the task-runtime failure
+    // already identified, the overflow must surface THAT error's recovery,
+    // not a retryable network failure.
+    const placeholder = frame('STREAM_MSG_NOTIFY', {
+      content: {
+        ext: { expose_reason: 'agent_err_real_answer' },
+        content_block: [textBlock('任务占位文本')],
+      },
+    })
+    stubFetch(() => sseResponse([ACK, placeholder, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.code).toBe(710010702) // CODE_TASK_RUNTIME_UNAVAILABLE
+    expect(failure.truncated).toBe(false)
+  })
+
+  it('converts a silence timeout to a retryable transport failure, not an account cooldown', async () => {
+    // CodeRabbit PR #33 (major): the old conversion passed `retryable` into
+    // the `rateLimited` slot — a plain timeout cooled the account as a risk
+    // hit AND the missing transport flag made it non-retryable.
+    process.env.DSH_DOUBAO_FIRST_EVENT_MS = '20'
+    try {
+      const never = new ReadableStream<Uint8Array>({ start() { /* never enqueues, never closes */ } })
+      vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(never, {
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+      }))))
+      const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+      expect(error).toBeInstanceOf(DoubaoUpstreamError)
+      const failure = error as DoubaoUpstreamError
+      expect(classifyDoubaoFailure(failure)).toBe('network')
+      expect(isRetryableFailure(failure)).toBe(true)
+      expect(failure.rateLimited).toBe(false)
+      expect(failure.truncated).toBe(false)
+    } finally {
+      delete process.env.DSH_DOUBAO_FIRST_EVENT_MS
+    }
+  })
 })
 
 describe('failure classification', () => {

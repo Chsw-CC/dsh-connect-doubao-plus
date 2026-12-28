@@ -418,9 +418,15 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             if kind == "__result__":
                 stop = value.get("stopReason")
                 reason = "length" if stop == "max_tokens" else "stop"
+                # The turn IS finished the moment the stop reason arrives:
+                # set the flag BEFORE the terminal yields, so a consumer that
+                # closes the generator right after "end" (the gateway's
+                # `break` on the end part) does not trip the
+                # cancel-on-abnormal-exit finally (CodeRabbit PR #33
+                # incremental-stream change).
+                completed = True
                 yield ("finish", {"reason": reason})
                 yield ("end", {"end_type": 1})
-                completed = True
                 return
             yield (kind, value)
         if state["error"] is not None:

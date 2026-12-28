@@ -3084,6 +3084,13 @@ export async function consumeStream(
   const texts: string[] = []
   /** Text carried by STREAM_MSG_NOTIFY instead of by chunk deltas. */
   const notifyTexts: string[] = []
+  /**
+   * Notify pieces ACTUALLY delivered via onText. `notifyTexts` also retains
+   * the task-runtime placeholder (never sent to the client), so the partial
+   * -answer check in the transport catch counts THIS, not notifyTexts
+   * (CodeRabbit PR #33).
+   */
+  let deliveredNotify = 0
   /** Generated images, in arrival order (may repeat a task while it streams). */
   const images: DoubaoImage[] = []
   /** Private reasoning (deep-think turns), kept out of the answer. */
@@ -3391,8 +3398,13 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           notifyTexts.push(piece)
           // Emitted live for real replies only. The task-runtime placeholder is
           // still retained locally for diagnostics, but must never mark this
-          // attempt as user-visible or reach the OpenAI stream.
-          if (taskAgentError === undefined && callbacks?.onText) callbacks.onText(piece, 'notify')
+          // attempt as user-visible or reach the OpenAI stream. Count ONLY the
+          // delivered pieces: the transport catch must not treat the retained
+          // placeholder as a partial answer (CodeRabbit PR #33).
+          if (taskAgentError === undefined && callbacks?.onText) {
+            callbacks.onText(piece, 'notify')
+            deliveredNotify += 1
+          }
         }
       }
       return
@@ -3429,6 +3441,18 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
   // The generator cancels and releases the reader in its own `finally`, so a
   // `break` here — including the one just below, which fires the moment the end
   // marker lands — still closes the socket and stops the upstream turn.
+  /**
+   * The task-runtime-unreachable failure. Shared by the post-loop check and
+   * the transport catch: a stream error must not mask an ALREADY-identified
+   * task runtime failure with a generic network error (CodeRabbit PR #33).
+   */
+  const taskRuntimeFailure = (detail: string): DoubaoUpstreamError => new DoubaoUpstreamError(
+    `Doubao accepted the task but its executing runtime was unreachable ` +
+    `(${detail}). The 「工作任务」 runtime is attached by the desktop ` +
+    `client; without it the agent has nowhere to run.`,
+    CODE_TASK_RUNTIME_UNAVAILABLE,
+  )
+
   try {
     for await (const frame of readFrames(reader, {
       firstEventMs,
@@ -3448,30 +3472,42 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // its `kind`. Translate at the boundary instead of teaching the transport
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
+    //
+    // Partial-answer contract (CodeRabbit PR #33): text the client ACTUALLY
+    // SAW — chunk deltas, real notify replies (onText fired), reasoning,
+    // images. The task-runtime placeholder retained in `notifyTexts` was
+    // never delivered, so `deliveredNotify` counts deliveries, not buffers.
+    const partial = texts.length > 0 || deliveredNotify > 0
+      || images.length > 0 || reasoningParts.length > 0
     if (error instanceof StreamParseOverflowError) {
       // The third DoubaoUpstreamError arg is `rateLimited`, NOT retryability
       // (CodeRabbit full-review rounds 10/11 + PR #33): passing `retryable`
       // here cooled the account down as a risk-control hit while reporting
       // the failure as non-retryable.
       //
-      // Partial-answer contract (CodeRabbit full-review round 12): once
-      // answer/reasoning/images have already reached the client, an overflow
-      // is a TRUNCATED answer — `transport: true` would make
+      // Delivered answer → a TRUNCATED one: `transport: true` would make
       // `isRetryableFailure` auto-retry a turn the client has already seen
-      // half of. Mirror the settlement error below (`truncated: true`, no
-      // transport flag). With nothing delivered yet the socket never produced
-      // an answer, and the retryable transport recovery stands.
-      const partial = texts.length > 0 || notifyTexts.length > 0
-        || images.length > 0 || reasoningParts.length > 0
+      // half of. Nothing delivered → retryable transport recovery — UNLESS a
+      // task-runtime error was already identified during this stream: that
+      // carries its own recovery semantics and must not be masked by a
+      // generic network error (CodeRabbit PR #33).
+      if (partial) {
+        throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
+      }
+      if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
+      throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
+    }
+    if (error instanceof StreamSilenceError) {
+      // Same contract (CodeRabbit PR #33, major): a silence timeout is a
+      // TRANSPORT failure, not a risk-control hit. The old conversion passed
+      // `error.retryable` (true) into the `rateLimited` slot — a plain timeout
+      // cooled the account for minutes as if the slider had fired, while the
+      // missing transport flag made it non-retryable. Delivered → truncated;
+      // nothing delivered → retryable transport failure.
       if (partial) {
         throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
       }
       throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
-    }
-    if (error instanceof StreamSilenceError) {
-      // Baseline conversion kept as-is (pre-existing; out of the review's
-      // scoped finding).
-      throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
     }
     throw error
   }
@@ -3484,12 +3520,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // Checked BEFORE the empty-completion branch: the placeholder text is
     // non-empty, so ordering it after would report a generic failure and lose
     // the one fact that matters — the task runtime was never reached.
-    throw new DoubaoUpstreamError(
-      `Doubao accepted the task but its executing runtime was unreachable ` +
-      `(${taskAgentError}). The 「工作任务」 runtime is attached by the desktop ` +
-      `client; without it the agent has nowhere to run.`,
-      CODE_TASK_RUNTIME_UNAVAILABLE,
-    )
+    throw taskRuntimeFailure(taskAgentError)
   }
   // TERMINAL VERDICT.
   //

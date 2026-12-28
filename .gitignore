@@ -42,3 +42,4 @@ pnpm-lock.yaml
 
 # ACP integration-test session map (per-PID temp artifact).
 tests/.fake-acp-sessions-*.json
+tests/.fake-acp-timeout-*.json

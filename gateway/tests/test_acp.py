@@ -233,6 +233,19 @@ class TestStreamingParts(unittest.TestCase):
         with self.assertRaises(AcpError):
             list(stream_sync(manager, make_preset(), "  "))
 
+    def test_stream_acp_parts_is_lazy_and_close_is_safe(self):
+        """The gateway streams ACP turns incrementally (CodeRabbit PR #33):
+        the FIRST part is the session-setup boundary (meta), and closing the
+        generator before the turn finished must not raise — nothing is
+        registered at that point, so there is nothing to clean up."""
+        import doubao_gw.acp_chat as mod
+        manager, _ = self._make_manager(updates=[], result={"stopReason": "end_turn"})
+        gen = mod.stream_acp_parts(manager, cwd="/tmp", preset=make_preset(),
+                                   prompt_text="hello", effort=5, idle_ms=60000)
+        first = next(gen)
+        self.assertEqual(first[0], "meta")
+        gen.close()
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

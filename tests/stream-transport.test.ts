@@ -292,6 +292,29 @@ describe('readFrames', () => {
     expect(await parse([`data: ${value}\n\n`])).toEqual([value.length])
     expect(await parse(['data: ', value, '\n\n'])).toEqual([value.length])
   })
+
+  it('delivers a completed answer frame before propagating a same-chunk overflow', async () => {
+    // CodeRabbit PR #33: the answer frame and the overflowing torrent arrive
+    // in the SAME push. The completed frame must reach the consumer first;
+    // the overflow only then. Previously the whole batch was discarded, so a
+    // chunked complete answer looked like a retryable failure.
+    const stream = controlled()
+    const collected: string[] = []
+    const failure = await (async () => {
+      try {
+        stream.push(frame('STREAM_CHUNK', 'ANSWER') + `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+        for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          collected.push(f.data)
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    stream.close()
+    expect(collected).toEqual(['ANSWER'])
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+  })
 })
 
 describe('settleStream', () => {

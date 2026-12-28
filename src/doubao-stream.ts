@@ -43,6 +43,13 @@ class FrameParser {
   private linePartsBytes = 0
   private frameDataLines = 0
   private frameDataBytes = 0
+  /**
+   * Set when a line or frame overflows its cap. {@link FrameParser.push}
+   * records it instead of throwing so the frames completed BEFORE the
+   * overflowing line still reach the consumer; {@link readFrames} raises it
+   * after those frames have been delivered (CodeRabbit PR #33).
+   */
+  overflowError: StreamParseOverflowError | undefined
 
   private addLinePart(line: string): void {
     this.linePartsBytes += Buffer.byteLength(line)
@@ -72,62 +79,93 @@ class FrameParser {
     let start = 0
     let consumed = 0
 
+    // CodeRabbit PR #33: frames completed BEFORE an overflowing line must
+    // still reach the consumer. An answer frame followed by a newline-less
+    // torrent in the SAME chunk used to lose the frames too (the throw
+    // discarded the whole batch), so a complete answer could look like a
+    // retryable failure. The overflow is remembered instead and raised by
+    // readFrames after the completed frames have been delivered; a consumer
+    // that stops at its end marker (doubao-upstream breaks on SSE_REPLY_END)
+    // never sees it.
     for (let newline = chunk.indexOf('\n'); newline !== -1; newline = chunk.indexOf('\n', start)) {
       let line = chunk.slice(start, newline)
       start = newline + 1
-      if (this.lineParts.length > 0) {
-        this.addLinePart(line)
-        line = this.lineParts.join('')
-        this.lineParts = []
-        this.linePartsBytes = 0
-      }
-      if (line.endsWith('\r')) line = line.slice(0, -1)
-
-      if (line === '') {
-        consumed = start
-        const frame = this.frame
-        this.frame = undefined
-        this.frameDataBytes = 0
-        this.frameDataLines = 0
-        if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
-          frames.push({
-            ...(frame.id !== undefined ? { id: frame.id } : {}),
-            ...(frame.event !== undefined ? { event: frame.event } : {}),
-            data: frame.data.join('\n'),
-          })
+      try {
+        if (this.lineParts.length > 0) {
+          this.addLinePart(line)
+          line = this.lineParts.join('')
+          this.lineParts = []
+          this.linePartsBytes = 0
         }
-        continue
-      }
-      if (line.startsWith(':')) continue
+        if (line.endsWith('\r')) line = line.slice(0, -1)
 
-      const colon = line.indexOf(':')
-      const field = colon < 0 ? line : line.slice(0, colon)
-      if (field !== 'id' && field !== 'event' && field !== 'data') continue
-      const valueStart = colon + (line[colon + 1] === ' ' ? 2 : 1)
-      const value = colon < 0 ? '' : line.slice(valueStart)
-      this.frame ??= { data: [] }
-      if (field === 'event') this.frame.event = value
-      else if (field === 'id') this.frame.id = value
-      else {
-        // +1 per line accounts for the '\n' joiner, so even empty `data:`
-        // lines grow the accounted budget (CodeRabbit full-review round 4).
-        this.frameDataBytes += Buffer.byteLength(value) + 1
-        this.frameDataLines += 1
-        if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES || this.frameDataLines > MAX_STREAM_FRAME_LINES) {
-          throw new StreamParseOverflowError('frame', this.frameDataBytes, this.frameDataLines)
+        if (line === '') {
+          consumed = start
+          const frame = this.frame
+          this.frame = undefined
+          this.frameDataBytes = 0
+          this.frameDataLines = 0
+          if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
+            frames.push({
+              ...(frame.id !== undefined ? { id: frame.id } : {}),
+              ...(frame.event !== undefined ? { event: frame.event } : {}),
+              data: frame.data.join('\n'),
+            })
+          }
+          continue
         }
-        this.frame.data.push(value)
+        if (line.startsWith(':')) continue
+
+        const colon = line.indexOf(':')
+        const field = colon < 0 ? line : line.slice(0, colon)
+        if (field !== 'id' && field !== 'event' && field !== 'data') continue
+        const valueStart = colon + (line[colon + 1] === ' ' ? 2 : 1)
+        const value = colon < 0 ? '' : line.slice(valueStart)
+        this.frame ??= { data: [] }
+        if (field === 'event') this.frame.event = value
+        else if (field === 'id') this.frame.id = value
+        else {
+          // +1 per line accounts for the '\n' joiner, so even empty `data:`
+          // lines grow the accounted budget (CodeRabbit full-review round 4).
+          this.frameDataBytes += Buffer.byteLength(value) + 1
+          this.frameDataLines += 1
+          if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES || this.frameDataLines > MAX_STREAM_FRAME_LINES) {
+            throw new StreamParseOverflowError('frame', this.frameDataBytes, this.frameDataLines)
+          }
+          this.frame.data.push(value)
+        }
+      } catch (error) {
+        if (error instanceof StreamParseOverflowError) {
+          this.overflowError ??= error
+          return { frames, consumed }
+        }
+        throw error
       }
     }
 
-    if (start < chunk.length) this.addLinePart(chunk.slice(start))
+    if (start < chunk.length) {
+      try {
+        this.addLinePart(chunk.slice(start))
+      } catch (error) {
+        if (error instanceof StreamParseOverflowError) {
+          this.overflowError ??= error
+        } else {
+          throw error
+        }
+      }
+    }
     return { frames, consumed }
   }
 }
 
 /** Parse complete frames from one buffer and return their untouched tail. */
 export function parseFrames(buffer: string): { frames: StreamFrame[]; rest: string } {
-  const { frames, consumed } = new FrameParser().push(buffer)
+  const parser = new FrameParser()
+  const { frames, consumed } = parser.push(buffer)
+  // One-shot callers have no frame-delivery loop to hand completed frames
+  // to, so an overflow still throws here (the historical contract; only
+  // tests/benches use parseFrames).
+  if (parser.overflowError !== undefined) throw parser.overflowError
   return { frames, rest: buffer.slice(consumed) }
 }
 
@@ -238,7 +276,9 @@ export async function* readFrames(
       const { done, value } = await readChunk()
       if (done) {
         // Close a final frame even if the upstream omitted the blank line.
-        yield* parser.push(`${decoder.decode()}\n\n`).frames
+        const flushed = parser.push(`${decoder.decode()}\n\n`)
+        yield* flushed.frames
+        if (parser.overflowError !== undefined) throw parser.overflowError
         return
       }
       // ANY raw byte means the stream has started: switch to the idle budget
@@ -250,6 +290,12 @@ export async function* readFrames(
       if (onChunk !== undefined) onChunk()
       const { frames } = parser.push(decoder.decode(value, { stream: true }))
       for (const frame of frames) yield frame
+      // Deliver the completed frames above FIRST, then propagate a parse
+      // overflow that a LATER line in the same chunk raised (CodeRabbit PR
+      // #33). A consumer that broke out on its end marker never reaches
+      // here — the generator is closed and the overflow is discarded with
+      // an answer that already completed.
+      if (parser.overflowError !== undefined) throw parser.overflowError
     }
   } finally {
     // Cancel before releasing: releasing the lock with the body still unread

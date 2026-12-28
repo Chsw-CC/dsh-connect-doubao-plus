@@ -400,7 +400,12 @@ function toUpstreamError(error: unknown, ErrorCtor: AcpErrorCtor): DoubaoUpstrea
     const kind = error.code === 'acp_cli_missing' || error.code === 'acp_unavailable' ? 'network'
       : error.code === 'acp_timeout' ? 'network'
       : 'upstream'
-    const rateLimited = error.code === 'acp_timeout'
+    // A CLI timeout is NOT a risk-control event (CodeRabbit PR #33): the third
+    // ctor arg is `rateLimited`, and `true` here classified the timeout as
+    // `rate_limited` (slider hint) AND recorded an account cooldown — the same
+    // misuse the transport catch had, in the ACP path. Keep it false; the
+    // 504 httpStatus already makes an UNDELIVERED timeout retryable.
+    const rateLimited = false
     return new ErrorCtor(error.message, undefined, rateLimited, { kind, httpStatus: error.status })
   }
   return new ErrorCtor((error as Error).message ?? String(error), undefined, false, { kind: 'upstream' })
@@ -693,6 +698,17 @@ export async function acpStreamChat(
       }
     })
   } catch (error) {
+    // CodeRabbit PR #33: once content or reasoning has been delivered to the
+    // client, a mid-turn timeout is a TRUNCATED answer. toUpstreamError would
+    // keep httpStatus 504, and isRetryableFailure checks httpStatus >= 500
+    // BEFORE transport — so the shim would auto-retry a half-seen turn (a
+    // retry opens a new thread and duplicates the visible output). Drop the
+    // httpStatus and mark truncated. Nothing delivered → keep the 504
+    // retryable recovery.
+    const delivered = content !== '' || reasoningAll !== ''
+    if (delivered && error instanceof AcpError && error.code === 'acp_timeout') {
+      throw new ErrorCtor(error.message, undefined, false, { kind: 'upstream', truncated: true })
+    }
     throw toUpstreamError(error, ErrorCtor)
   }
   return result

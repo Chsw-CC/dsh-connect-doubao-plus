@@ -19,6 +19,12 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **测试强化**：mid-turn 集成测试等待 🔧/✅/📋 三种步骤全部到达后才释放答案，并断言文本仍为空（第 7 轮）；步骤断言改为全文比对（精确换行位置 + 去重），`reasoningText` 必须等于实时流拼接（第 11 轮）；Python 网关新增步骤补换行与 `steps` 类型不计入空回复的用例。
   - **[minor] 部分回答上的溢出/超时不再自动重试**（第 12 轮）：直连与网关在已向客户端送出回答、推理或图片后遇到解析溢出（网关同时覆盖超时），改为 `truncated: true` 且不带 transport 标记——`isRetryableFailure` 不再对客户端已见一半的回答自动重试（重试会开新线程并重复可见内容）；尚未收到任何内容时仍是可重试传输错误。新增 5 项 TS 契约测试（含仅推理的部分回答）。
   - **[minor] 步骤换行状态不再被正文覆盖**（第 12 轮）：Python 网关 `prev_ends_nl` 仅在 reasoning/steps 通道更新——正文块属于 `content` 通道、不进入 `reasoning_content`，此前正文的尾换行会让其后的步骤行失去补换行，思考与步骤被拼到同一行。新增回归测试。
+- **CodeRabbit PR 深度审查（head 36cd9de）5 项修复**：
+  - **[major] 静默超时不再触发账号限流冷却**：直连路径把 `StreamSilenceError.retryable`（true）传进 `rateLimited` 构造参数——普通超时被当作滑块风控命中（账号冷却数分钟），且缺少 transport 标记反而不可重试。现改为：未交付内容 → 可重试传输错误；已交付内容 → 不可重试 truncated。ACP 路径 `toUpstreamError` 的同款误用（`acp_timeout` → rateLimited=true，被分类为 rate_limited 并记录冷却）一并修正。
+  - **[minor] 完成帧不再随溢出一起丢弃**：`push()` 在后续行超限时会丢弃本批全部帧——探针实证「答案帧与溢出 torrent 同块送达」会让完整回答看起来像可重试失败。现溢出被暂存，`readFrames` 交付完成帧后再抛出；在终止帧处停止的消费者（SSE_REPLY_END）完全看不到它。新增 3 项回归测试（含终止帧在前 → 成功、垃圾数据在前 → truncated 两项端到端探针）。
+  - **[minor] 任务占位文本不再计为部分回答**：`agent_err_real_answer` 占位文本进入 `notifyTexts` 但从不经 `onText` 交付——部分回答判定改为统计真实交付数（`deliveredNotify`）；尚未交付内容且已识别任务运行时错误时，溢出暴露 `CODE_TASK_RUNTIME_UNAVAILABLE` 的恢复路径而非通用网络错误。
+  - **[minor] ACP 中途超时在已交付内容后不再自动重试**：`content`/`reasoningAll` 已交付后 `client.prompt` 超时，`toUpstreamError` 保留 504，而 `isRetryableFailure` 先检查 `httpStatus >= 500`，shim 会对已见一半的轮次自动重试（开新线程、重复可见内容）。现改为 truncated 且不带 httpStatus；未交付时保留 504 可重试恢复。新增独立测试文件（模块加载前钉住环境变量缩小 RPC 超时）。
+  - **[minor] 网关 ACP 流式改为增量消费**：此前 `stream=true` 请求用 `list()` 收完整个回合才启动 SSE，工具/计划步骤在生成结束后才到达客户端（探针实证阻断实时交付承诺）。现窥探首个 part（会话设置边界，保留 `auto` 回退），其余按 CLI 产出增量送达；流循环 finally 关闭 parts 源，被放弃的 ACP 流经生成器 finally 取消 CLI 轮次；生成器 `completed` 标志在终止 yield 之前置位，「end」之后关闭不会误触取消。
 
 ## 1.24.0 — 2026-12-28
 
