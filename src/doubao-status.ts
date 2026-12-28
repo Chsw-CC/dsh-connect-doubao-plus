@@ -35,7 +35,7 @@ import {
   startCliLogin,
 } from './doubao-cli.ts'
 import { DOUBAO_IMAGE_MODEL_ID, doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
-import { IMAGEGEN_TOKEN_FIELD, isImagegenPort } from './doubao-config.ts'
+import { IMAGEGEN_TOKEN_FIELD, isImagegenPort } from './doubao-config-values.ts'
 import { IMAGEGEN_PATH } from './doubao-imagegen.ts'
 import type { ImagegenSettingsPatch } from './doubao-store.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'

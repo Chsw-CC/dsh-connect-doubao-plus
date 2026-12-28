@@ -423,6 +423,21 @@ export async function gatewayStreamChat(
   const images: DoubaoImage[] = []
   const seenUrls = new Set<string>()
   let accepted = false
+  let turnIdsPublished = false
+  /**
+   * Publish the synthetic gateway ACK (used by the shim's turn stopper) only
+   * after a callback REPORTED an actual delivery (CodeRabbit round 18).
+   * Publishing it on the first undelivered delta made the shim clear a claimed
+   * turn id on retry while the abandoned turn was never stopped; an
+   * undelivered attempt now has no turn id to clear, and a retry after a
+   * timeout cannot orphan it. onAccepted still fires at the first event so
+   * buffered prose can flush.
+   */
+  const publishTurnIds = (): void => {
+    if (turnIdsPublished) return
+    turnIdsPublished = true
+    options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
+  }
   /**
    * Set when a callback REPORTED the delta was written to the end client
    * (CodeRabbit rounds 14/15): the local buffers and the cached image URLs are
@@ -436,7 +451,6 @@ export async function gatewayStreamChat(
     if (accepted) return
     accepted = true
     options.callbacks?.onAccepted?.()
-    options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
   }
   const handleEvent = (data: string): void => {
     const trimmed = data.trim()
@@ -483,12 +497,18 @@ export async function gatewayStreamChat(
       if (typeof delta.reasoning_content === 'string' && delta.reasoning_content !== '') {
         accept()
         reasoning += delta.reasoning_content
-        if (options.callbacks?.onThinking?.(delta.reasoning_content) === true) deliveredViaCallbacks = true
+        if (options.callbacks?.onThinking?.(delta.reasoning_content) === true) {
+          deliveredViaCallbacks = true
+          publishTurnIds()
+        }
       }
       if (typeof delta.content === 'string' && delta.content !== '') {
         accept()
         content += delta.content
-        if (options.callbacks?.onText?.(delta.content, 'chunk') === true) deliveredViaCallbacks = true
+        if (options.callbacks?.onText?.(delta.content, 'chunk') === true) {
+          deliveredViaCallbacks = true
+          publishTurnIds()
+        }
       }
     }
   }

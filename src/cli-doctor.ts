@@ -54,7 +54,7 @@ import { tidyCliSessions } from './doubao-cli-tidy.ts'
 import { formatCliDailyReport } from './doubao-cli-info.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
-import { projectIdOf, projectNameOf } from './doubao-config.ts'
+import { projectIdOf, projectNameOf } from './doubao-config-values.ts'
 import { readStoredSettings } from './doubao-store.ts'
 import {
   DOUBAO_MODELS,

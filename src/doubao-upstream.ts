@@ -2719,6 +2719,11 @@ export async function streamChat(
       if (next.reason === 'risk-rescue') {
         process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
       }
+      // CodeRabbit round 18: the next planned attempt starts with a clean
+      // shim buffer. An undelivered emulated attempt can have held prose in
+      // `pendingText`; without onRetry the recovery ACK flushes that abandoned
+      // attempt's text before the new answer.
+      options.callbacks?.onRetry?.()
       plan = next
     }
   }

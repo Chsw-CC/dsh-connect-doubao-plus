@@ -488,6 +488,139 @@ class TestStreamingParts(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 
+    def test_cancelled_turn_ignoring_cancel_detaches_only_its_session(self):
+        """CodeRabbit round 18: session A ignoring cancel past the grace
+        period must not stop the shared CLI while session B is mid-turn on a
+        different cwd|model lock — B must complete normally."""
+        import doubao_gw.acp_chat as acp_chat_mod
+        from doubao_gw.gateway import _AcpResponseStream
+
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.side_effect = lambda cwd: {"sessionId": "sess-B" if cwd.endswith("b") else "sess-A"}
+        client.set_config_option.return_value = {}
+        listeners: list = []
+        a_aborted = threading.Event()
+        b_started = threading.Event()
+        b_release = threading.Event()
+
+        def prompt(sid, text, timeout=None):
+            for fn in list(listeners):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": f"c-{sid}",
+                    "title": "Bash", "status": "in_progress",
+                }})
+            if sid == "sess-A":
+                # Ignores session/cancel; only abort_session rejects its RPC.
+                a_aborted.wait(5)
+                raise AcpError("detached", "acp_cancelled", 499)
+            b_started.set()
+            b_release.wait(5)
+            for fn in list(listeners):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"text": "B-OK"},
+                }})
+            return {"stopReason": "end_turn"}
+
+        def on_update(fn):
+            listeners.append(fn)
+            return lambda: listeners.remove(fn) if fn in listeners else None
+
+        def abort_session(sid):
+            if sid == "sess-A":
+                a_aborted.set()
+            return 1
+
+        client.prompt.side_effect = prompt
+        client.cancel.side_effect = lambda sid: None
+        client.abort_session.side_effect = abort_session
+        client.on_update.side_effect = on_update
+        client.on_activity.side_effect = lambda fn: (lambda: None)
+
+        manager = AcpChatSession(client)
+        preset = make_preset()
+        b_parts: list = []
+        b_errors: list = []
+
+        def run_b():
+            try:
+                b_parts.extend(acp_chat_mod.stream_acp_parts(
+                    manager, cwd="/tmp/b", preset=preset, prompt_text="second",
+                    effort=5, idle_ms=60000,
+                ))
+            except Exception as exc:
+                b_errors.append(exc)
+
+        thread_b = threading.Thread(target=run_b)
+        thread_b.start()
+        self.assertTrue(b_started.wait(3))
+
+        gen_a = acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp/a", preset=preset, prompt_text="first",
+            effort=5, idle_ms=60000,
+        )
+        meta_a = next(gen_a)
+        step_a = next(gen_a)
+        self.assertEqual(meta_a[1]["conversation_id"], "sess-A")
+        self.assertEqual(step_a[0], "steps")
+        ps = _AcpResponseStream([meta_a, step_a], gen_a)
+        next(ps)
+        next(ps)
+        with patch.object(acp_chat_mod, "CANCEL_GRACE_SECONDS", 0.05):
+            ps.close()
+
+        client.abort_session.assert_called_with("sess-A")
+        client.stop.assert_not_called()
+        self.assertNotIn("/tmp/a|wk-1", manager.sessions)
+        b_release.set()
+        thread_b.join(5)
+        self.assertFalse(thread_b.is_alive())
+        self.assertEqual(b_errors, [])
+        delivered = "".join(p[1] for p in b_parts if p[0] == "content")
+        self.assertEqual(delivered, "B-OK")
+        lock = manager.acquire("/tmp/a", "wk-1")
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
+
+class TestAcpClientAbortSession(unittest.TestCase):
+    def test_abort_session_rejects_only_that_sessions_pending_rpc(self):
+        """AcpClient.abort_session pops only the target session's pending
+        request (so its worker exits), marks it aborted for late updates and
+        keeps other sessions' pending RPCs and open sessions intact."""
+        client = object.__new__(AcpClient)
+        client.lock = threading.RLock()
+        client._aborted_sessions = set()
+        client.open_sessions = {"sess-A", "sess-B"}
+        rejected: list = []
+        ev_a = threading.Event()
+        ev_b = threading.Event()
+        client.pending = {
+            1: {"session_id": "sess-A", "timer": None,
+                "reject": lambda e: (rejected.append(("A", e)), ev_a.set())},
+            2: {"session_id": "sess-B", "timer": None,
+                "reject": lambda e: (rejected.append(("B", e)), ev_b.set())},
+        }
+        count = client.abort_session("sess-A")
+        self.assertEqual(count, 1)
+        self.assertTrue(ev_a.is_set())
+        self.assertFalse(ev_b.is_set())
+        self.assertEqual([r[0] for r in rejected], ["A"])
+        self.assertEqual(rejected[0][1].code, "acp_cancelled")
+        self.assertEqual(client.pending.keys(), {2})
+        self.assertIn("sess-A", client._aborted_sessions)
+        self.assertNotIn("sess-A", client.open_sessions)
+        self.assertIn("sess-B", client.open_sessions)
+        # Late updates from the detached session are dropped, not broadcast.
+        seen: list = []
+        client.update_listeners = {lambda params: seen.append(params)}
+        client._activity = lambda sid=None: None
+        client._dispatch({"jsonrpc": "2.0", "method": "session/update",
+                          "params": {"sessionId": "sess-A", "update": {}}})
+        client._dispatch({"jsonrpc": "2.0", "method": "session/update",
+                          "params": {"sessionId": "sess-B", "update": {}}})
+        self.assertEqual([p["sessionId"] for p in seen], ["sess-B"])
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

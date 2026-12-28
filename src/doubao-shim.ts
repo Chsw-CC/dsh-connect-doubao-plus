@@ -1618,6 +1618,14 @@ function createTurnStopper(): {
      * retry, so per-attempt accumulators can safely start over.
      */
     const resetAttemptBuffers = (): void => {
+      // CodeRabbit round 18: an attempt that received SSE_ACK owns a
+      // server-side turn even when its prose is still buffered (nothing
+      // reached the client yet, so a transport retry is allowed). Closing the
+      // response socket does NOT stop that generation — send break_stream_msg
+      // while its ids and credentials are still present, BEFORE reset()
+      // forgets them. stoppedTurnKey dedupes if abort/fallback later targets
+      // the same turn.
+      stopActiveTurn('retry')
       notifyRaw = ''
       chunkRaw = ''
       liveRaw = ''

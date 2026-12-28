@@ -10,8 +10,8 @@ from .acp import AcpError, AcpClient
 
 DEFAULT_IDLE_MS = 30 * 60 * 1000
 DEFAULT_HARD_MS = 12 * 60 * 60 * 1000
-# How long a cancelled turn may take to actually stop before the CLI process
-# is torn down (CodeRabbit round 17).
+# How long a cancelled turn may take to actually stop before its session is
+# detached from the shared CLI (CodeRabbit rounds 17/18).
 CANCEL_GRACE_SECONDS = 5.0
 
 WORK_DIR_HEADERS = [
@@ -211,6 +211,22 @@ class AcpChatSession:
         self.sessions = client.load_session_map()
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        # Session keys with a turn currently running on the shared CLI. One
+        # session's stuck turn must not tear the whole CLI down while another
+        # key is mid-turn (CodeRabbit round 18).
+        self._active_keys: set[str] = set()
+
+    def _mark_active(self, key: str) -> None:
+        with self._locks_guard:
+            self._active_keys.add(key)
+
+    def _unmark_active(self, key: str) -> None:
+        with self._locks_guard:
+            self._active_keys.discard(key)
+
+    def has_other_active(self, key: str) -> bool:
+        with self._locks_guard:
+            return any(active != key for active in self._active_keys)
 
     def _key(self, cwd: str, model: str) -> str:
         return f"{cwd}|{model}"
@@ -294,11 +310,16 @@ def stream_acp_parts(manager: AcpChatSession, *, cwd: str, preset, prompt_text: 
     logger = logger or (lambda m: None)
     if not prompt_text.strip():
         raise AcpError("ACP 模式需要至少一条非空用户消息", "acp_empty_prompt", 400)
+    key = manager._key(cwd, preset.model_item_key)
     session_lock = manager.acquire(cwd, preset.model_item_key)
     with session_lock:
-        yield from _run_prompt(manager, cwd=cwd, preset=preset, text=prompt_text,
-                               effort=effort, idle_ms=idle_ms, hard_ms=hard_ms,
-                               cancel_event=cancel_event, logger=logger)
+        manager._mark_active(key)
+        try:
+            yield from _run_prompt(manager, cwd=cwd, preset=preset, text=prompt_text,
+                                   effort=effort, idle_ms=idle_ms, hard_ms=hard_ms,
+                                   cancel_event=cancel_event, logger=logger)
+        finally:
+            manager._unmark_active(key)
 
 
 def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort: int | None,
@@ -457,12 +478,35 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             # and reloads the persisted session mapping.
             worker.join(timeout=CANCEL_GRACE_SECONDS)
             if worker.is_alive():
+                # CodeRabbit round 18: session/cancel was ignored past the
+                # grace period. `client.stop()` kills the WHOLE shared CLI
+                # and rejects every pending RPC, which would break an
+                # unrelated concurrent session on another cwd|model lock.
+                # Detach only THIS session instead: reject its pending RPCs
+                # so its worker exits, drop late updates, and forget the
+                # mapping so the next turn starts a fresh CLI session.
                 logger(
-                    "[acp] cancelled turn did not stop within %.1fs; stopping the CLI"
+                    "[acp] cancelled turn did not stop within %.1fs; detaching the session"
                     % CANCEL_GRACE_SECONDS
                 )
                 try:
-                    manager.client.stop()
+                    manager.client.abort_session(sid)
                 except Exception:
                     pass
                 worker.join(timeout=1.0)
+                try:
+                    manager.forget(cwd, preset.model_item_key)
+                except Exception:
+                    pass
+                if worker.is_alive() and not manager.has_other_active(
+                    manager._key(cwd, preset.model_item_key)
+                ):
+                    # No other turn to protect: last-resort process teardown.
+                    logger(
+                        "[acp] session abort did not release its worker; stopping the CLI"
+                    )
+                    try:
+                        manager.client.stop()
+                    except Exception:
+                        pass
+                    worker.join(timeout=1.0)

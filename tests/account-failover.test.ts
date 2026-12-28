@@ -270,6 +270,64 @@ describe('pool failover', () => {
       reply_msg_id: 'question-b',
     })
   }, 15_000)
+
+  it('stops the abandoned turn before clearing its ids on held-notice failover', async () => {
+    // CodeRabbit round 18: account A acknowledges the turn, then sends a
+    // spent-allowance notice that the shim holds (onText returns false).
+    // Failover to B calls resetAttemptBuffers; it must send break_stream_msg
+    // for A's acknowledged turn BEFORE stopper.reset() forgets its ids,
+    // otherwise A keeps generating on the server after its text is dropped.
+    await registerPool()
+    const stops: Array<{ cookie: string; body: Record<string, any> }> = []
+    const notice = '本月额度已用完，下个月恢复为你服务。升级到标准套餐畅享更多额度。\n升级正式订阅'
+    const frame = (event: string, data: unknown): string =>
+      `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/quota/summary/')) {
+        return Response.json({ data: { window_limit_section: { usage_exhausted: false } } })
+      }
+      if (url.includes('/im/message/break_stream_msg')) {
+        stops.push({
+          cookie: String((init?.headers as Record<string, string> | undefined)?.cookie ?? ''),
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, any>,
+        })
+        return Response.json({ status_code: 0 })
+      }
+      if (url.includes('/chat/completion')) {
+        if (accountOf(init) === 'a') {
+          return new Response(
+            frame('SSE_ACK', {
+              ack_client_meta: { conversation_id: 'conv-held' },
+              query_list: [{ question_id: 'question-held' }],
+            })
+              + frame('STREAM_CHUNK', {
+                content: { content_block: [{ block_type: 10000, content: { text_block: { text: notice } } }] },
+              })
+              + frame('SSE_REPLY_END', {}),
+            { status: 200 },
+          )
+        }
+        return answer('from-b')
+      }
+      throw new Error(`unexpected fetch url: ${url}`)
+    }))
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const res = await turn(base, shim.token())
+    const body = await res.text()
+    expect(body).toContain('from-b')
+    expect(body).not.toContain('本月额度已用完')
+    for (let i = 0; i < 100 && stops.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    expect(stops).toHaveLength(1)
+    expect(stops[0]?.cookie).toContain('a-session')
+    expect(stops[0]?.body.uplink_body.break_stream_msg_uplink_body).toMatchObject({
+      conversation_id: 'conv-held',
+      reply_msg_id: 'question-held',
+    })
+  }, 15_000)
 })
 
 describe('thread portability', () => {

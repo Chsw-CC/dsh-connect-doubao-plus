@@ -44,19 +44,29 @@ function makeClient(env: Record<string, string>, suffix: string): InstanceType<t
 
 describe('acpStreamChat timeout partial-answer contract', () => {
   it('marks a timeout after delivered reasoning as truncated, not retryable', async () => {
-    // Tool mode: the fake agent emits a thought chunk, then holds the answer
-    // until `test/release`. The 500ms RPC timer fires first. The onThinking
-    // callback mirrors the STREAMING shim — the reasoning really reached the
-    // client, so a retry would duplicate visible output (CodeRabbit round 14:
-    // without the callback the local buffer alone must NOT block the retry).
-    const client = makeClient({ FAKE_ACP_TOOL: '1' }, 'delivered')
+    // CodeRabbit round 18: use the hold-answer fixture with NO tool activity
+    // so this test isolates the delivered-reasoning guard — FAKE_ACP_TOOL also
+    // sets sawToolActivity and would keep the test green even if the
+    // clientSawOutput truncation branch were removed. The onThinking callback
+    // mirrors the STREAMING shim and must actually receive the thought text.
+    const client = makeClient({ FAKE_ACP_HOLD_ANSWER: '1' }, 'delivered')
     liveClients.push(client)
     const session = new AcpChatSession(client)
+    const thinking: string[] = []
     const error = await acpStreamChat(
       'run it',
-      { modelKey: '9', workDir: here, client, session, callbacks: { onThinking: () => true } },
+      {
+        modelKey: '9', workDir: here, client, session,
+        callbacks: {
+          onThinking: (piece: string) => {
+            thinking.push(piece)
+            return true
+          },
+        },
+      },
       DoubaoUpstreamError,
     ).catch((caught: unknown) => caught)
+    expect(thinking.join('').trim()).not.toBe('')
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)

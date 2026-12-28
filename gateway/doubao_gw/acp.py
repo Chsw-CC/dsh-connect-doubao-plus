@@ -114,6 +114,11 @@ class AcpClient:
         self.update_listeners: set = set()
         self.activity_listeners: set = set()
         self.open_sessions: set[str] = set()
+        # Sessions whose turn was abandoned after ignoring session/cancel.
+        # Their pending RPC was rejected so one worker could exit WITHOUT
+        # killing the shared CLI (and unrelated concurrent sessions). Late
+        # updates from an aborted session are dropped.
+        self._aborted_sessions: set[str] = set()
         self.initialized = False
         self.agent_info: dict | None = None
         self.starting: threading.Event | None = None
@@ -149,6 +154,7 @@ class AcpClient:
                 self.child = None
                 self.initialized = False
                 self.open_sessions.clear()
+                self._aborted_sessions.clear()
                 pending = list(self.pending.values())
                 self.pending.clear()
             else:
@@ -185,10 +191,17 @@ class AcpClient:
                 self._send({"jsonrpc": "2.0", "id": rid, "result": result if result is not None else None})
             return
         if method:
-            self._activity((msg.get("params") or {}).get("sessionId"))
+            params = msg.get("params") or {}
+            sid = params.get("sessionId")
+            if isinstance(sid, str) and sid in self._aborted_sessions:
+                # A turn that ignored session/cancel was detached from its
+                # session; late updates from it must not leak into any
+                # listener (another session runs concurrently on this CLI).
+                return
+            self._activity(sid)
             for listener in list(self.update_listeners):
                 try:
-                    listener(msg.get("params") or {})
+                    listener(params)
                 except Exception:
                     pass
             return
@@ -369,7 +382,13 @@ class AcpClient:
         return self
 
     def request(self, method: str, params: dict | None = None, timeout: float = 120.0) -> dict:
+        params = params or {}
+        session_id = params.get("sessionId") if isinstance(params, dict) else None
+        if not isinstance(session_id, str) or not session_id:
+            session_id = None
         with self.lock:
+            if session_id is not None and session_id in self._aborted_sessions:
+                raise AcpError("豆包 CLI 会话已中止", "acp_cancelled", 499)
             if self.child is None or self.child.stdin is None or self.child.stdin.closed:
                 raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
             rid = self.next_id
@@ -385,10 +404,11 @@ class AcpClient:
             "resolve": lambda r: (box.update({"result": r}), event.set()),
             "reject": lambda e: (box.update({"error": e}), event.set()),
             "timer": timer,
+            "session_id": session_id,
         }
         with self.lock:
             self.pending[rid] = entry
-        sent = self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        sent = self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         if not sent:
             with self.lock:
                 self.pending.pop(rid, None)
@@ -426,15 +446,19 @@ class AcpClient:
         res = self.request("session/new", {"cwd": cwd or os.getcwd(), "mcpServers": []}, timeout=60)
         sid = res.get("sessionId")
         if isinstance(sid, str) and sid:
+            self._aborted_sessions.discard(sid)
             self.open_sessions.add(sid)
         return res
 
     def load_session(self, session_id: str, cwd: str) -> dict:
         self.ensure_started()
+        if session_id in self._aborted_sessions:
+            raise AcpError("豆包 CLI 会话已中止", "acp_cancelled", 499)
         if session_id in self.open_sessions:
             self.touch()
             return {"sessionId": session_id, "alreadyOpen": True}
         res = self.request("session/load", {"sessionId": session_id, "cwd": cwd or os.getcwd(), "mcpServers": []}, timeout=60)
+        self._aborted_sessions.discard(session_id)
         self.open_sessions.add(session_id)
         return res
 
@@ -450,6 +474,34 @@ class AcpClient:
     def cancel(self, session_id: str):
         self.notify("session/cancel", {"sessionId": session_id})
 
+    def abort_session(self, session_id: str, reason: str = "豆包 CLI 会话已中止") -> int:
+        """Detach ONE stuck session without killing the shared CLI process.
+
+        `session/cancel` is only a notification and a CLI may ignore it. The
+        round-17 fallback called `stop()`, which rejects EVERY pending RPC and
+        kills the child — breaking unrelated sessions running concurrently on
+        different cwd|model locks (CodeRabbit round 18). Reject only this
+        session's pending RPCs (the blocked prompt worker exits), mark the
+        session aborted so late updates are dropped, and let the caller forget
+        its persisted mapping. Other sessions keep their process and RPCs.
+        """
+        with self.lock:
+            self._aborted_sessions.add(session_id)
+            self.open_sessions.discard(session_id)
+            entries = []
+            for rid, entry in list(self.pending.items()):
+                if entry.get("session_id") == session_id:
+                    self.pending.pop(rid, None)
+                    entries.append(entry)
+        for entry in entries:
+            if entry.get("timer") is not None:
+                entry["timer"].cancel()
+            try:
+                entry["reject"](AcpError(reason, "acp_cancelled", 499))
+            except Exception:
+                pass
+        return len(entries)
+
     def stop(self):
         with self._idle_lock:
             self._idle_deadline = None
@@ -457,6 +509,7 @@ class AcpClient:
         self.child = None
         self.initialized = False
         self.open_sessions.clear()
+        self._aborted_sessions.clear()
         with self.lock:
             entries = list(self.pending.values())
             self.pending.clear()

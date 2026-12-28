@@ -49,7 +49,7 @@ import {
   loaderValue,
   profileDirOf,
   type DoubaoSettings,
-} from './doubao-config.ts'
+} from './doubao-config-values.ts'
 
 /** Absolute path of the settings file. Mirrors where the credential cache lives. */
 export function settingsFilePath(): string {

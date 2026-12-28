@@ -375,9 +375,11 @@ describe('gatewayStreamChat', () => {
       callbacks: {
         onText: (delta, source) => {
           seenText.push(`${source ?? 'none'}:${delta}`)
+          return true
         },
         onThinking: (delta) => {
           seenThinking.push(delta)
+          return true
         },
         onTurnIds: (ids) => {
           seenIds.push(ids)
@@ -405,6 +407,27 @@ describe('gatewayStreamChat', () => {
     expect(call?.body?.messages).toEqual([{ role: 'user', content: 'hello-gw' }])
     expect(call?.headers['x-doubao-deep-think']).toBe('0')
     expect(call?.headers['x-doubao-skill']).toBeUndefined()
+  })
+
+  it('publishes synthetic turn ids only after a callback reports delivery', async () => {
+    // CodeRabbit round 18: role/delta arrival alone must not publish the
+    // gateway ACK used by the shim turn stopper. A buffered-only attempt
+    // reports onText false; when it later times out and is retried, onRetry
+    // resets the shim and there must be no stale turn id claimed and cleared.
+    const seenIds: Array<{ conversationId?: string; questionId?: string }> = []
+    let accepted = 0
+    const result = await gatewayStreamChat('hello-gw', {
+      modelKey: 'wk-key-1',
+      callbacks: {
+        onText: () => false,
+        onThinking: () => false,
+        onTurnIds: (ids) => { seenIds.push(ids) },
+        onAccepted: () => { accepted += 1 },
+      },
+    }, DoubaoUpstreamError)
+    expect(result.text).toBe('Hello')
+    expect(accepted).toBe(1)
+    expect(seenIds).toEqual([])
   })
 
   it('forwards skill + carrier model and collects doubao_images', async () => {

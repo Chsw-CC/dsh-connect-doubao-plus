@@ -64,6 +64,24 @@ describe('doctor stays runnable outside the host', () => {
     expect(doctorSource).toContain("await import('./doubao-adapter.ts')")
   })
 
+  it('static dependency graph never imports a host peer such as schemastery or pi-ai', () => {
+    // CodeRabbit round 18: standalone doctor failed at startup with
+    // ERR_MODULE_NOT_FOUND for @deepseek-ai/schemastery because doubao-store
+    // and doubao-status pulled the schema module in. Pure constants/readers
+    // live in doubao-config-values.ts; none of these modules may import a
+    // host peer (or the schema module) statically.
+    const peerFree = ['cli-doctor.ts', 'doubao-store.ts', 'doubao-status.ts', 'cli-probe.ts', 'doubao-config-values.ts']
+    for (const file of peerFree) {
+      const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+[^\n]*?from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      expect(source, file).not.toMatch(/from\s+['"]\.\/doubao-config\.ts['"]/)
+    }
+    const valuesSource = readFileSync(new URL('../src/doubao-config-values.ts', import.meta.url), 'utf8')
+    expect(valuesSource).not.toMatch(/^import\s/m)
+    expect(valuesSource).toContain('export interface DoubaoSettings')
+    expect(valuesSource).toContain('export function projectIdOf')
+  })
+
   it('explains the skip instead of calling it a failure', () => {
     // The reason has to say WHY, or the user reads a bare "skip" as a fault.
     expect(doctorSource).toContain('OUTSIDE the Harness host')
