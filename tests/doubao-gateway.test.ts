@@ -56,6 +56,13 @@ let shim: DoubaoShim | undefined
 // would produce a retryable error and let the test pass. The client assertions
 // require this flag to still be false.
 let silentFirstFallbackFired = false
+// CodeRabbit round 22: the GW_RETRY_ABORT fixture sets this once the 503 is on
+// the wire. The client then processes the error synchronously (no I/O) and
+// enters the retryAfterMs wait — the test aborts only after this flag plus a
+// margin, so the abort deterministically lands INSIDE the wait instead of
+// killing the first fetch (which would pass even with the signal handling
+// removed from the wait).
+let retryAbortResponseFlushed = false
 const savedEnv: Record<string, string | undefined> = {}
 const ENV_KEYS = [
   'DOUBAO_GW_CONFIG', 'DOUBAO_GW_URL', 'DOUBAO_GW_API_KEY', 'DOUBAO_GW_KEY_FILE',
@@ -290,6 +297,8 @@ beforeAll(async () => {
           sendJson(res, 503, {
             error: { message: 'busy abort', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
           }, { 'retry-after': '5' })
+          // CodeRabbit round 22 sync point: the 503 is now on the wire.
+          retryAbortResponseFlushed = true
           return
         }
         if (prompt === 'IMAGE_GEN_TRANSIENT_FAIL now') {
@@ -346,6 +355,7 @@ beforeEach(() => {
   process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
   process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
   requests = []
+  retryAbortResponseFlushed = false
   invalidateGatewayConfig()
   invalidateDiscovery()
   invalidateQuotaCache()
@@ -644,24 +654,30 @@ describe('doubao-upstream delegation in gateway mode', () => {
   })
 
   it('aborts a gateway retry wait when the caller signal fires', async () => {
-    // CodeRabbit round 20: the retryAfterMs wait must observe options.signal.
+    // CodeRabbit round 20 + round 22: the retryAfterMs wait must observe
+    // options.signal. The abort must land while the client is INSIDE the wait,
+    // not while it is still processing the first error — otherwise the abort
+    // would merely kill the first fetch and the test would pass even with the
+    // signal handling removed from the wait. The fixture flags when the 503
+    // hit the wire; the client then parses it synchronously (no I/O) and
+    // enters the 5s wait, so a 300ms margin after the flush lands the abort
+    // deterministically inside the wait. With the signal handling removed, the
+    // wait runs to completion and a second request is sent — both assertions
+    // below then fail.
     const controller = new AbortController()
-    // Abort only after the server has RECORDED the first request: a fixed
-    // 25ms timer can fire before the request reaches the loopback server when
-    // the full suite runs under load (observed as a 0-request assertion).
-    const aborter = setInterval(() => {
-      if (requests.some((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')) {
-        clearInterval(aborter)
-        controller.abort()
-      }
-    }, 5)
-    const guard = setTimeout(() => { clearInterval(aborter); controller.abort() }, 2_000)
-    const caught = await streamChat('GW_RETRY_ABORT now', {
+    const caught = streamChat('GW_RETRY_ABORT now', {
       signal: controller.signal,
     }).catch((error: unknown) => error)
-    clearInterval(aborter)
-    clearTimeout(guard)
-    expect((caught as Error).name).toBe('AbortError')
+    // Sync point: wait until the server has flushed the 503 (the client is
+    // about to process it), then give it a deterministic margin to enter the
+    // retry wait before aborting.
+    for (let i = 0; i < 600 && !retryAbortResponseFlushed; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    controller.abort()
+    const result = await caught
+    expect((result as Error).name).toBe('AbortError')
     expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')).toHaveLength(1)
   })
 

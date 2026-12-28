@@ -211,6 +211,30 @@ describe('readFrames', () => {
     stream.close()
   })
 
+  it('bounds a complete oversized event: line arriving in one chunk', async () => {
+    // CodeRabbit round 22: only addLinePart() (the split-line path) checked the
+    // line cap, so a COMPLETE `event:`/`id:` line inside one chunk bypassed it
+    // entirely — the same oversized line overflowed when split across chunks
+    // but passed when whole (network chunking changed the verdict), and
+    // event:/id: values had no other bound. Every complete line is now checked
+    // before field parsing, with the same cap + prefix slack.
+    const stream = controlled()
+    const failure = await (async () => {
+      try {
+        stream.push(`event: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}\n\n`)
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          // the frame never completes: the overflow is stashed first
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+    expect((failure as StreamParseOverflowError).retryable).toBe(true)
+    stream.close()
+  })
+
   it('still parses a legitimate multi-megabyte frame', async () => {
     // A whole-message FULL_MSG_NOTIFY-style line, well under the cap.
     const stream = controlled()
