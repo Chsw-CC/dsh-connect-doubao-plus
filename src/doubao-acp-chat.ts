@@ -550,11 +550,11 @@ export async function acpStreamChat(
   // and what the returned result reports (CodeRabbit full-review round 4).
   let reasoningAll = ''
   /**
-   * Set when a callback ACTUALLY pushed content to the client (CodeRabbit
-   * full-review round 14): a non-empty local buffer means nothing for
-   * non-stream callers — the shim's chat path provides no onText/onThinking,
-   * so the result object is the only delivery, and it never happens on a
-   * failed turn. The timeout catch below counts THIS, not the buffers.
+   * Set when a callback REPORTED the delta was written to the end client
+   * (CodeRabbit rounds 14/15): a non-empty local buffer means nothing — the
+   * shim's chat path provides no onText/onThinking, and an activity-only
+   * listener (image requests) reports nothing. The timeout catch below counts
+   * THIS, not the buffers and not callback existence.
    */
   let clientSawOutput = false
   let accepted = false
@@ -603,8 +603,7 @@ export async function acpStreamChat(
           if (piece !== '') {
             accept(sid)
             content += piece
-            options.callbacks?.onText?.(piece, 'chunk')
-            if (options.callbacks?.onText !== undefined) clientSawOutput = true
+            if (options.callbacks?.onText?.(piece, 'chunk') === true) clientSawOutput = true
           }
         } else if (kind === 'agent_thought_chunk') {
           const piece = String(content0.text ?? '')
@@ -612,8 +611,7 @@ export async function acpStreamChat(
             accept(sid)
             reasoning += piece
             reasoningAll += piece
-            options.callbacks?.onThinking?.(piece)
-            if (options.callbacks?.onThinking !== undefined) clientSawOutput = true
+            if (options.callbacks?.onThinking?.(piece) === true) clientSawOutput = true
           }
         } else {
           // Tool calls / plans: surface as step lines (the CLI executes them
@@ -633,8 +631,7 @@ export async function acpStreamChat(
               ? step
               : `\n${step}`
             reasoningAll += padded
-            options.callbacks?.onThinking?.(padded)
-            if (options.callbacks?.onThinking !== undefined) clientSawOutput = true
+            if (options.callbacks?.onThinking?.(padded) === true) clientSawOutput = true
           }
           if (typeof kind === 'string' && kind.includes('tool')) {
             options.callbacks?.onEvent?.(`[acp] ${kind}`)

@@ -1383,10 +1383,17 @@ export interface StreamCallbacks {
    * {@link assembleReplyText} de-duplicates, so a listener that streams live
    * needs the difference: a cumulative chunk re-sends the notify opening, and
    * forwarding both would show the first sentence twice.
+   *
+   * RETURN CONTRACT (CodeRabbit round 15): return `true` when the delta was
+   * written to the END CLIENT. The transports use it to tell "the client has
+   * seen this" from "this turn merely produced it" — a non-stream caller's
+   * buffers never became client-visible, and an activity-only listener (image
+   * requests pass onText as an activity ping) writes nothing. Callback
+   * EXISTENCE alone must not decide truncation/retry semantics.
    */
-  onText?: (delta: string, source?: 'notify' | 'chunk') => void
-  /** Private reasoning deltas (deep-think turns); never part of the answer. */
-  onThinking?: (delta: string) => void
+  onText?: (delta: string, source?: 'notify' | 'chunk') => boolean | void
+  /** Private reasoning deltas (deep-think turns); never part of the answer. Same return contract as onText. */
+  onThinking?: (delta: string) => boolean | void
   onEvent?: (event: string) => void
   /** Turn identity from `SSE_ACK`; feeds the server-side stop request. */
   onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => void
@@ -2490,19 +2497,45 @@ export async function streamChat(
   const mode = transportMode()
   const isImageGen = options.skill === 'imageGen'
   if (mode === 'acp' && !isImageGen) return acpStreamChat(prompt, options, DoubaoUpstreamError)
-  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) {
+    // A gateway failure BEFORE anything reached the client is recoverable —
+    // resend once instead of surfacing it (path instruction: "a failure the
+    // plugin can retry should not reach the user"; CodeRabbit round 15). The
+    // truncated flag is the delivery signal: once the client has seen output,
+    // a resend would repeat it, so those errors keep propagating. One extra
+    // attempt only; aborts and non-transport errors pass through.
+    let gatewayAttempt = 0
+    for (;;) {
+      try {
+        return await gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+      } catch (error) {
+        if (gatewayAttempt === 0 && error instanceof DoubaoUpstreamError
+          && !error.truncated && isRetryableFailure(error)) {
+          gatewayAttempt += 1
+          continue
+        }
+        throw error
+      }
+    }
+  }
   let emittedText = false
   let acknowledged = false
   const wrapped: StreamCallbacks = {
     onText: (delta, source) => {
-      if (delta) emittedText = true
-      options.callbacks?.onText?.(delta, source)
+      // Delivery is the OUTER callback seeing the delta AND reporting it was
+      // written to the client: a non-stream caller has none (nothing became
+      // client-visible, so a fallback repeats nothing), and an activity-only
+      // listener reports nothing (CodeRabbit round 15).
+      const written = options.callbacks?.onText?.(delta, source)
+      if (delta && written === true) emittedText = true
+      return written
     },
     // Reasoning is visible output too. A fallback after it would repeat the
     // thought process even when no answer prose happened to arrive first.
     onThinking: (delta) => {
-      if (delta) emittedText = true
-      options.callbacks?.onThinking?.(delta)
+      const written = options.callbacks?.onThinking?.(delta)
+      if (delta && written === true) emittedText = true
+      return written
     },
     onEvent: (event) => options.callbacks?.onEvent?.(event),
     // Forwarded like onThinking: without it the ids die in this wrapper and
@@ -3085,12 +3118,13 @@ export async function consumeStream(
   /** Text carried by STREAM_MSG_NOTIFY instead of by chunk deltas. */
   const notifyTexts: string[] = []
   /**
-   * Notify pieces ACTUALLY delivered via onText. `notifyTexts` also retains
-   * the task-runtime placeholder (never sent to the client), so the partial
-   * -answer check in the transport catch counts THIS, not notifyTexts
-   * (CodeRabbit PR #33).
+   * Callback delivery flags (CodeRabbit round 15): set when a callback
+   * REPORTED the delta was written to the end client. Local buffers are not
+   * delivery — a non-stream caller's buffers never became client-visible, and
+   * an activity-only listener (image requests) writes nothing.
    */
-  let deliveredNotify = 0
+  let deliveredText = false
+  let deliveredReasoning = false
   /** Generated images, in arrival order (may repeat a task while it streams). */
   const images: DoubaoImage[] = []
   /** Private reasoning (deep-think turns), kept out of the answer. */
@@ -3122,11 +3156,11 @@ export async function consumeStream(
         '\n\n⚠️ 思考陷入重复，已停止展示（本轮未中止，仍在生成回答）。\n'
         + '若回答也停在原地，可降低思考档位或换个模型重试。'
       reasoningParts.push(note)
-      if (callbacks?.onThinking) callbacks.onThinking(note)
+      if (callbacks?.onThinking?.(note) === true) deliveredReasoning = true
       return
     }
     reasoningParts.push(piece)
-    if (callbacks?.onThinking) callbacks.onThinking(piece)
+    if (callbacks?.onThinking?.(piece) === true) deliveredReasoning = true
   }
   /** Shared per-stream state across `10040` / `10000` / `CHUNK_DELTA` frames. */
   const blockState = createBlockCollectState()
@@ -3398,12 +3432,11 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           notifyTexts.push(piece)
           // Emitted live for real replies only. The task-runtime placeholder is
           // still retained locally for diagnostics, but must never mark this
-          // attempt as user-visible or reach the OpenAI stream. Count ONLY the
-          // delivered pieces: the transport catch must not treat the retained
-          // placeholder as a partial answer (CodeRabbit PR #33).
-          if (taskAgentError === undefined && callbacks?.onText) {
-            callbacks.onText(piece, 'notify')
-            deliveredNotify += 1
+          // attempt as user-visible or reach the OpenAI stream. The delivery
+          // flag follows the callback's REPORTED write, not the buffer
+          // (CodeRabbit PR #33 + round 15).
+          if (taskAgentError === undefined && callbacks?.onText?.(piece, 'notify') === true) {
+            deliveredText = true
           }
         }
       }
@@ -3421,7 +3454,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       }
       for (const text of acc.answer) {
         if (!text) continue
-        if (callbacks?.onText) callbacks.onText(text, 'chunk')
+        if (callbacks?.onText?.(text, 'chunk') === true) deliveredText = true
         texts.push(text)
       }
       return
@@ -3473,12 +3506,13 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
     //
-    // Partial-answer contract (CodeRabbit PR #33): text the client ACTUALLY
-    // SAW — chunk deltas, real notify replies (onText fired), reasoning,
-    // images. The task-runtime placeholder retained in `notifyTexts` was
-    // never delivered, so `deliveredNotify` counts deliveries, not buffers.
-    const partial = texts.length > 0 || deliveredNotify > 0
-      || images.length > 0 || reasoningParts.length > 0
+    // Partial-answer contract (CodeRabbit PR #33 + round 15): the client
+    // ACTUALLY SAW text or reasoning — the delivery flags follow the
+    // callbacks' REPORTED writes, not the local buffers. A non-stream caller's
+    // buffers (and the cached images, which ship with the RESULT) never
+    // became client-visible, so they must not block recovery; an
+    // activity-only listener (image requests) reports nothing either.
+    const partial = deliveredText || deliveredReasoning
     if (error instanceof StreamParseOverflowError) {
       // The third DoubaoUpstreamError arg is `rateLimited`, NOT retryability
       // (CodeRabbit full-review rounds 10/11 + PR #33): passing `retryable`

@@ -1633,6 +1633,9 @@ function createTurnStopper(): {
         // with the fallback turn without the client seeing it twice.
         sendRole()
         sendChunk({ choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] })
+        // Report the write: the transports use this to tell "the client has
+        // seen this" from "the turn merely produced it" (CodeRabbit round 15).
+        return true
       },
       onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
@@ -1646,6 +1649,9 @@ function createTurnStopper(): {
         const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
         liveRaw = raw
         acceptGuardedText(fresh)
+        // Report the write: the transports use this to tell "the client has
+        // seen this" from "the turn merely produced it" (CodeRabbit round 15).
+        return true
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         stopper.onTurnIds(ids, accounting.credentials)

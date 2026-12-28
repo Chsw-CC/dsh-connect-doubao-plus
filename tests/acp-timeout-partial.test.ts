@@ -54,7 +54,7 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     const session = new AcpChatSession(client)
     const error = await acpStreamChat(
       'run it',
-      { modelKey: '9', workDir: here, client, session, callbacks: { onThinking: () => {} } },
+      { modelKey: '9', workDir: here, client, session, callbacks: { onThinking: () => true } },
       DoubaoUpstreamError,
     ).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)

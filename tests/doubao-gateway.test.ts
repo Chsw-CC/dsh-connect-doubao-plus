@@ -197,6 +197,19 @@ beforeAll(async () => {
           res.end()
           return
         }
+        if (prompt.includes('GW_RETRY_ONCE')) {
+          // CodeRabbit round 15: the FIRST attempt dies before any output
+          // (retryable transport, undelivered); the dispatch layer must resend
+          // and the client must see only the successful result.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ONCE now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.destroy()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
         if (prompt.includes('IMAGE_GEN')) {
           sse(res, [
             { id: 'c', object: 'chat.completion.chunk', created: 1, model: 'gw', choices: [], doubao_images: ['https://img.test/a.png'] },
@@ -389,7 +402,7 @@ describe('gatewayStreamChat', () => {
     let caught: unknown
     try {
       await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {
-        callbacks: { onText: () => {} },
+        callbacks: { onText: () => true },
       }, DoubaoUpstreamError)
     } catch (error) {
       caught = error
@@ -445,6 +458,16 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(probe.ok).toBe(true)
     expect(requests.some((r) => r.url === '/healthz')).toBe(true)
     expect(requests.some((r) => r.url === '/v1/models')).toBe(true)
+  })
+
+  it('resends a gateway failure that happened before any delivery', async () => {
+    // CodeRabbit round 15: an undelivered retryable transport error must not
+    // reach the user — the dispatch layer resends once, and the client sees
+    // only the successful result. Two attempts recorded, one result returned.
+    const result = await streamChat('GW_RETRY_ONCE now', {}, DoubaoUpstreamError)
+    expect(result.text).toBe('Recovered')
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ONCE now')
+    expect(attempts).toHaveLength(2)
   })
 
   it('model discovery converts gateway /v1/models into DiscoveredEntry-preserving models', async () => {

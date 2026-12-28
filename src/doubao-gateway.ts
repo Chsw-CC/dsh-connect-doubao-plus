@@ -424,11 +424,12 @@ export async function gatewayStreamChat(
   const seenUrls = new Set<string>()
   let accepted = false
   /**
-   * Set when a callback ACTUALLY pushed content to the client (CodeRabbit
-   * full-review round 14): the local buffers and the cached image URLs are
+   * Set when a callback REPORTED the delta was written to the end client
+   * (CodeRabbit rounds 14/15): the local buffers and the cached image URLs are
    * NOT client-visible — images ship with the RESULT after a successful
-   * return, and non-stream callers get no onText/onThinking at all. The
-   * partial-answer check in the transport catch counts THIS.
+   * return, non-stream callers get no onText/onThinking at all, and an
+   * activity-only listener reports nothing. The partial-answer check in the
+   * transport catch counts THIS.
    */
   let deliveredViaCallbacks = false
   const accept = (): void => {
@@ -482,14 +483,12 @@ export async function gatewayStreamChat(
       if (typeof delta.reasoning_content === 'string' && delta.reasoning_content !== '') {
         accept()
         reasoning += delta.reasoning_content
-        options.callbacks?.onThinking?.(delta.reasoning_content)
-        if (options.callbacks?.onThinking !== undefined) deliveredViaCallbacks = true
+        if (options.callbacks?.onThinking?.(delta.reasoning_content) === true) deliveredViaCallbacks = true
       }
       if (typeof delta.content === 'string' && delta.content !== '') {
         accept()
         content += delta.content
-        options.callbacks?.onText?.(delta.content, 'chunk')
-        if (options.callbacks?.onText !== undefined) deliveredViaCallbacks = true
+        if (options.callbacks?.onText?.(delta.content, 'chunk') === true) deliveredViaCallbacks = true
       }
     }
   }

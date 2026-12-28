@@ -152,7 +152,7 @@ describe('terminal verdict', () => {
       frame('STREAM_CHUNK', textBlock('partial ')),
       `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
     ]))
-    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    const error = await streamChat('hi', { credentials, callbacks: { onText: () => true } }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
@@ -168,7 +168,7 @@ describe('terminal verdict', () => {
       frame('STREAM_CHUNK', textBlock('推理中', { blockId: 'think-2', parentId: 'think-1' })),
       `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
     ]))
-    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    const error = await streamChat('hi', { credentials, callbacks: { onThinking: () => true } }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
@@ -210,7 +210,7 @@ describe('terminal verdict', () => {
       `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
       frame('SSE_REPLY_END', {}),
     ]))
-    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    const error = await streamChat('hi', { credentials, callbacks: { onText: () => true } }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
