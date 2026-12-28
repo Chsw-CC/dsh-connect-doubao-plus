@@ -128,6 +128,73 @@ describe('acpStreamChat against a fake agent', () => {
     expect(ACP_TURN_IDLE_MS).toBeGreaterThanOrEqual(30 * 60 * 1000)
   })
 
+  it('surfaces tool and plan steps as reasoning lines mid-turn', async () => {
+    // Reference: magpie-doubao-work-auth shows every step. The CLI's tool
+    // updates must reach the client as reasoning-panel lines (and renew the
+    // idle watchdogs), while the answer text itself stays untouched.
+    const client = makeClient({ FAKE_ACP_TOOL: '1' })
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const thinkChunks: string[] = []
+    const textChunks: string[] = []
+    const events: string[] = []
+    // The fake agent holds the answer until `test/release`, so the test can
+    // prove the step arrives DURING the turn: if an implementation buffered
+    // steps to the end, `stepSeen` would never resolve before the answer and
+    // the text assertion below would fail.
+    // Wait for ALL THREE step kinds (tool start 🔧, tool done ✅, plan 📋)
+    // before releasing the answer: an implementation that buffers the done /
+    // plan steps until after the answer must fail here, not slip through the
+    // end-of-turn assertions (CodeRabbit full-review round 7).
+    const seenSteps = { start: false, done: false, plan: false }
+    let markStepsSeen: (() => void) | undefined
+    const stepsSeen = new Promise<void>((resolve) => { markStepsSeen = resolve })
+    const maybeResolveSteps = (): void => {
+      if (seenSteps.start && seenSteps.done && seenSteps.plan) markStepsSeen?.()
+    }
+    const turn = acpStreamChat(
+      'run it',
+      {
+        modelKey: '9',
+        workDir: here,
+        client,
+        session,
+        callbacks: {
+          onThinking: (delta) => {
+            thinkChunks.push(delta)
+            if (delta.includes('🔧')) seenSteps.start = true
+            if (delta.includes('✅')) seenSteps.done = true
+            if (delta.includes('📋')) seenSteps.plan = true
+            maybeResolveSteps()
+          },
+          onText: (delta) => { textChunks.push(delta) },
+          onEvent: (event) => { events.push(event) },
+        },
+      },
+      DoubaoUpstreamError,
+    )
+    await stepsSeen
+    // All three step kinds are visible while the answer is still held back.
+    expect(textChunks).toHaveLength(0)
+    client.notify('test/release', {})
+    const result = await turn
+    const steps = thinkChunks.join('')
+    expect(steps).toContain('🔧 工具执行中：Bash')
+    expect(steps).toContain('✅ 工具完成：Bash')
+    expect(steps).toContain('📋 计划更新（2 项）')
+    // The repeated in_progress update must not duplicate the step line.
+    expect(steps.split('🔧 工具执行中：Bash')).toHaveLength(2)
+    expect(events).toContain('[acp] tool_call')
+    // The answer itself is untouched by the step lines.
+    expect(result.text).toBe('Hello from the fake agent.')
+    // Steps accumulate into reasoningText as well, so the returned result
+    // matches what streamed live (CodeRabbit full-review round 4).
+    expect(result.reasoningText).toContain('thinking… ')
+    expect(result.reasoningText).toContain('🔧 工具执行中：Bash')
+    expect(result.reasoningText).toContain('✅ 工具完成：Bash')
+    expect(result.reasoningText).toContain('📋 计划更新（2 项）')
+  })
+
   it('does not abort a silent in-flight turn on the client idle watchdog', async () => {
     // A 100ms idle window expires many times during a 700ms silent generation.
     // The client's idle watchdog must reclaim only UNUSED subprocesses, never

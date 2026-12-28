@@ -15,9 +15,11 @@
  *     completed session.
  *
  * ACP tool events (the CLI reads/writes files and runs commands locally) are
- * logged but never surfaced as OpenAI `tool_calls` — the outer agent cannot
- * choose or parameterise those tools, and pretending otherwise would deadlock
- * the host. Only `agent_message_chunk` / `agent_thought_chunk` become deltas.
+ * surfaced as concise step lines in the reasoning stream — see
+ * {@link createAcpStepFormatter} — so a long agent run shows its progress
+ * instead of going silent for minutes. They are NEVER emitted as OpenAI
+ * `tool_calls`: the outer agent cannot choose or parameterise the CLI's tools,
+ * and pretending otherwise would deadlock the host.
  *
  * @module dsh-connect-doubao-plus/acp-chat
  */
@@ -25,6 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { AcpClient, AcpError, type AcpErrorCode } from './doubao-acp.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import { cliResumeConversation, gatewayConversationFor } from './doubao-cli-handoff.ts'
 import { gatewayStreamChat } from './doubao-gateway.ts'
 import type { DoubaoChatResult, DoubaoUpstreamError, StreamCallbacks } from './doubao-upstream.ts'
@@ -43,7 +46,9 @@ function turnBudget(envName: string, fallback: number): number {
   const raw = process.env[envName]?.trim()
   if (raw === undefined || raw === '') return fallback
   const n = Number(raw)
-  return Number.isFinite(n) && n >= 0 ? n : fallback
+  // Above MAX_TIMER_DELAY_MS, Node clamps the setTimeout to 1 ms: an
+  // out-of-range value would abort immediately, not wait longer.
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS ? n : fallback
 }
 export const ACP_TURN_IDLE_MS = turnBudget('DSH_DOUBAO_ACP_IDLE_MS', 30 * 60 * 1000)
 export const ACP_TURN_HARD_MS = turnBudget('DSH_DOUBAO_ACP_HARD_MS', 12 * 60 * 60 * 1000)
@@ -78,6 +83,70 @@ export function effortToAcp(level: number | undefined | null): string | undefine
   if (n === 6) return 'xhigh'
   if (n === 7) return 'max'
   return 'auto'
+}
+
+/**
+ * Build a formatter that turns ACP `session/update` notifications into
+ * concise step lines for the reasoning panel (or `null` when the update
+ * carries no user-visible step).
+ *
+ * WHY. Reference: magpie-doubao-work-auth streams every upstream step to the
+ * client instead of swallowing them. The Doubao CLI executes tools locally,
+ * so its `tool_call` / `tool_call_update` / `plan` updates are the only
+ * window into a long agent run. Surfacing them also renews every idle
+ * watchdog in the stack (the shim's request lifecycle, the ACP turn timer),
+ * which is what used to cut multi-hour sessions off mid-tool-execution.
+ *
+ * The formatter remembers each call's name across updates (an update often
+ * carries only `status`) and emits one line per state change, so a burst of
+ * `in_progress` patches does not spam the panel.
+ */
+export function createAcpStepFormatter(): (update: Record<string, unknown>) => string | null {
+  const names = new Map<string, string>()
+  const lastState = new Map<string, 'pending' | 'in_progress' | 'completed' | 'failed'>()
+  return (update: Record<string, unknown>): string | null => {
+    if (update === null || typeof update !== 'object') return null
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const callId = typeof update.toolCallId === 'string' ? update.toolCallId : ''
+      const title = typeof update.title === 'string' ? update.title.trim() : ''
+      const toolKind = typeof update.kind === 'string' ? update.kind.trim() : ''
+      if (title !== '') names.set(callId, title)
+      else if (toolKind !== '' && !names.has(callId)) names.set(callId, toolKind)
+      const name = names.get(callId) ?? ''
+      if (name === '') return null
+      // ACP updates carry only the fields that changed: an omitted `status`
+      // keeps the call's last known state instead of resetting a finished
+      // call to in_progress (e.g. a rawOutput patch after `completed`).
+      // `pending` is its own state: the call has NOT started executing yet,
+      // and the real `in_progress` update that follows must still show.
+      const statusRaw = typeof update.status === 'string' ? update.status : undefined
+      const state = statusRaw === 'failed' ? 'failed'
+        : statusRaw === 'completed' ? 'completed'
+        : statusRaw === 'pending' ? 'pending'
+        : statusRaw === undefined ? lastState.get(callId)
+        : 'in_progress'
+      if (state === undefined) return null
+      if (lastState.get(callId) === state) return null
+      lastState.set(callId, state)
+      const mark = state === 'failed' ? '❌' : state === 'completed' ? '✅' : state === 'pending' ? '⏳' : '🔧'
+      const label = state === 'failed' ? '失败' : state === 'completed' ? '完成' : state === 'pending' ? '等待执行' : '执行中'
+      return `${mark} 工具${label}：${name}\n`
+    }
+    if (kind === 'plan') {
+      const entries = Array.isArray(update.entries) ? update.entries : []
+      if (entries.length === 0) return null
+      const lines = entries.slice(0, 8).map((entry) => {
+        const row = (entry ?? {}) as Record<string, unknown>
+        const content = typeof row.content === 'string' ? row.content : ''
+        const done = row.status === 'completed'
+        return `- [${done ? 'x' : ' '}] ${content}`
+      })
+      const more = entries.length > 8 ? `\n- …等共 ${entries.length} 项` : ''
+      return `📋 计划更新（${entries.length} 项）：\n${lines.join('\n')}${more}\n`
+    }
+    return null
+  }
 }
 
 /**
@@ -466,9 +535,20 @@ export async function acpStreamChat(
   const manager = options.session ?? shared.session
 
   let content = ''
+  // Actual agent_thought_chunk content ONLY. The truncation and empty-reply
+  // checks below must not be satisfied by tool/plan step lines alone: a turn
+  // that only reported steps and ended on `max_tokens` (or with no answer)
+  // is still a truncated/empty answer, not a successful one (CodeRabbit
+  // full-review round 6).
   let reasoning = ''
+  // Ordered thoughts + step lines: what the client saw as reasoning deltas
+  // and what the returned result reports (CodeRabbit full-review round 4).
+  let reasoningAll = ''
   let accepted = false
   const cancelFlag = { cancelled: false }
+  // Tool/plan steps become reasoning-panel lines: visible progress during a
+  // long run, and every line renews the shim's lifecycle idle timer.
+  const formatStep = createAcpStepFormatter()
 
   const accept = (turnSid: string): void => {
     if (accepted) return
@@ -517,11 +597,25 @@ export async function acpStreamChat(
           if (piece !== '') {
             accept(sid)
             reasoning += piece
+            reasoningAll += piece
             options.callbacks?.onThinking?.(piece)
           }
-        } else if (typeof kind === 'string' && kind.includes('tool')) {
-          // Tool events are informational only — the CLI executes them locally.
-          options.callbacks?.onEvent?.(`[acp] ${kind}`)
+        } else {
+          // Tool calls / plans: surface as step lines (the CLI executes them
+          // locally, so they are never OpenAI tool_calls).
+          const step = formatStep(update)
+          if (step !== null) {
+            accept(sid)
+            // Steps accumulate into the ORDERED buffer (returned result and
+            // usage accounting match the live stream — CodeRabbit round 4),
+            // but NOT into `reasoning`: steps alone must never satisfy the
+            // non-empty-reply checks below (CodeRabbit round 6).
+            reasoningAll += step
+            options.callbacks?.onThinking?.(step)
+          }
+          if (typeof kind === 'string' && kind.includes('tool')) {
+            options.callbacks?.onEvent?.(`[acp] ${kind}`)
+          }
         }
       })
       offActivity = client.onActivity((activitySession) => {
@@ -570,7 +664,7 @@ export async function acpStreamChat(
         return {
           text: content,
           conversationId: sid,
-          ...(reasoning === '' ? {} : { reasoningText: reasoning }),
+          ...(reasoningAll === '' ? {} : { reasoningText: reasoningAll }),
           thinking: reasoning !== '',
           images: [],
         }

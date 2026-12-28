@@ -40,6 +40,26 @@ interface PendingFrame {
 class FrameParser {
   private frame: PendingFrame | undefined
   private lineParts: string[] = []
+  private linePartsBytes = 0
+  private frameDataLines = 0
+  private frameDataBytes = 0
+
+  private addLinePart(line: string): void {
+    this.linePartsBytes += Buffer.byteLength(line)
+    this.lineParts.push(line)
+    // Coalesce once the fragment count grows: fine-grained network chunking
+    // (e.g. one byte per chunk) must not reject a legitimate line whose
+    // TOTAL bytes are still under the cap — joining keeps the array bounded
+    // instead of throwing (CodeRabbit full-review round 9). The byte cap
+    // still bounds single-line size; the logical `data:`-line cap lives on
+    // the frame side (frameDataLines) and is unaffected by chunking.
+    if (this.lineParts.length > MAX_STREAM_FRAME_LINES) {
+      this.lineParts = [this.lineParts.join('')]
+    }
+    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES) {
+      throw new StreamParseOverflowError('line', this.linePartsBytes, this.lineParts.length)
+    }
+  }
 
   push(chunk: string): { frames: StreamFrame[]; consumed: number } {
     const frames: StreamFrame[] = []
@@ -50,9 +70,10 @@ class FrameParser {
       let line = chunk.slice(start, newline)
       start = newline + 1
       if (this.lineParts.length > 0) {
-        this.lineParts.push(line)
+        this.addLinePart(line)
         line = this.lineParts.join('')
         this.lineParts = []
+        this.linePartsBytes = 0
       }
       if (line.endsWith('\r')) line = line.slice(0, -1)
 
@@ -60,6 +81,8 @@ class FrameParser {
         consumed = start
         const frame = this.frame
         this.frame = undefined
+        this.frameDataBytes = 0
+        this.frameDataLines = 0
         if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
           frames.push({
             ...(frame.id !== undefined ? { id: frame.id } : {}),
@@ -79,10 +102,19 @@ class FrameParser {
       this.frame ??= { data: [] }
       if (field === 'event') this.frame.event = value
       else if (field === 'id') this.frame.id = value
-      else this.frame.data.push(value)
+      else {
+        // +1 per line accounts for the '\n' joiner, so even empty `data:`
+        // lines grow the accounted budget (CodeRabbit full-review round 4).
+        this.frameDataBytes += Buffer.byteLength(value) + 1
+        this.frameDataLines += 1
+        if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES || this.frameDataLines > MAX_STREAM_FRAME_LINES) {
+          throw new StreamParseOverflowError('frame', this.frameDataBytes, this.frameDataLines)
+        }
+        this.frame.data.push(value)
+      }
     }
 
-    if (start < chunk.length) this.lineParts.push(chunk.slice(start))
+    if (start < chunk.length) this.addLinePart(chunk.slice(start))
     return { frames, consumed }
   }
 }
@@ -109,11 +141,54 @@ export class StreamSilenceError extends Error {
   }
 }
 
+/**
+ * Cap for the parser's pending buffers: one incomplete line, or one
+ * incomplete frame's accumulated data lines. A peer that keeps sending bytes
+ * without a newline must not grow the buffer without bound — `onChunk`
+ * renews the idle watchdog on every raw chunk, so without this cap a
+ * newline-less torrent would also keep the request alive while it eats
+ * memory (CodeRabbit review, 2026-12-28). Legitimate frames — including
+ * whole-message `FULL_MSG_NOTIFY` lines on long turns — stay far below this.
+ */
+export const MAX_STREAM_PARSE_BYTES = 16 * 1024 * 1024
+
+/**
+ * Cap on the NUMBER of pending fragments per incomplete line / data lines per
+ * incomplete frame. The byte cap alone cannot bound a torrent of EMPTY `data:`
+ * lines (every value is zero bytes, so `frameDataBytes` never grows while the
+ * array does), and `onChunk` renews the watchdog on every raw chunk (CodeRabbit
+ * full-review round 4). Legitimate frames carry a handful of data lines.
+ */
+export const MAX_STREAM_FRAME_LINES = 65_536
+
+/**
+ * Raised when a pending line or frame grows past {@link MAX_STREAM_PARSE_BYTES}.
+ * readFrames' existing `finally` cancels the reader on the way out.
+ */
+export class StreamParseOverflowError extends Error {
+  readonly retryable: boolean
+  constructor(what: 'line' | 'frame', bytes: number, lines: number) {
+    super(
+      `豆包 SSE 解析缓冲超限（未完成${what === 'line' ? '行' : '帧'}累计 ${bytes} 字节 / ${lines} 段，上限 ${MAX_STREAM_PARSE_BYTES} 字节 / ${MAX_STREAM_FRAME_LINES} 段），已中止这一轮。`,
+    )
+    this.name = 'StreamParseOverflowError'
+    this.retryable = true
+  }
+}
+
 export interface ReadStreamOptions {
   /** Budget before the FIRST byte arrives (thinking/prefill is silent). 0 disables. */
   firstEventMs?: number
   /** Budget between frames once the stream has started. 0 disables. */
   idleMs?: number
+  /**
+   * Called for every raw chunk received, BEFORE parsing. SSE comment lines
+   * (`: keepalive`) are dropped by the frame parser, so this is the only
+   * signal that a silent-but-alive socket is still sending something;
+   * transports wire it to the request lifecycle's activity notification so a
+   * heartbeat-only turn is not aborted by the lifecycle budget.
+   */
+  onChunk?: () => void
 }
 
 /**
@@ -132,13 +207,14 @@ export async function* readFrames(
 ): AsyncGenerator<StreamFrame> {
   const firstEventMs = options.firstEventMs ?? 120_000
   const idleMs = options.idleMs ?? 240_000
+  const onChunk = options.onChunk
   const decoder = new TextDecoder()
   const parser = new FrameParser()
-  let sawFrame = false
+  let sawBytes = false
 
   type Chunk = Awaited<ReturnType<typeof reader.read>>
   const readChunk = async (): Promise<Chunk> => {
-    const budget = sawFrame ? idleMs : firstEventMs
+    const budget = sawBytes ? idleMs : firstEventMs
     if (budget <= 0) return await reader.read()
     let timer: ReturnType<typeof setTimeout> | undefined
     const deadline = new Promise<never>((_, reject) => {
@@ -159,8 +235,14 @@ export async function* readFrames(
         yield* parser.push(`${decoder.decode()}\n\n`).frames
         return
       }
+      // ANY raw byte means the stream has started: switch to the idle budget
+      // even when this chunk is only an SSE comment. The parser drops
+      // comments, so a comment-only opening must not keep the shorter
+      // first-event budget — a heartbeat proves the socket is alive
+      // (CodeRabbit review, 2026-12-28).
+      sawBytes = true
+      if (onChunk !== undefined) onChunk()
       const { frames } = parser.push(decoder.decode(value, { stream: true }))
-      if (frames.length > 0) sawFrame = true
       for (const frame of frames) yield frame
     }
   } finally {

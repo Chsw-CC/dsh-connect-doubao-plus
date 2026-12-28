@@ -1,6 +1,58 @@
 import type { ServerResponse } from 'node:http'
 
-export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
+/**
+ * Default idle budget for the shim's request lifecycle (ms).
+ *
+ * WHY 30 MINUTES. This timer aborts a turn when upstream goes silent, and the
+ * same number feeds the pi-ai adapter's `streamIdleTimeoutMs`. The old
+ * 5-minute default was SHORTER than every other watchdog in the stack (ACP
+ * turn idle 30 min, direct path per-read idle 240 s renewed by Doubao's
+ * heartbeats), so a long agent run — a tool execution that emits nothing for
+ * minutes — was always cut off by THIS timer first. Reference:
+ * magpie-doubao-work-auth's `stream.mjs` keeps only a per-read idle timeout
+ * that every chunk renews; a silent-but-alive turn must survive. 30 min
+ * matches the ACP turn budget; `DSH_DOUBAO_REQUEST_IDLE_MS=0` disables it.
+ */
+export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 1_800_000
+
+/**
+ * Node clamps `setTimeout` delays above 2^31-1 ms to 1 ms, so a budget larger
+ * than this would abort immediately instead of waiting longer. Every env
+ * budget parser caps at this value (CodeRabbit review, 2026-12-28).
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/** Resolve the idle budget at call time so the env knob works per profile. */
+export function doubaoStreamIdleMs(): number {
+  const raw = process.env.DSH_DOUBAO_REQUEST_IDLE_MS?.trim()
+  if (raw === undefined || raw === '') return DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS
+    ? n
+    : DOUBAO_STREAM_IDLE_TIMEOUT_MS
+}
+
+/**
+ * The budget to hand the HOST's stream watchdog.
+ *
+ * `@deepseek-ai/dsh-llm-pi-ai` validates `streamIdleTimeoutMs` as a POSITIVE
+ * finite value, and its watchdog (`@deepseek-ai/dsh-timeout` `idleWatchdog`)
+ * only renews when the provider stream YIELDS a chunk — `pulse()` is never
+ * called (verified against the shipped app.asar, 2026-12-28). SSE comment
+ * heartbeats never become stream yields, so a heartbeat-only task would be
+ * aborted by the host at the env budget even though the plugin's own
+ * activity-aware watchdogs (renewed by `onChunk`/`onEvent`, including
+ * comments) would keep it alive. The host copy is therefore a LAST-RESORT
+ * backstop for a wedged stream — a dead socket is still caught by the
+ * plugin's own lifecycle timer — and stays at 24 h regardless of the env
+ * knob, which tunes the heartbeat-aware plugin budgets (CodeRabbit
+ * full-review round 4).
+ */
+export const HOST_STREAM_IDLE_DISABLED_MS = 86_400_000
+
+export function hostStreamIdleTimeoutMs(): number {
+  return HOST_STREAM_IDLE_DISABLED_MS
+}
 
 export class DoubaoRequestTimeoutError extends Error {
   constructor(idleMs: number) {
@@ -22,7 +74,7 @@ export function createRequestLifecycle(
   res: ServerResponse,
   options: { idleMs?: number } = {},
 ): DoubaoRequestLifecycle {
-  const idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  const idleMs = options.idleMs ?? doubaoStreamIdleMs()
   const abort = new AbortController()
   let gone = false
   let released = false
@@ -39,6 +91,10 @@ export function createRequestLifecycle(
   const onActivity = (): void => {
     if (released || abort.signal.aborted) return
     disarm()
+    // A budget of 0 disables the idle abort entirely. Arming a 0 ms timer
+    // here would abort every request immediately instead — the opposite of
+    // what `DSH_DOUBAO_REQUEST_IDLE_MS=0` promises.
+    if (idleMs <= 0) return
     timer = setTimeout(() => abortUpstream(new DoubaoRequestTimeoutError(idleMs)), idleMs)
     timer.unref?.()
   }

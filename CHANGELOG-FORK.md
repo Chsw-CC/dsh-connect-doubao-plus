@@ -2,6 +2,43 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.25.0 — 2026-12-28
+
+- **CodeRabbit 全量审查（v1.20.0..main）第 1–4 轮修复**，停止条件为连续两轮全量 0 发现：
+  - **[major] 流预算切换时机**：`readFrames` 原先在首个「已解析帧」才从首字节预算切到空闲预算；SSE 注释不产生帧，纯心跳开头的流会被 4 分钟首字节预算误杀。现改为收到首个原始字节即切换，并新增注释首块回归测试。
+  - **[minor] 环境变量预算越界**：`gatewayEnvMs` / `doubaoStreamIdleMs` / `turnBudget` 拒绝超过 2^31-1 ms 的值（Node 会将其钳为 1 ms 导致立即中止），回退默认值；`0` 仍表示禁用。新增越界回归测试。
+  - **[major→实证排除] `engines.dsh` 预发布匹配**：DSH 兼容性检查（`dsh-app-boot`）使用 `semver.satisfies(version, range, { includePrerelease: true })`，`0.3.0-rc.5` / `0.4.0-rc.1` 均通过、`0.5.0*` 拒绝；清单测试升级为真实 semver 匹配断言（新增 `semver` 开发依赖），不再只查范围文本。
+  - **[major] SSE 解析缓冲无上限**：无换行 torrent 可无限增长 `lineParts` / `frame.data`，且 `onChunk` 会持续续期看门狗。现对未完成行与未完成帧的数据行设 16 MiB 字节 + 65,536 段双重上限（空 `data:` 行按 1 字节/行计入），超限抛 `StreamParseOverflowError`，两个消费端转为可重试网络错误；新增 2 项回归测试。
+  - **[minor] ACP 步骤未计入 `reasoning`**：工具/计划步骤原先只经 `onThinking` 发出，返回结果的 `reasoningText` / `thinking` 与用量统计不含步骤，非流式调用方完全丢失步骤。现步骤同步写入 `reasoning` 累加器。
+  - **[major] 宿主看门狗与心跳不一致**：宿主 `dsh-llm-pi-ai` 的 `idleWatchdog` 只在 provider 流产出块时续期（`pulse()` 从未被调用，已对 app.asar 实证），SSE 注释心跳到不了宿主——纯心跳长任务会在 30 分钟被宿主中止，尽管插件自身活动感知看门狗会保持其存活。宿主侧 `streamIdleTimeoutMs` 改为固定 24h 最后兜底（死 socket 仍由插件 30 分钟生命周期计时器捕获），env 旋钮只调插件自身的活动感知预算。
+
+## 1.24.0 — 2026-12-28
+
+- **CodeRabbit 三轮审查修复**（自审 → 审查 → 修改 → 再审查，直至无新问题）：
+  - **[major] `DSH_DOUBAO_REQUEST_IDLE_MS=0` 现在真正禁用空闲中止**：此前 `onActivity()` 仍会装一个 0 ms 计时器导致请求立即中止；同时宿主 `dsh-llm-pi-ai` 校验 `streamIdleTimeoutMs` 必须为正有限值，传 0 会在 provider 注册时抛错——新增 `hostStreamIdleTimeoutMs()` 将禁用映射为宿主可接受的 24h 上限。新增 `tests/request-idle-budget.test.ts`。
+  - **[major→已验证排除] pi-ai@0.82.1 静态导入兼容性**：实测该版本 tarball 的导出面（`dist/index.js` 经 `export * from "./models.js"` 重导出 `createProvider`；`./api/*` 通配导出覆盖 `openai-completions.lazy`），两种导入形式均可解析，版本断言能在隔离 try/catch 内执行；结论记录在隔离测试文档中，无需改生产代码。
+  - **[minor] 步骤格式化器**：`tool_call_update` 省略 `status` 时保留调用已有状态（不再把终态重置为「执行中」）；`pending` 作为独立状态（⏳ 等待执行）与 `in_progress` 区分；TS 与 Python 网关镜像同步。
+  - **[minor] 活动通知补全**：`readFrames` 新增 `onChunk`（任何原始数据块，含被帧解析器丢弃的 SSE 注释），网关与直连路径接入 `onEvent`——「网关心跳刷新生命周期计时器」的承诺由文档修正为事实。
+  - 测试强化：计划上限断言恰好 8 行（TS + Python）、mid-turn 集成测试用 `test/release` 信号证明步骤在答案之前送达、状态保留/`pending` 区分用例。
+
+## 1.23.0 — 2026-12-28
+
+- **合并 PR #31（IYun001）：pi-ai 版本不支持时快速失败**。当 Node 实际解析到的 `@earendil-works/pi-ai` 副本不在支持范围（`>=0.85.0 <0.88.0 || >=1.1.0 <2.0.0`，常见于同一 profile 内其他插件把旧版提升到根目录）时，`createDoubaoAdapter` 装配期即抛出带解析版本、支持范围与修复步骤的错误，取代首条带 system prompt 的消息才出现的 `Cannot read properties of undefined (reading 'length')`  opaque 失败；`dsh-connect-doubao-plus-doctor` 新增 `pi-ai` 检查（gateway 模式同样生效），provider 检查在不支持时跳过并说明原因。
+- **provider 注册失败与插件其余部分隔离**：适配器创建/注册失败只禁用 provider，设置卡、HTTP 路由与签到定时器照常运行以便诊断修复；部分落地的注册（adapter 已注册、directory 注册失败）会回滚。新增 `tests/pi-ai-version.test.ts`、`tests/provider-registration-isolation.test.ts` 与 doctor 检查测试；合并树 98 文件 / 872 测试通过。
+
+## 1.22.0 — 2026-12-28
+
+- **参考 magpie-doubao-work-auth 同步每一步骤**：ACP 传输下豆包 CLI 的 `tool_call` / `tool_call_update` / `plan` 更新现在会格式化为简洁的步骤行（`🔧 工具执行中：Bash`、`✅ 工具完成：…`、`📋 计划更新（N 项）`），经 `reasoning_content` 实时进入 DSH 的思考面板——长任务不再「黑箱运行」；步骤行同时为各级空闲看门狗续期。格式化器按状态去重、跨更新记住工具名，Python 网关的 ACP 通道同步实现（`create_step_formatter`）。新增 TS 单测 6 项、fake-agent 集成测试 1 项、Python 单测 3 项。
+- **修复长会话中断（根因）**：`doubao-http-response.ts` 的请求生命周期空闲计时器原为 5 分钟，且只有正文/思考增量续期——ACP 长时间执行工具（>5 分钟无输出）时它先于栈内所有看门狗触发，把运行中的轮次掐断；该常量同时供给 pi-ai 适配器的 `streamIdleTimeoutMs`，DSH 侧也会在同一静默期放弃。现默认提至 30 分钟（与 ACP 轮次预算一致），支持 `DSH_DOUBAO_REQUEST_IDLE_MS` 覆盖（`0` 禁用），适配器改为按调用时解析环境变量。
+- **shim 任意上游事件续期**：流式回调新增 `onEvent`，任何上游事件（ACP 工具/计划步骤、网关注释）都会刷新生命周期空闲计时器，静默的工具执行不再被误判为上游卡死。
+- **网关客户端按读取续期的空闲预算**：`doubao-gateway.ts` 的 SSE 读取循环原无任何超时（死 socket 会永久挂起轮次），现复用 `readFrames` 的按读取预算——网关每发一块即续期，长任务不被切断，死 socket 会报错而非挂死；`DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS`（默认 240s）/ `DSH_DOUBAO_GATEWAY_IDLE_MS`（默认 30 分钟）可调，`0` 禁用。
+
+## 1.21.0 — 2026-12-27
+
+- **适配 DeepSeek Harness 0.4.0**：按 0.4.0-rc.1 的升级指南逐项核对插件实际使用的宿主面（`PiAiAdapter`、`resolveRetryPolicy`、`schemastery`、`pi-ai` 1.11.0、Client 注入与 `cordis.patch.yml`）；使用 0.4.0-rc.1 依赖建立隔离环境验证，宿主与客户端 `tsc --noEmit` 均为 0 错误，运行时测试无 API 失败。
+- `package.json` 新增明确的 `engines.dsh: ">=0.1.7-rc.1 <0.5.0-0"`（覆盖当前 0.3.0-rc.5 与 0.4.0-rc.1 / 0.4.0，含预发布后缀），避免 DSH 因缺少声明而逐条比对 peerDependencies；同步新增清单回归测试。
+- 0.4.0 升级指南中 `cordis` 关联服务键 `.`→`:`、`ctx.on()` 布尔第三参数、pi-ai 1.11 内置模型目录变更均不涉及本插件（`cordis.patch.yml` 无关联服务键、`ctx.on` 仅两参数调用、模型目录由插件自身动态发现）。
+
 ## 1.20.0 — 2026-12-27
 
 - **合并 PR #29 并修复网关 API key 自愈**：`ensureGateway()` 不再把 `admin.json` 的管理令牌写进 `apiKey`；改用管理接口签发 `sk-doubao-…` 本地 key，并保留已有可用 key（幂等）。审查修复进一步区分认证拒绝（401/403）与临时探测失败（超时/网络/5xx），按 `gatewayConfig()` 的实际密钥优先级检查 `DOUBAO_GW_API_KEY` / `apiKey` / `key` / `DOUBAO_GW_KEY_FILE`，并发修复合并、写回前重读文件、以 `0600` 权限落盘，且仅本机地址在自动路径上发送管理令牌。新增 4 项回归测试。

@@ -1612,6 +1612,12 @@ function createTurnStopper(): {
     lifecycle.signal.addEventListener('abort', () => stopActiveTurn('abandoned'), { once: true })
 
     const callbacks = {
+      // ANY upstream event renews the request lifecycle's idle timer: a
+      // silent tool execution (ACP) or a quiet stretch of a long task must
+      // not be mistaken for a stalled upstream and aborted mid-run.
+      onEvent: () => {
+        lifecycle.onActivity()
+      },
       // Private reasoning is forwarded as `reasoning_content`, the field
       // OpenAI-compatible clients read for it. It is NOT mixed into
       // `content`: a client that does not understand it simply ignores it,

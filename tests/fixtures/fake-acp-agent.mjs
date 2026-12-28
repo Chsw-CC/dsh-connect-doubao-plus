@@ -21,6 +21,13 @@
 import { createInterface } from 'node:readline'
 
 const slow = process.env.FAKE_ACP_SLOW === '1'
+// Emit tool_call / tool_call_update / plan updates mid-turn so integration
+// tests can assert the step formatter surfaces them as reasoning lines.
+const toolMode = process.env.FAKE_ACP_TOOL === '1'
+// Mid-turn delivery tests: in tool mode the fake agent holds the answer
+// until the client sends a `test/release` notification, so a test can prove
+// tool steps arrive BEFORE the answer instead of being buffered to the end.
+let releaseWaiter = null
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
 let cancelled = false
 let pendingPromptId = null
@@ -47,6 +54,11 @@ rl.on('line', (line) => {
         pendingPromptId = null
         send({ jsonrpc: '2.0', id: pid, result: { stopReason: 'cancelled' } })
       }
+    }
+    if (method === 'test/release' && releaseWaiter !== null) {
+      const resolve = releaseWaiter
+      releaseWaiter = null
+      resolve()
     }
     return
   }
@@ -103,6 +115,35 @@ rl.on('line', (line) => {
           sessionId,
           update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking… ' } },
         })
+        if (toolMode) {
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'tool_call', toolCallId: 'fake-1', title: 'Bash', kind: 'execute', status: 'in_progress' },
+          })
+          // A repeat in the same state must be deduped by the formatter.
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'tool_call_update', toolCallId: 'fake-1', status: 'in_progress' },
+          })
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'tool_call_update', toolCallId: 'fake-1', status: 'completed' },
+          })
+          notify('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'plan', entries: [
+              { content: '检查仓库', status: 'completed' },
+              { content: '运行测试', status: 'in_progress' },
+            ] },
+          })
+          // Hold the answer until released. The safety timeout keeps a broken
+          // test from hanging the suite forever.
+          await Promise.race([
+            new Promise((resolve) => { releaseWaiter = resolve }),
+            new Promise((resolve) => setTimeout(resolve, 10_000)),
+          ])
+          releaseWaiter = null
+        }
         const steps = [
           ['agent_message_chunk', 'Hello '],
           ['agent_message_chunk', 'from '],

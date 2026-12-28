@@ -37,6 +37,7 @@ import {
   readFrames,
   settleStream,
   StreamSilenceError,
+  StreamParseOverflowError,
   type StreamFrame,
 } from './doubao-stream.ts'
 import {
@@ -3429,7 +3430,15 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
   // `break` here — including the one just below, which fires the moment the end
   // marker lands — still closes the socket and stops the upstream turn.
   try {
-    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+    for await (const frame of readFrames(reader, {
+      firstEventMs,
+      idleMs,
+      // Doubao's SSE heartbeats are parsed as frames but carry no answer
+      // text; without this hook a heartbeat-only stretch would never renew
+      // the shim's request-lifecycle idle timer even though the socket is
+      // alive (CodeRabbit review, 2026-12-28).
+      onChunk: () => { callbacks?.onEvent?.('doubao-activity') },
+    })) {
       handle(frame)
       if (ended) break
     }
@@ -3439,7 +3448,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // its `kind`. Translate at the boundary instead of teaching the transport
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
-    if (error instanceof StreamSilenceError) {
+    if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
       throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
     }
     throw error

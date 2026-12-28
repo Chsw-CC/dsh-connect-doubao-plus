@@ -13,6 +13,9 @@ import {
   parseFrames,
   readFrames,
   settleStream,
+  MAX_STREAM_PARSE_BYTES,
+  MAX_STREAM_FRAME_LINES,
+  StreamParseOverflowError,
   StreamSilenceError,
 } from '../src/doubao-stream.ts'
 
@@ -163,6 +166,106 @@ describe('readFrames', () => {
     stream.close()
     await run
     expect(collected).toEqual(['SSE_ACK', 'STREAM_CHUNK'])
+  })
+
+  it('switches to the idle budget on a comment-only first chunk', async () => {
+    // A `: keepalive` comment is not a frame, but it proves the socket is
+    // alive: a heartbeat-only opening must not be aborted by the shorter
+    // first-event budget (CodeRabbit review, 2026-12-28).
+    const stream = controlled()
+    const collected: string[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 5, idleMs: 400 })) {
+        collected.push(f.event ?? '')
+      }
+    })()
+    stream.push(': keepalive\n\n')
+    // Far beyond the first-event budget: the comment already switched the
+    // budget to idle, so no abort happens and the frame still arrives.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    stream.push(frame('SSE_ACK', '{}'))
+    stream.close()
+    await run
+    expect(collected).toEqual(['SSE_ACK'])
+  })
+
+  it('throws StreamParseOverflowError when an incomplete line exceeds the cap', async () => {
+    // One `data: ` line with no newline: the parser must bail instead of
+    // buffering forever — onChunk renews the idle watchdog on every raw
+    // chunk, so without the cap a newline-less torrent would also keep the
+    // request alive while it eats memory (CodeRabbit review, 2026-12-28).
+    const stream = controlled()
+    const failure = await (async () => {
+      try {
+        stream.push(`data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          // no complete frame ever arrives
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+    expect((failure as StreamParseOverflowError).retryable).toBe(true)
+    stream.close()
+  })
+
+  it('still parses a legitimate multi-megabyte frame', async () => {
+    // A whole-message FULL_MSG_NOTIFY-style line, well under the cap.
+    const stream = controlled()
+    const collected: number[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+        collected.push(f.data.length)
+      }
+    })()
+    stream.push(`event: FULL_MSG_NOTIFY\ndata: ${'y'.repeat(2 * 1024 * 1024)}\n\n`)
+    stream.close()
+    await run
+    expect(collected).toEqual([2 * 1024 * 1024])
+  })
+
+  it('bounds a torrent of empty data lines by the line cap', async () => {
+    // Zero-byte values: frameDataBytes would never grow past the byte cap,
+    // but onChunk renews the watchdog on every raw chunk — the line cap must
+    // stop the array from growing without bound (CodeRabbit round 4).
+    const stream = controlled()
+    const failure = await (async () => {
+      try {
+        stream.push('data:\n'.repeat(MAX_STREAM_FRAME_LINES + 16))
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          // no terminating blank line: the frame never completes
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+    expect((failure as StreamParseOverflowError).retryable).toBe(true)
+    stream.close()
+  })
+
+  it('parses a legitimate long line delivered one byte per chunk', async () => {
+    // ~70 KiB data line, one byte per chunk: far more fragments than the
+    // fragment cap, but the total is legitimate. Coalescing must keep the
+    // line alive instead of raising a network error (CodeRabbit round 9).
+    const stream = controlled()
+    const collected: number[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+        collected.push(f.data.length)
+      }
+    })()
+    const payload = 'z'.repeat(70 * 1024)
+    const bytes = new TextEncoder().encode(`data: ${payload}\n\n`)
+    for (let i = 0; i < bytes.length; i += 1) {
+      stream.push(String.fromCharCode(bytes[i]!))
+    }
+    stream.close()
+    await run
+    expect(collected).toEqual([payload.length])
   })
 })
 

@@ -26,7 +26,8 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import { MAX_IMAGES_PER_TURN, MAX_IMAGE_BYTES } from './doubao-image-input.ts'
 import type { DoubaoShim } from './doubao-shim.ts'
-import { DOUBAO_STREAM_IDLE_TIMEOUT_MS } from './doubao-http-response.ts'
+import { hostStreamIdleTimeoutMs } from './doubao-http-response.ts'
+import { assertSupportedPiAiVersion } from './pi-ai-version.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
@@ -208,6 +209,11 @@ export interface DoubaoAdapterOptions {
  * applies from the first snapshot after startup.
  */
 export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapter {
+  // The provider and the Harness exchange pi-ai context objects. If Node
+  // resolved an older copy than the host expects, fail here with the version
+  // and the supported range instead of surfacing an opaque error on the first
+  // message that carries a system prompt.
+  assertSupportedPiAiVersion()
   const { shim } = options
   const providerId = DOUBAO_PROVIDER
   const providerName = DOUBAO_PROVIDER_DISPLAY_NAME
@@ -292,7 +298,11 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
     displayName: providerName,
-    streamIdleTimeoutMs: DOUBAO_STREAM_IDLE_TIMEOUT_MS,
+    // Last-resort backstop: the host watchdog only renews on provider-stream
+    // yields, so SSE comment heartbeats never reach it; the plugin's own
+    // env-tunable, heartbeat-aware budgets are the effective guards (see
+    // hostStreamIdleTimeoutMs).
+    streamIdleTimeoutMs: hostStreamIdleTimeoutMs(),
     // A failed turn may already have consumed quota or produced tool calls.
     retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-connect-doubao-plus retryPolicy'),
     configuredMaxTokens: new Map(),
