@@ -267,6 +267,31 @@ describe('readFrames', () => {
     await run
     expect(collected).toEqual([payload.length])
   })
+
+  it('parses a value at the cap boundary identically whether chunked or not', async () => {
+    // A value of exactly cap-1 must survive BOTH delivery shapes: the wire
+    // prefix (`data: `, plus a possible `\r`) counts toward the fragment-path
+    // line budget while the completed-line path counts only the value, so
+    // the fragment cap carries a small slack; the value-based frameDataBytes
+    // cap stays the authoritative bound (CodeRabbit PR #33). Without the
+    // slack this value parses as one chunk but throws when split.
+    const value = 'x'.repeat(MAX_STREAM_PARSE_BYTES - 1)
+    const parse = async (chunks: string[]): Promise<number[]> => {
+      const stream = controlled()
+      const collected: number[] = []
+      const run = (async () => {
+        for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          collected.push(f.data.length)
+        }
+      })()
+      for (const c of chunks) stream.push(c)
+      stream.close()
+      await run
+      return collected
+    }
+    expect(await parse([`data: ${value}\n\n`])).toEqual([value.length])
+    expect(await parse(['data: ', value, '\n\n'])).toEqual([value.length])
+  })
 })
 
 describe('settleStream', () => {

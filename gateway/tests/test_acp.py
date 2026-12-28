@@ -234,21 +234,63 @@ class TestStreamingParts(unittest.TestCase):
             list(stream_sync(manager, make_preset(), "  "))
 
 
-def stream_sync(manager, preset, text, effort=5):
+def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""
     import doubao_gw.acp_chat as mod
+    default_updates = [
+        {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "thinking "}}},
+        {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}},
+        {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}},
+    ]
     original_prompt = manager.client.prompt
     def prompt_with_updates(sid, txt, timeout=None):
         for fn in manager.client._captured["update"]:
-            for u in [
-                {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "thinking "}}},
-                {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Hello "}}},
-                {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}},
-            ]:
+            for u in (default_updates if updates is None else updates):
                 fn(u)
         return original_prompt(sid, txt, timeout=timeout)
     manager.client.prompt = prompt_with_updates
     return mod.stream_acp_parts(manager, cwd="/tmp", preset=preset, prompt_text=text, effort=effort, idle_ms=60000)
+
+
+class TestStepDelivery(unittest.TestCase):
+    """Tool/plan step lines are their own lines: padded onto a fresh line
+    after a thought chunk that does not end with a newline, and delivered as
+    a distinct "steps" part kind so the gateway keeps them out of the
+    empty-reply accounting (CodeRabbit full-review round 10 + PR #33)."""
+
+    def _make_manager(self):
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        client.prompt.return_value = {"stopReason": "end_turn"}
+        captured_listeners = {"update": [], "activity": []}
+        client.on_update.side_effect = lambda fn: (captured_listeners["update"].append(fn), lambda: None)[1]
+        client.on_activity.side_effect = lambda fn: (captured_listeners["activity"].append(fn), lambda: None)[1]
+        client._captured = captured_listeners
+        return AcpChatSession(client), client
+
+    def test_step_padded_after_thought_without_trailing_newline(self):
+        manager, _ = self._make_manager()
+        updates = [
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "先检查配置。"}}},
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}},
+        ]
+        parts = list(stream_sync(manager, make_preset(), "hello", updates=updates))
+        steps = [p[1] for p in parts if p[0] == "steps"]
+        self.assertEqual(steps, ["\n🔧 工具执行中：Bash\n"])
+        # Steps must NOT leak into the thought/reasoning accounting.
+        self.assertEqual("".join(p[1] for p in parts if p[0] == "reasoning"), "先检查配置。")
+
+    def test_step_not_double_padded_after_newline_terminated_thought(self):
+        manager, _ = self._make_manager()
+        updates = [
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "先检查配置。\n"}}},
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}},
+        ]
+        parts = list(stream_sync(manager, make_preset(), "hello", updates=updates))
+        steps = [p[1] for p in parts if p[0] == "steps"]
+        self.assertEqual(steps, ["🔧 工具执行中：Bash\n"])
 
 
 class TestStepFormatter(unittest.TestCase):

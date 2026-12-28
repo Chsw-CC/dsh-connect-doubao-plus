@@ -139,8 +139,8 @@ describe('acpStreamChat against a fake agent', () => {
     const textChunks: string[] = []
     const events: string[] = []
     // The fake agent holds the answer until `test/release`, so the test can
-    // prove the step arrives DURING the turn: if an implementation buffered
-    // steps to the end, `stepSeen` would never resolve before the answer and
+    // prove the steps arrive DURING the turn: if an implementation buffered
+    // steps to the end, `stepsSeen` would never resolve before the answer and
     // the text assertion below would fail.
     // Wait for ALL THREE step kinds (tool start 🔧, tool done ✅, plan 📋)
     // before releasing the answer: an implementation that buffers the done /
@@ -179,20 +179,19 @@ describe('acpStreamChat against a fake agent', () => {
     client.notify('test/release', {})
     const result = await turn
     const steps = thinkChunks.join('')
-    expect(steps).toContain('🔧 工具执行中：Bash')
-    expect(steps).toContain('✅ 工具完成：Bash')
-    expect(steps).toContain('📋 计划更新（2 项）')
-    // The repeated in_progress update must not duplicate the step line.
-    expect(steps.split('🔧 工具执行中：Bash')).toHaveLength(2)
+    // Full-text assertion: exact step lines in order, the newline padded
+    // after the thought chunk (no trailing newline), and the repeated
+    // in_progress update deduped (CodeRabbit full-review rounds 7/10/11).
+    expect(steps).toBe(
+      'thinking… \n🔧 工具执行中：Bash\n✅ 工具完成：Bash\n'
+      + '📋 计划更新（2 项）：\n- [x] 检查仓库\n- [ ] 运行测试\n',
+    )
     expect(events).toContain('[acp] tool_call')
     // The answer itself is untouched by the step lines.
     expect(result.text).toBe('Hello from the fake agent.')
-    // Steps accumulate into reasoningText as well, so the returned result
-    // matches what streamed live (CodeRabbit full-review round 4).
-    expect(result.reasoningText).toContain('thinking… ')
-    expect(result.reasoningText).toContain('🔧 工具执行中：Bash')
-    expect(result.reasoningText).toContain('✅ 工具完成：Bash')
-    expect(result.reasoningText).toContain('📋 计划更新（2 项）')
+    // The returned result reports EXACTLY what streamed live: same padded
+    // step lines, same thought text (CodeRabbit full-review rounds 4/11).
+    expect(result.reasoningText).toBe(steps)
   })
 
   it('does not abort a silent in-flight turn on the client idle watchdog', async () => {

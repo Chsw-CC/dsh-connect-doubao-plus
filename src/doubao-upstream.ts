@@ -3448,7 +3448,18 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // its `kind`. Translate at the boundary instead of teaching the transport
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
-    if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
+    if (error instanceof StreamParseOverflowError) {
+      // The third DoubaoUpstreamError arg is `rateLimited`, NOT retryability
+      // (CodeRabbit full-review rounds 10/11 + PR #33): passing `retryable`
+      // here cooled the account down as a risk-control hit while reporting
+      // the failure as non-retryable. A parse overflow is a transport
+      // failure — mirror the gateway conversion (rateLimited=false,
+      // transport=true); `isRetryableFailure` reads `transport`.
+      throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
+    }
+    if (error instanceof StreamSilenceError) {
+      // Baseline conversion kept as-is (pre-existing; out of the review's
+      // scoped finding).
       throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
     }
     throw error

@@ -11,6 +11,12 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] SSE 解析缓冲无上限**：无换行 torrent 可无限增长 `lineParts` / `frame.data`，且 `onChunk` 会持续续期看门狗。现对未完成行与未完成帧的数据行设 16 MiB 字节 + 65,536 段双重上限（空 `data:` 行按 1 字节/行计入），超限抛 `StreamParseOverflowError`，两个消费端转为可重试网络错误；新增 2 项回归测试。
   - **[minor] ACP 步骤未计入 `reasoning`**：工具/计划步骤原先只经 `onThinking` 发出，返回结果的 `reasoningText` / `thinking` 与用量统计不含步骤，非流式调用方完全丢失步骤。现步骤同步写入 `reasoning` 累加器。
   - **[major] 宿主看门狗与心跳不一致**：宿主 `dsh-llm-pi-ai` 的 `idleWatchdog` 只在 provider 流产出块时续期（`pulse()` 从未被调用，已对 app.asar 实证），SSE 注释心跳到不了宿主——纯心跳长任务会在 30 分钟被宿主中止，尽管插件自身活动感知看门狗会保持其存活。宿主侧 `streamIdleTimeoutMs` 改为固定 24h 最后兜底（死 socket 仍由插件 30 分钟生命周期计时器捕获），env 旋钮只调插件自身的活动感知预算。
+- **CodeRabbit 全量审查（v1.20.0..main）第 5–11 轮 + PR 审查修复**（停止条件不变：连续两轮全量 0 发现）：
+  - **[major] 解析溢出误判为限流冷却**：`StreamParseOverflowError` → `DoubaoUpstreamError` 转换处把 `error.retryable` 传给了第三个构造参数，而该参数是 `rateLimited` 而非可重试性——解析溢出会按风控命中冷却账号，同时把失败上报为不可重试。现拆分两条路径：溢出 → `transport: true`（`isRetryableFailure` 据此判可重试），静默超时保持原转换。
+  - **[minor] 网络分块粒度不再改变判定**：`addLinePart` 片段数超限时合并已有片段而非抛错（修复逐字节分块送达的合法 70 KiB 行被误判溢出）；片段行预算另加 16 字节余量，使线路前缀（`data: ` / `\r`）不会让上限附近的同一内容「单块成功、拆分失败」——值级 `frameDataBytes` 上限仍是权威边界。新增逐字节分块与上限边界回归测试。
+  - **[minor] 步骤行独立成行、且不再冒充「有回答」**：TS 侧 `reasoning` 只累加真实思考块，有序 `reasoningAll`（思考 + 步骤）供给 `reasoningText`；仅步骤且以 `max_tokens` 结束或无回答的轮次重新判为截断/空回复（第 6 轮）。步骤行在前文不以换行结尾时补 `\n`，且 `onThinking` 与缓冲区收到同一文本（第 10 轮）。Python 网关同步：新增 `steps` part 类型，流式/非流式两条循环都将其作为 `reasoning_content` 增量转发但不计入空回复检查；无尾换行的思考后步骤补换行（第 10 轮 + PR #33）。
+  - **[major] pi-ai 版本断言的拒绝路径有测试**：提取纯核心 `assertPiAiVersion` 与清单遍历 `findPiAiVersionIn`，「无法解析」「版本不支持」两个拒绝分支与基于夹具的清单发现均有用例覆盖（第 6 轮）。
+  - **测试强化**：mid-turn 集成测试等待 🔧/✅/📋 三种步骤全部到达后才释放答案，并断言文本仍为空（第 7 轮）；步骤断言改为全文比对（精确换行位置 + 去重），`reasoningText` 必须等于实时流拼接（第 11 轮）；Python 网关新增步骤补换行与 `steps` 类型不计入空回复的用例。
 
 ## 1.24.0 — 2026-12-28
 

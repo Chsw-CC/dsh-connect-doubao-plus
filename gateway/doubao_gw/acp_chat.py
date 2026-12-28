@@ -328,8 +328,12 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
     # Tool/plan steps become reasoning lines: visible progress during a long
     # run, and each line renews the idle watchdog above.
     format_step = create_step_formatter()
+    # Whether the last emitted text ended with a newline, so step lines start
+    # on their own line (CodeRabbit full-review round 10).
+    prev_ends_nl = True
 
     def on_update(params: dict):
+        nonlocal prev_ends_nl
         # CodeRabbit: only process updates for OUR session, not every CLI session.
         if params.get("sessionId") and params["sessionId"] != sid:
             return
@@ -340,16 +344,23 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             piece = str((update.get("content") or {}).get("text") or "")
             if piece:
                 q.put(("content", piece))
+                prev_ends_nl = piece.endswith("\n")
         elif kind == "agent_thought_chunk":
             piece = str((update.get("content") or {}).get("text") or "")
             if piece:
                 q.put(("reasoning", piece))
+                prev_ends_nl = piece.endswith("\n")
         else:
             # Tool calls / plans: surface as step lines (the CLI executes them
-            # locally, so they are never OpenAI tool_calls).
+            # locally, so they are never OpenAI tool_calls). Their own part
+            # kind keeps them OUT of the gateway's empty-reply check — steps
+            # alone are not an answer (CodeRabbit PR #33, mirrors the TS
+            # round-6 fix) — padded onto their own line (round 10).
             step = format_step(update)
             if step:
-                q.put(("reasoning", step))
+                padded = step if prev_ends_nl else "\n" + step
+                q.put(("steps", padded))
+                prev_ends_nl = padded.endswith("\n")
             if kind and "tool" in str(kind):
                 logger(f"[acp] tool event: {kind}")
 

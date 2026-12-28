@@ -859,6 +859,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # ---------------- non-streaming ----------------
             if not stream:
                 text_parts, reasoning_parts = [], []
+                ordered_reasoning: list = []
                 conversation_id = ""
                 usage = None
                 first_token_ms = None
@@ -875,6 +876,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if first_token_ms is None:
                             first_token_ms = int((time.time() - t0) * 1000)
                         reasoning_parts.append(part[1])
+                        ordered_reasoning.append(part[1])
+                    elif kind == "steps":
+                        # Display-only step lines (tool/plan progress): kept in
+                        # the ordered display buffer but NOT counted toward the
+                        # empty-reply check — steps alone are not an answer
+                        # (CodeRabbit PR #33, mirrors the TS round-6 fix).
+                        ordered_reasoning.append(part[1])
                     elif kind == "usage":
                         usage = part[1]
                     elif kind == "finish":
@@ -894,13 +902,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     raise UpstreamFailure(StreamError("Doubao closed the stream before the reply finished", kind="protocol"), 200)
                 text = "".join(text_parts).lstrip()
                 reasoning = "".join(reasoning_parts)
+                reasoning_display = "".join(ordered_reasoning)
                 unique_images = list(dict.fromkeys(images))
                 if not text.strip() and not reasoning.strip() and not unique_images:
                     raise UpstreamFailure(StreamError("Doubao returned an empty completion", kind="server"), 200)
                 finish_reason = "length" if "length" in str(finish_raw).lower() else "stop"
                 message = {"role": "assistant", "content": text}
-                if reasoning:
-                    message["reasoning_content"] = reasoning
+                if reasoning_display:
+                    message["reasoning_content"] = reasoning_display
                 if unique_images and not text.strip() and skill is None:
                     message["content"] = "\n".join(f"![image]({u})" for u in unique_images)
                 resp = {
@@ -954,6 +963,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if first_token_ms is None:
                             first_token_ms = int((time.time() - t0) * 1000)
                         emitted_reasoning += len(part[1])
+                        send_delta({"reasoning_content": part[1]})
+                    elif kind == "steps":
+                        # Display-only step lines: forwarded like reasoning
+                        # content but NOT counted toward the empty-reply check
+                        # (steps alone are not an answer — CodeRabbit PR #33,
+                        # mirrors the TS round-6 fix).
+                        if first_token_ms is None:
+                            first_token_ms = int((time.time() - t0) * 1000)
                         send_delta({"reasoning_content": part[1]})
                     elif kind == "usage":
                         usage = part[1]

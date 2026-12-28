@@ -56,7 +56,13 @@ class FrameParser {
     if (this.lineParts.length > MAX_STREAM_FRAME_LINES) {
       this.lineParts = [this.lineParts.join('')]
     }
-    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES) {
+    // Slack so network chunking cannot change the verdict for the same
+    // content: the wire prefix (`data: ` / `event: ` / `id: `, plus `\r`)
+    // counts into linePartsBytes, while the completed-line path counts only
+    // the value (+1 joiner). Without slack, a value of exactly cap-1
+    // succeeds as one chunk but throws when split (CodeRabbit PR #33). The
+    // value-based frameDataBytes cap stays the authoritative size bound.
+    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES + 16) {
       throw new StreamParseOverflowError('line', this.linePartsBytes, this.lineParts.length)
     }
   }
