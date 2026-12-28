@@ -59,6 +59,9 @@ reviews:
     # reviewing it would spend the same budget twice.
     base_branches:
       - "^main$"
+      # Streak review vehicle PRs (base review-base-v120) must be reviewable
+      # too; without this entry CodeRabbit skips every PR not based on main.
+      - "^review-base-v120$"
 
   path_filters:
     # Generated or vendored.
