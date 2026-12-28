@@ -25,6 +25,7 @@ import { hostname, homedir, tmpdir } from 'node:os'
 import { homeDir } from './doubao-profile.ts'
 import { quotaNoticeBackoffMs, spentNotice } from './doubao-quota-notice.ts'
 import {
+  nextAttempt,
   pageEligible,
   planAttempts,
   primaryEgress,
@@ -1413,8 +1414,12 @@ export interface StreamCallbacks {
    * acceptance here instead. Without it the shim's emulated-turn guard held the
    * prose until the task finished, because `onTurnIds` — the only other "the
    * turn is accepted" event — never fired on that egress.
+   *
+   * RETURN CONTRACT (CodeRabbit round 21): return `true` when this acceptance
+   * also wrote previously buffered content to the end client (same contract as
+   * onTurnIds). Callback existence alone is not delivery.
    */
-  onAccepted?: () => void
+  onAccepted?: () => boolean | void
   /**
    * The transport discarded an undelivered retryable attempt and is starting
    * over with the same callbacks. Callers must drop per-attempt buffered state
@@ -2552,6 +2557,15 @@ export async function streamChat(
               return written
             },
           }),
+      ...(callbacks.onAccepted === undefined
+        ? {}
+        : {
+            onAccepted: () => {
+              const written = callbacks.onAccepted?.()
+              if (written === true) delivered = true
+              return written
+            },
+          }),
     }
     return { callbacks: tracked, delivered: () => delivered, reset: () => { delivered = false } }
   }
@@ -2664,6 +2678,12 @@ export async function streamChat(
       if (written === true) emittedText = true
       return written
     },
+    onAccepted: () => {
+      acknowledged = true
+      const written = options.callbacks?.onAccepted?.()
+      if (written === true) emittedText = true
+      return written
+    },
   }
   /**
    * ROUTING IS ONE DECISION, MADE ONCE.
@@ -2675,7 +2695,7 @@ export async function streamChat(
    * still be rescued onto a channel it was never allowed to use. `doubao-route.ts`
    * now owns that decision and this function only executes its plan.
    */
-  const facts: RouteFacts = {
+  let facts: RouteFacts = {
     taskMode: taskModeEnabled(options),
     skill: options.skill,
     modelKey: options.modelKey,
@@ -2688,10 +2708,12 @@ export async function streamChat(
     // the plan and the credentials must describe ONE channel.
     desktopEnabled: options.desktopBridge ?? desktopBridgeEnabled(),
   }
+  // Once task-fallback runs, every later attempt stays plain (CodeRabbit round 21).
+  let taskModeDropped = false
 
   /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */
   const attempt = (plan: PlannedAttempt): Promise<DoubaoChatResult> => {
-    const taskMode = plan.dropsTaskMode ? false : facts.taskMode
+    const taskMode = plan.dropsTaskMode || taskModeDropped ? false : facts.taskMode
     const forceRelay = plan.egress === 'page'
     const execute = (): Promise<DoubaoChatResult> =>
       streamOnce(prompt, {
@@ -2723,7 +2745,11 @@ export async function streamChat(
     // reaching the user as an error they would have to retry themselves
     // (CodeRabbit round 19). A truncated error or acknowledged turn is never
     // eligible: planAttempts itself also refuses after emittedText/ack.
-    transientNetwork: error instanceof DoubaoUpstreamError
+    // Image generation is NOT idempotent: a resend regenerates and charges
+    // the account twice (CodeRabbit round 21).
+    transientNetwork: !isImageGen
+      && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
+      && error instanceof DoubaoUpstreamError
       && !error.truncated
       && error.transport === true
       && isRetryableFailure(error),
@@ -2733,7 +2759,9 @@ export async function streamChat(
 
   let lastError: unknown
   let plan: PlannedAttempt = { egress: primaryEgress(facts), dropsTaskMode: false, reason: 'primary' }
-  // Each plan may run only once. A rejected fallback is terminal.
+  // Every recovery path runs at most once, but a failed recovery does not
+  // consume the chance of a DIFFERENT still-eligible path (CodeRabbit round 21).
+  const tried = new Set<PlannedAttempt['reason']>(['primary'])
   for (;;) {
     options.signal?.throwIfAborted()
     try {
@@ -2748,13 +2776,14 @@ export async function streamChat(
     } catch (error) {
       options.signal?.throwIfAborted()
       lastError = error
-      // A network-retry attempt is already the one recovery; a second failure
-      // is terminal (never loop). Other non-primary plans (task fallback /
-      // risk rescue) were terminal before this change and stay so.
-      if (plan.reason === 'network-retry') break
-      if (plan.reason !== 'primary') break
-      const next = planAttempts(facts, failureOf(error))[0]
+      const next = nextAttempt(facts, failureOf(error), tried)
       if (next === undefined) break
+      tried.add(next.reason)
+      if (next.reason === 'task-fallback') {
+        // The plain-mode retry and any later recovery stay out of task mode.
+        taskModeDropped = true
+        facts = { ...facts, taskMode: false }
+      }
       if (next.reason === 'risk-rescue') {
         process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
       }

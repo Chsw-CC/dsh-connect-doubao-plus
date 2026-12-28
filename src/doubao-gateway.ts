@@ -450,7 +450,7 @@ export async function gatewayStreamChat(
   const accept = (): void => {
     if (accepted) return
     accepted = true
-    options.callbacks?.onAccepted?.()
+    if (options.callbacks?.onAccepted?.() === true) deliveredViaCallbacks = true
   }
   const handleEvent = (data: string): void => {
     const trimmed = data.trim()

@@ -41,6 +41,13 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 `true`，改为返回 `visibleContentSent`——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 `emitContent()` 丢弃时均为 `false`，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
   - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 `trackDelivery` 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 `truncated`: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
 
+- **CodeRabbit CLI 第 21 轮修复（5 项：4 修复 + 1 已有覆盖验证）**：
+  - **[minor] ACP 请求的中止检查、登记与发送对 `abort_session()` 原子化**：`request()` 原先在两个独立临界区里做「中止检查 → pending 登记」，并发中止可以漏掉已通过检查但未登记的请求——请求随后仍被发送，共享 CLI 存活时无人停止它。现新增 `_request_gate`（与 `self.lock` 分离：stdin 写可能阻塞，读线程仍需 `self.lock` 弹出 pending 并继续排空管道），`request()` 与 `abort_session()` 持同一把门：中止要么先完成（请求被拒 `acp_cancelled`），要么等登记与发送完成后再中止已登记请求——「已登记未发送」的窗口同样关闭。新增 PausedTimer 并发回归测试：中止阻塞在门外，恢复后请求被拒且只发一次。
+  - **[major] 直连生图请求不再进入自动重发**：`transientNetwork` 未排除 `skill === 'imageGen'`——首字节超时不能证明服务端没有开始生图，重发用新的 `unique_key` 会再次生成并消耗额度（网关分派层第 20 轮已因同样原因排除）。现 `failureOf` 与 `planAttempts` 双处排除生图（`imageGen` skill 与 `image-gen` modelKey），普通文本请求的传输错误恢复保留。新增路由规划回归测试。
+  - **[major→已有覆盖验证] ACP 工具执行后未交付 504 不会重发**：第 16/17 轮已实现分派循环的 `!truncated` 守卫与 `sawToolActivity` 截断语义（工具活动后的 5xx/传输失败去掉 httpStatus/transport 并标 truncated），`tests/acp-dispatch-retry.test.ts` 断言工具仅执行一次、prompt 一次、onRetry 零次。本轮复核无回归，无需额外修改。
+  - **[major] 接受事件也可报告交付（`onAccepted` 返回契约）**：工具仿真开启时 `onText` 可只暂存正文并返回 `false`，而 `onAccepted`/ACK 会把暂存正文刷给客户端——此前 `onAccepted` 不返回交付状态，三条传输的交付跟踪与直连包装层都漏记这次写入，随后的未截断 504 可能重发已展示文本。现 `onAccepted` 返回契约扩为 `boolean | void`：shim 返回 `visibleContentSent`，ACP/网关分派层与直连包装层按上报置交付标记。新增「onAccepted 报告刷新后超时 → truncated 不可重试」回归测试。
+  - **[major] 网络重试不再阻断其他恢复路径**：直连循环此前把「已执行 network-retry」当作所有恢复路径的终止条件——第二次失败发生在 ACK 与交付之前时，尚未尝试的页面救援/任务降级不再运行，用户被迫手动重试。现按 `reason` 记录已试路径（`tried` 集合 + `nextAttempt`），同通道重试最多一次，但不消耗其他尚未执行的恢复路径；`task-fallback` 执行后后续尝试固定退出任务模式。新增 `nextAttempt` 路由规划测试。
+
 - **CodeRabbit CLI 第 20 轮修复（7 项：6 修复 + 1 已有覆盖验证）**：
   - **[major] 网关会话映射持久化串行化**：`AcpChatSession._persist()` / `forget()` 此前只持有各自 per-key 锁，却共改 `self.sessions` 并写同一文件；不同 `cwd|model` 并发时旧快照可覆盖新会话映射。新增 `_sessions_lock` 覆盖映射读取/修改、序列化与文件替换；准备阶段读取映射同样在锁内。新增并发 persist/forget 不重叠与最终快照断言测试。
   - **[major] 已中止会话的 server→client RPC 一并拦截**：`AcpClient._dispatch()` 此前仅对通知检查 `_aborted_sessions`，带 `id` 的 `session/request_permission` / `fs/write_text_file` 仍会进入 `_serve_request()` 并执行。现在在任何 method 请求分派前检查会话中止状态，已中止会话直接返回 JSON-RPC 错误 `-32000 session aborted`，其他会话正常处理；新增测试断言权限/写文件不执行且会话 B 仍可用。

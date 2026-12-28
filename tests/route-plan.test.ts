@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  nextAttempt,
   pageEligible,
   planAttempts,
   primaryEgress,
@@ -96,6 +97,13 @@ describe('planAttempts', () => {
     expect(planAttempts(desktopFacts, { ...clean, transientNetwork: true })).toEqual([])
   })
 
+  it('does not plan a network retry for image generation', () => {
+    // Image generation is non-idempotent: resending would regenerate and bill
+    // the turn twice (CodeRabbit round 21).
+    expect(planAttempts({ ...base, skill: 'imageGen' }, { ...clean, transientNetwork: true })).toEqual([])
+    expect(planAttempts({ ...base, modelKey: 'image-gen' }, { ...clean, transientNetwork: true })).toEqual([])
+  })
+
   it('rescues a risk challenge through the page', () => {
     const plan = planAttempts(base, { ...clean, riskChallenge: true })
     expect(plan).toHaveLength(1)
@@ -136,5 +144,23 @@ describe('planAttempts', () => {
     const facts = { ...base, pageEnabled: true, desktopEnabled: true }
     expect(planAttempts(facts, { ...clean, taskRuntimeMissing: true })).toEqual([])
     expect(planAttempts(facts, { ...clean, riskChallenge: true })).toEqual([])
+  })
+})
+
+describe('nextAttempt', () => {
+  const clean = { riskChallenge: false, taskRuntimeMissing: false, emittedText: false }
+
+  it('keeps a later recovery path available after an earlier one failed', () => {
+    // A failed network retry must not suppress a still-eligible page rescue.
+    const tried = new Set(['primary', 'network-retry'] as const)
+    expect(nextAttempt(base, { ...clean, riskChallenge: true }, tried)).toMatchObject({
+      egress: 'page',
+      reason: 'risk-rescue',
+    })
+  })
+
+  it('never returns a recovery reason that already ran', () => {
+    const tried = new Set(['primary', 'network-retry'] as const)
+    expect(nextAttempt(base, { ...clean, transientNetwork: true }, tried)).toBeUndefined()
   })
 })

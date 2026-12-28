@@ -17,6 +17,7 @@ Line protocol (newline-delimited JSON):
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -109,6 +110,11 @@ class AcpClient:
         self.logger = logger or (lambda msg: None)
         self.child: subprocess.Popen | None = None
         self.lock = threading.RLock()
+        # Serializes request check -> pending registration -> stdin send with
+        # abort_session(). Kept separate from self.lock: the stdin write can
+        # block on a full pipe, and the reader thread needs self.lock to pop
+        # pending responses and keep draining it (CodeRabbit round 21).
+        self._request_gate = threading.Lock()
         self.next_id = 1
         self.pending: dict[int, dict] = {}
         self.update_listeners: set = set()
@@ -396,35 +402,43 @@ class AcpClient:
         session_id = params.get("sessionId") if isinstance(params, dict) else None
         if not isinstance(session_id, str) or not session_id:
             session_id = None
-        with self.lock:
-            if session_id is not None and session_id in self._aborted_sessions:
-                raise AcpError("豆包 CLI 会话已中止", "acp_cancelled", 499)
-            if self.child is None or self.child.stdin is None or self.child.stdin.closed:
-                raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
-            rid = self.next_id
-            self.next_id += 1
-        event = threading.Event()
-        box: dict = {}
-        timer = None
-        if timeout > 0:
-            timer = threading.Timer(timeout, lambda: (box.update({"timeout": True}), event.set()))
-            timer.daemon = True
-            timer.start()
-        entry = {
-            "resolve": lambda r: (box.update({"result": r}), event.set()),
-            "reject": lambda e: (box.update({"error": e}), event.set()),
-            "timer": timer,
-            "session_id": session_id,
-        }
-        with self.lock:
-            self.pending[rid] = entry
-        sent = self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        if not sent:
+        # CodeRabbit round 21: abort_session() must not slip in between the
+        # abort check and the RPC registration/send. Hold a dedicated gate
+        # across check -> registration -> send so the sequence is atomic with
+        # abort_session() WITHOUT holding self.lock across the potentially
+        # blocking stdin write: the reader thread still takes self.lock to
+        # resolve pending responses and drain the pipe.
+        gate = getattr(self, "_request_gate", None)
+        with gate if gate is not None else contextlib.nullcontext():
             with self.lock:
-                self.pending.pop(rid, None)
+                if session_id is not None and session_id in self._aborted_sessions:
+                    raise AcpError("豆包 CLI 会话已中止", "acp_cancelled", 499)
+                if self.child is None or self.child.stdin is None or self.child.stdin.closed:
+                    raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
+                rid = self.next_id
+                self.next_id += 1
+                event = threading.Event()
+                box: dict = {}
+                timer = None
+                if timeout > 0:
+                    timer = threading.Timer(timeout, lambda: (box.update({"timeout": True}), event.set()))
+                    timer.daemon = True
+                entry = {
+                    "resolve": lambda r: (box.update({"result": r}), event.set()),
+                    "reject": lambda e: (box.update({"error": e}), event.set()),
+                    "timer": timer,
+                    "session_id": session_id,
+                }
+                self.pending[rid] = entry
             if timer is not None:
-                timer.cancel()
-            raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
+                timer.start()
+            sent = self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            if not sent:
+                with self.lock:
+                    self.pending.pop(rid, None)
+                if timer is not None:
+                    timer.cancel()
+                raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
         self.touch()
         event.wait(None if timeout <= 0 else timeout + 2)
         if timer is not None:
@@ -495,21 +509,23 @@ class AcpClient:
         session aborted so late updates are dropped, and let the caller forget
         its persisted mapping. Other sessions keep their process and RPCs.
         """
-        with self.lock:
-            self._aborted_sessions.add(session_id)
-            self.open_sessions.discard(session_id)
-            entries = []
-            for rid, entry in list(self.pending.items()):
-                if entry.get("session_id") == session_id:
-                    self.pending.pop(rid, None)
-                    entries.append(entry)
-        for entry in entries:
-            if entry.get("timer") is not None:
-                entry["timer"].cancel()
-            try:
-                entry["reject"](AcpError(reason, "acp_cancelled", 499))
-            except Exception:
-                pass
+        guard = getattr(self, "_request_gate", None)
+        with guard if guard is not None else contextlib.nullcontext():
+            with self.lock:
+                self._aborted_sessions.add(session_id)
+                self.open_sessions.discard(session_id)
+                entries = []
+                for rid, entry in list(self.pending.items()):
+                    if entry.get("session_id") == session_id:
+                        self.pending.pop(rid, None)
+                        entries.append(entry)
+            for entry in entries:
+                if entry.get("timer") is not None:
+                    entry["timer"].cancel()
+                try:
+                    entry["reject"](AcpError(reason, "acp_cancelled", 499))
+                except Exception:
+                    pass
         return len(entries)
 
     def stop(self):

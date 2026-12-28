@@ -1706,6 +1706,9 @@ function createTurnStopper(): {
           turnAccepted = true
           flushEmulatedText()
         }
+        // The acceptance can flush buffered prose (CodeRabbit round 21):
+        // report the actual delivery state, not merely that the callback ran.
+        return visibleContentSent
       },
       // The transport discarded an undelivered retryable attempt and is
       // resending the turn with this same callback object. Buffered text from

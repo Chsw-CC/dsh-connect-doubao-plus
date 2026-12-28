@@ -572,8 +572,10 @@ export async function acpStreamChat(
   const accept = (turnSid: string): void => {
     if (accepted) return
     accepted = true
-    options.callbacks?.onAccepted?.()
-    options.callbacks?.onTurnIds?.({ conversationId: turnSid, questionId: `acp-${randomUUID()}` })
+    if (options.callbacks?.onAccepted?.() === true) clientSawOutput = true
+    if (options.callbacks?.onTurnIds?.({ conversationId: turnSid, questionId: `acp-${randomUUID()}` }) === true) {
+      clientSawOutput = true
+    }
   }
 
   // CodeRabbit: the lock must cover the WHOLE turn — prepare, subscribe, prompt,

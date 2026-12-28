@@ -150,7 +150,10 @@ export function planAttempts(
   // nothing, so surfacing it would ask the user to retry something the plugin
   // can retry itself. The attempt is still terminal after it runs (the loop
   // only plans after a primary attempt), so a second failure surfaces.
-  if (failure.transientNetwork && primaryEgress(facts) === 'direct') {
+  if (failure.transientNetwork
+    && primaryEgress(facts) === 'direct'
+    && facts.skill !== 'imageGen'
+    && facts.modelKey !== IMAGE_MODEL_ID) {
     attempts.push({ egress: 'direct', dropsTaskMode: false, reason: 'network-retry' })
   }
 
@@ -172,4 +175,20 @@ export function planAttempts(
   }
 
   return attempts
+}
+
+/**
+ * Pick the first planned attempt whose reason has not already run.
+ *
+ * Recovery paths are independent and each may run at most once. Filtering by
+ * the reasons already tried keeps `network-retry` from blocking a still-valid
+ * `risk-rescue` / `task-fallback` on the next failure while guaranteeing the
+ * stream loop can never repeat a path (CodeRabbit round 21).
+ */
+export function nextAttempt(
+  facts: RouteFacts,
+  failure: RouteFailure,
+  tried: ReadonlySet<PlannedAttempt['reason']>,
+): PlannedAttempt | undefined {
+  return planAttempts(facts, failure).find((attempt) => !tried.has(attempt.reason))
 }

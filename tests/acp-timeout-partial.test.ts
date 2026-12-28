@@ -73,6 +73,30 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     expect(isRetryableFailure(failure)).toBe(false)
   })
 
+  it('marks a timeout after onAccepted reported a flush as truncated', async () => {
+    // CodeRabbit round 21: onAccepted can flush buffered prose too. Its
+    // reported write must set clientSawOutput even when onText/onThinking
+    // return false or are absent.
+    const client = makeClient({ FAKE_ACP_HOLD_ANSWER: '1' }, 'accepted-flush')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const error = await acpStreamChat(
+      'run it',
+      {
+        modelKey: '9', workDir: here, client, session,
+        callbacks: {
+          onAccepted: () => true,
+          onThinking: () => false,
+        },
+      },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
   it('keeps a non-stream timeout retryable even after local buffers filled', async () => {
     // CodeRabbit rounds 14/17: the non-stream shim path passes NO onText /
     // onThinking — the result object is the only delivery, and it never

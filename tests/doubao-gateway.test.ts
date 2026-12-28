@@ -646,11 +646,21 @@ describe('doubao-upstream delegation in gateway mode', () => {
   it('aborts a gateway retry wait when the caller signal fires', async () => {
     // CodeRabbit round 20: the retryAfterMs wait must observe options.signal.
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 25)
-    timer.unref()
+    // Abort only after the server has RECORDED the first request: a fixed
+    // 25ms timer can fire before the request reaches the loopback server when
+    // the full suite runs under load (observed as a 0-request assertion).
+    const aborter = setInterval(() => {
+      if (requests.some((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')) {
+        clearInterval(aborter)
+        controller.abort()
+      }
+    }, 5)
+    const guard = setTimeout(() => { clearInterval(aborter); controller.abort() }, 2_000)
     const caught = await streamChat('GW_RETRY_ABORT now', {
       signal: controller.signal,
     }).catch((error: unknown) => error)
+    clearInterval(aborter)
+    clearTimeout(guard)
     expect((caught as Error).name).toBe('AbortError')
     expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')).toHaveLength(1)
   })

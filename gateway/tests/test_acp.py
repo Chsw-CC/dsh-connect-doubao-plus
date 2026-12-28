@@ -699,6 +699,75 @@ class TestAcpClientAbortSession(unittest.TestCase):
         self.assertEqual(sent[-1]["id"], 3)
         self.assertEqual(sent[-1]["result"], {"ok": True})
 
+    def test_abort_waits_for_request_gate_and_never_misses_registration(self):
+        """CodeRabbit round 21: abort_session() must not slip between the
+        request's abort check/pending registration and the stdin send. A
+        paused Timer inside the gate keeps the request between registration
+        and send while abort tries to run; abort must wait for the gate, then
+        reject the registered request instead of marking an orphaned one."""
+        client = object.__new__(AcpClient)
+        client.lock = threading.RLock()
+        client._request_gate = threading.Lock()
+        client._aborted_sessions = set()
+        client.open_sessions = {"sess-A"}
+        client.pending = {}
+        client.next_id = 1
+        client.child = MagicMock()
+        client.child.stdin.closed = False
+        client.touch = lambda: None
+        client._activity = lambda sid=None: None
+        sent: list[dict] = []
+        client._send = lambda obj: (sent.append(obj), True)[1]
+        timer_started = threading.Event()
+        timer_release = threading.Event()
+
+        class PausedTimer:
+            def __init__(self, timeout, fn):
+                self.daemon = False
+                self.cancelled = False
+
+            def start(self):
+                timer_started.set()
+                timer_release.wait(5)
+
+            def cancel(self):
+                self.cancelled = True
+
+        request_errors: list[Exception] = []
+
+        def run_request():
+            try:
+                client.request("session/prompt", {"sessionId": "sess-A"}, timeout=30)
+            except Exception as exc:  # noqa: BLE001 - recorded for assertion
+                request_errors.append(exc)
+
+        abort_done = threading.Event()
+
+        def run_abort():
+            client.abort_session("sess-A")
+            abort_done.set()
+
+        with patch("doubao_gw.acp.threading.Timer", PausedTimer):
+            req_thread = threading.Thread(target=run_request)
+            req_thread.start()
+            self.assertTrue(timer_started.wait(5))
+            abort_thread = threading.Thread(target=run_abort)
+            abort_thread.start()
+            time.sleep(0.05)
+            # The gate is still held between registration and send, so abort
+            # cannot complete and miss this request.
+            self.assertFalse(abort_done.is_set())
+            timer_release.set()
+            req_thread.join(5)
+            abort_thread.join(5)
+        self.assertFalse(req_thread.is_alive())
+        self.assertFalse(abort_thread.is_alive())
+        self.assertTrue(abort_done.is_set())
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(request_errors), 1)
+        self.assertIsInstance(request_errors[0], AcpError)
+        self.assertEqual(request_errors[0].code, "acp_cancelled")
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""
