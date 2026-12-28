@@ -142,8 +142,16 @@ describe('acpStreamChat against a fake agent', () => {
     // prove the step arrives DURING the turn: if an implementation buffered
     // steps to the end, `stepSeen` would never resolve before the answer and
     // the text assertion below would fail.
-    let markStepSeen: () => void = () => {}
-    const stepSeen = new Promise<void>((resolve) => { markStepSeen = resolve })
+    // Wait for ALL THREE step kinds (tool start 🔧, tool done ✅, plan 📋)
+    // before releasing the answer: an implementation that buffers the done /
+    // plan steps until after the answer must fail here, not slip through the
+    // end-of-turn assertions (CodeRabbit full-review round 7).
+    const seenSteps = { start: false, done: false, plan: false }
+    let markStepsSeen: (() => void) | undefined
+    const stepsSeen = new Promise<void>((resolve) => { markStepsSeen = resolve })
+    const maybeResolveSteps = (): void => {
+      if (seenSteps.start && seenSteps.done && seenSteps.plan) markStepsSeen?.()
+    }
     const turn = acpStreamChat(
       'run it',
       {
@@ -154,7 +162,10 @@ describe('acpStreamChat against a fake agent', () => {
         callbacks: {
           onThinking: (delta) => {
             thinkChunks.push(delta)
-            if (delta.includes('🔧')) markStepSeen()
+            if (delta.includes('🔧')) seenSteps.start = true
+            if (delta.includes('✅')) seenSteps.done = true
+            if (delta.includes('📋')) seenSteps.plan = true
+            maybeResolveSteps()
           },
           onText: (delta) => { textChunks.push(delta) },
           onEvent: (event) => { events.push(event) },
@@ -162,8 +173,8 @@ describe('acpStreamChat against a fake agent', () => {
       },
       DoubaoUpstreamError,
     )
-    await stepSeen
-    // The tool step is visible while the answer is still held back.
+    await stepsSeen
+    // All three step kinds are visible while the answer is still held back.
     expect(textChunks).toHaveLength(0)
     client.notify('test/release', {})
     const result = await turn
