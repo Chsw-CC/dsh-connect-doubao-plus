@@ -504,7 +504,16 @@ export async function gatewayStreamChat(
     }
   } catch (error) {
     if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
-      throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
+      // Partial-answer contract (CodeRabbit full-review round 12): once the
+      // gateway has streamed answer/reasoning/images to the client, a timeout
+      // or an overflow is a TRUNCATED answer — `transport: true` would make
+      // `isRetryableFailure` auto-retry a turn the client already saw half
+      // of. No transport flag then; with nothing delivered yet, keep the
+      // retryable transport recovery.
+      const partial = content !== '' || reasoning !== '' || images.length > 0
+      throw new ErrorCtor(error.message, undefined, false, partial
+        ? { truncated: true }
+        : { transport: true, kind: 'network' })
     }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
     if (options.signal?.aborted === true) throw error

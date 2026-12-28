@@ -292,6 +292,24 @@ class TestStepDelivery(unittest.TestCase):
         steps = [p[1] for p in parts if p[0] == "steps"]
         self.assertEqual(steps, ["🔧 工具执行中：Bash\n"])
 
+    def test_content_chunk_does_not_move_the_step_newline_state(self):
+        """Content belongs to the `content` channel, never to
+        reasoning_content: an answer chunk ending with a newline between a
+        thought and a step must NOT suppress the step's padding — the
+        reasoning channel would otherwise join "思考" and "🔧 ..." onto one
+        line (CodeRabbit full-review round 12)."""
+        manager, _ = self._make_manager()
+        updates = [
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "思考"}}},
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "答复\n"}}},
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}},
+        ]
+        parts = list(stream_sync(manager, make_preset(), "hello", updates=updates))
+        steps = [p[1] for p in parts if p[0] == "steps"]
+        self.assertEqual(steps, ["\n🔧 工具执行中：Bash\n"])
+        content = "".join(p[1] for p in parts if p[0] == "content")
+        self.assertEqual(content, "答复\n")
+
 
 class TestStepFormatter(unittest.TestCase):
     """Tool/plan updates become reasoning lines (mirrors the plugin's

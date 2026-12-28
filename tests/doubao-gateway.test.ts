@@ -23,11 +23,13 @@ import {
   DoubaoUpstreamError,
   classifyDoubaoFailure,
   ensureProject,
+  isRetryableFailure,
   isRiskChallengeFailure,
   probeAccount,
   stopGeneration,
   streamChat,
 } from '../src/doubao-upstream.ts'
+import { MAX_STREAM_PARSE_BYTES } from '../src/doubao-stream.ts'
 import { invalidateDiscovery, refreshDiscovery } from '../src/doubao-discovery.ts'
 import { fetchQuota, invalidateQuotaCache } from '../src/doubao-quota.ts'
 import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
@@ -181,6 +183,18 @@ beforeAll(async () => {
         }
         if (prompt.includes('ERR_EMPTY')) {
           sse(res, ['[DONE]'])
+          return
+        }
+        if (prompt.includes('OVERFLOW_AFTER_TEXT') || prompt.includes('OVERFLOW_NO_TEXT')) {
+          // A legitimate delta (only for AFTER_TEXT), then a huge INCOMPLETE
+          // `data:` line — no trailing newline, so the parser overflows while
+          // accumulating it (CodeRabbit full-review round 12).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          if (prompt.includes('OVERFLOW_AFTER_TEXT')) {
+            res.write(`data: ${JSON.stringify(chunk({ content: 'partial ' }))}\n\n`)
+          }
+          res.write(`data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+          res.end()
           return
         }
         if (prompt.includes('IMAGE_GEN')) {
@@ -365,6 +379,36 @@ describe('gatewayStreamChat', () => {
     // Retry-After was mapped to retryAfterMs on the thrown error? Classification above already proved kind.
     await expect(gatewayStreamChat('ERR_EMPTY now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ name: 'DoubaoUpstreamError' })
     await expect(gatewayStreamChat('ERR_PARAM now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ code: 710020202 })
+  })
+
+  it('marks an overflow after a partial answer as truncated, not retryable', async () => {
+    // CodeRabbit full-review round 12: the client already saw "partial " —
+    // `transport: true` would let isRetryableFailure auto-retry a half-seen
+    // turn, opening a new thread and duplicating the visible answer.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {}, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(true)
+    expect(isRetryableFailure(err)).toBe(false)
+  })
+
+  it('keeps an overflow before any answer a retryable transport failure', async () => {
+    // Nothing was delivered: the retryable transport recovery stands.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_NO_TEXT now', {}, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(false)
+    expect(isRetryableFailure(err)).toBe(true)
   })
 })
 

@@ -344,7 +344,9 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             piece = str((update.get("content") or {}).get("text") or "")
             if piece:
                 q.put(("content", piece))
-                prev_ends_nl = piece.endswith("\n")
+                # Content goes to the `content` channel, NOT to
+                # reasoning_content — it must not move the newline state the
+                # step padding reads (CodeRabbit full-review round 12).
         elif kind == "agent_thought_chunk":
             piece = str((update.get("content") or {}).get("text") or "")
             if piece:

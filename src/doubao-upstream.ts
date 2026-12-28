@@ -3452,9 +3452,20 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // The third DoubaoUpstreamError arg is `rateLimited`, NOT retryability
       // (CodeRabbit full-review rounds 10/11 + PR #33): passing `retryable`
       // here cooled the account down as a risk-control hit while reporting
-      // the failure as non-retryable. A parse overflow is a transport
-      // failure — mirror the gateway conversion (rateLimited=false,
-      // transport=true); `isRetryableFailure` reads `transport`.
+      // the failure as non-retryable.
+      //
+      // Partial-answer contract (CodeRabbit full-review round 12): once
+      // answer/reasoning/images have already reached the client, an overflow
+      // is a TRUNCATED answer — `transport: true` would make
+      // `isRetryableFailure` auto-retry a turn the client has already seen
+      // half of. Mirror the settlement error below (`truncated: true`, no
+      // transport flag). With nothing delivered yet the socket never produced
+      // an answer, and the retryable transport recovery stands.
+      const partial = texts.length > 0 || notifyTexts.length > 0
+        || images.length > 0 || reasoningParts.length > 0
+      if (partial) {
+        throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
+      }
       throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
     }
     if (error instanceof StreamSilenceError) {

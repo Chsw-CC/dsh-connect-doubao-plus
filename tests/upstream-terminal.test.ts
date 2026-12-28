@@ -22,6 +22,7 @@ import {
   isRetryableFailure,
   streamChat,
 } from '../src/doubao-upstream.ts'
+import { MAX_STREAM_PARSE_BYTES } from '../src/doubao-stream.ts'
 import { errorCodeFor } from '../src/doubao-shim.ts'
 
 const credentials: DoubaoCredentials = {
@@ -139,6 +140,50 @@ describe('terminal verdict', () => {
     expect(deltas.join('')).toBe('推理中')
     expect(result.text).toBe('答案')
     expect(result.reasoningText).toBe('推理中')
+  })
+
+  it('marks a parse overflow after a partial answer as truncated, not retryable', async () => {
+    // CodeRabbit full-review round 12: text already streamed to the client
+    // makes an overflow a TRUNCATED answer. `transport: true` would let
+    // isRetryableFailure auto-retry a turn the client has already seen half
+    // of, opening a new thread and duplicating the visible half-answer.
+    stubFetch(() => sseResponse([
+      ACK,
+      frame('STREAM_CHUNK', textBlock('partial ')),
+      `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
+    ]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('counts streamed reasoning as a partial answer for overflow', async () => {
+    // Reasoning-only turns are still partial answers: the user watched the
+    // thinking panel fill up, so an overflow must not auto-retry either.
+    stubFetch(() => sseResponse([
+      ACK,
+      frame('STREAM_CHUNK', textBlock('', { blockType: 10040, blockId: 'think-1' })),
+      frame('STREAM_CHUNK', textBlock('推理中', { blockId: 'think-2', parentId: 'think-1' })),
+      `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
+    ]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('keeps a parse overflow before any answer a retryable transport failure', async () => {
+    // Nothing was delivered: the socket never produced an answer, so the
+    // retryable transport recovery stands.
+    stubFetch(() => sseResponse([ACK, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(false)
+    expect(isRetryableFailure(failure)).toBe(true)
   })
 })
 
