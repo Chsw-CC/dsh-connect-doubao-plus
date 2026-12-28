@@ -706,8 +706,9 @@ export async function acpStreamChat(
       }
     })
   } catch (error) {
-    // CodeRabbit PR #33: once content or reasoning has been delivered to the
-    // client, a mid-turn timeout is a TRUNCATED answer. toUpstreamError would
+    // CodeRabbit PR #33 + round 16: once content or reasoning has been delivered
+    // to the client, a mid-turn failure (timeout or any other error) is a
+    // TRUNCATED answer. toUpstreamError would
     // keep httpStatus 504, and isRetryableFailure checks httpStatus >= 500
     // BEFORE transport — so the shim would auto-retry a half-seen turn (a
     // retry opens a new thread and duplicates the visible output). Drop the
@@ -717,8 +718,14 @@ export async function acpStreamChat(
     // CodeRabbit round 14: `clientSawOutput`, NOT the local buffers — a
     // non-stream caller has no onText/onThinking, so its buffers never became
     // client-visible and its timeout stays retryable.
-    if (clientSawOutput && error instanceof AcpError && error.code === 'acp_timeout') {
-      throw new ErrorCtor(error.message, undefined, false, { kind: 'upstream', truncated: true })
+    //
+    // CodeRabbit round 16: once the client has seen output, ANY later failure
+    // is a truncated answer, not only a timeout. A delivered turn must never
+    // enter the dispatch retry (which would resend and repeat visible output);
+    // drop HTTP status/transport flags and keep `truncated`.
+    if (clientSawOutput) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new ErrorCtor(message, undefined, false, { kind: 'upstream', truncated: true })
     }
     throw toUpstreamError(error, ErrorCtor)
   }

@@ -246,6 +246,109 @@ class TestStreamingParts(unittest.TestCase):
         self.assertEqual(first[0], "meta")
         gen.close()
 
+    def test_closing_response_stream_cancels_cli_unregisters_and_releases_lock(self):
+        """CodeRabbit round 16: with the first step delivered and client.prompt
+        still blocked, closing the gateway response source must propagate into
+        _run_prompt: cancel the CLI turn, unsubscribe listeners and release the
+        per-session lock for the next request."""
+        import threading
+        import doubao_gw.acp_chat as acp_chat_mod
+        import doubao_gw.acp_chat as acp_chat_mod
+        from doubao_gw.gateway import _AcpResponseStream
+
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        release = threading.Event()
+        updates: list = []
+        unsubscribed: list = []
+
+        def prompt(sid, text, timeout=None):
+            for fn in list(updates):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "c1",
+                    "title": "Bash", "status": "in_progress",
+                }})
+            release.wait(5)
+            return {"stopReason": "cancelled"}
+
+        def cancel(sid):
+            release.set()
+
+        client.prompt.side_effect = prompt
+        client.cancel.side_effect = cancel
+        client.on_update.side_effect = lambda fn: (
+            updates.append(fn), lambda: unsubscribed.append("update"))[1]
+        client.on_activity.side_effect = lambda fn: (
+            lambda: unsubscribed.append("activity"))
+
+        manager = AcpChatSession(client)
+        gen = acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp", preset=make_preset(), prompt_text="run",
+            effort=5, idle_ms=60000,
+        )
+        meta = next(gen)
+        step = next(gen)
+        self.assertEqual(meta[0], "meta")
+        self.assertEqual(step[0], "steps")
+        ps = _AcpResponseStream([meta, step], gen)
+        self.assertEqual(next(ps)[0], "meta")
+        self.assertEqual(next(ps)[0], "steps")
+        ps.close()
+
+        client.cancel.assert_called_with("sess-1")
+        self.assertEqual(sorted(unsubscribed), ["activity", "update"])
+        lock = manager.acquire("/tmp", "wk-1")
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
+    def test_closing_unstarted_response_stream_still_releases_lock(self):
+        """close() before the first next() must still close the inner ACP
+        generator (a generator wrapper would skip its finally block)."""
+        import doubao_gw.acp_chat as acp_chat_mod
+        from doubao_gw.gateway import _AcpResponseStream
+
+        client = MagicMock(spec=AcpClient)
+        client.load_session_map.return_value = {}
+        client.new_session.return_value = {"sessionId": "sess-1"}
+        client.set_config_option.return_value = {}
+        release = __import__("threading").Event()
+        updates: list = []
+        unsubscribed: list = []
+
+        def prompt(sid, text, timeout=None):
+            for fn in list(updates):
+                fn({"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "c1",
+                    "title": "Bash", "status": "in_progress",
+                }})
+            release.wait(5)
+            return {"stopReason": "cancelled"}
+
+        client.prompt.side_effect = prompt
+        client.cancel.side_effect = lambda sid: release.set()
+        client.on_update.side_effect = lambda fn: (
+            updates.append(fn), lambda: unsubscribed.append("update"))[1]
+        client.on_activity.side_effect = lambda fn: (
+            lambda: unsubscribed.append("activity"))
+
+        manager = AcpChatSession(client)
+        gen = acp_chat_mod.stream_acp_parts(
+            manager, cwd="/tmp", preset=make_preset(), prompt_text="run",
+            effort=5, idle_ms=60000,
+        )
+        meta = next(gen)
+        step = next(gen)
+        ps = _AcpResponseStream([meta, step], gen)
+        ps.close()
+
+        client.cancel.assert_called_with("sess-1")
+        self.assertEqual(sorted(unsubscribed), ["activity", "update"])
+        lock = manager.acquire("/tmp", "wk-1")
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

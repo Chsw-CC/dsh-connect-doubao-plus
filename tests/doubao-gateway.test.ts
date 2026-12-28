@@ -21,6 +21,7 @@ import {
 } from '../src/doubao-gateway.ts'
 import {
   DoubaoUpstreamError,
+  chat,
   classifyDoubaoFailure,
   ensureProject,
   isRetryableFailure,
@@ -55,6 +56,7 @@ const ENV_KEYS = [
   'DOUBAO_GW_CONFIG', 'DOUBAO_GW_URL', 'DOUBAO_GW_API_KEY', 'DOUBAO_GW_KEY_FILE',
   'DSH_DOUBAO_UPSTREAM', 'DSH_DOUBAO_GATEWAY', 'HOME', 'USERPROFILE',
   'DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_BROWSER_RELAY', 'DSH_DOUBAO_DESKTOP_BRIDGE',
+  'DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS', 'DSH_DOUBAO_GATEWAY_IDLE_MS',
 ]
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -205,6 +207,43 @@ beforeAll(async () => {
           if (attempts <= 1) {
             res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
             res.destroy()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_SILENT_FIRST now') {
+          // CodeRabbit round 16: the FIRST attempt sends headers and not a
+          // single byte of body (first-event timeout, undelivered); the retry
+          // succeeds and the client receives only that result.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.flushHeaders()
+            setTimeout(() => res.destroy(), 800).unref()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_DELIVER_THEN_RESET now') {
+          // CodeRabbit round 16: a delta reaches the client FIRST, then the
+          // socket is reset. The failure must be a truncated answer (no retry),
+          // never a retryable transport error.
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: 'visible-thought ' }))}\n\n`)
+          setTimeout(() => res.destroy(), 30).unref()
+          return
+        }
+        if (prompt === 'GW_BUFFERED_NOTICE now') {
+          // CodeRabbit round 16: the first attempt streams only a quota-notice
+          // prefix, which the shim buffers (NOT delivered), then the socket
+          // resets. The retry must recover transparently.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_BUFFERED_NOTICE now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.write(`data: ${JSON.stringify(chunk({ content: '本月额度已用完' }))}\n\n`)
+            setTimeout(() => res.destroy(), 30).unref()
             return
           }
           sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
@@ -470,6 +509,54 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(attempts).toHaveLength(2)
   })
 
+  it('resends a gateway silent first-event timeout and delivers only the successful attempt', async () => {
+    // CodeRabbit round 16: chat() is streamChat(), so the dispatch retry covers
+    // it. First gateway request sends headers and no bytes (first-event
+    // timeout); the second succeeds; the client sees only the success.
+    process.env.DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS = '120'
+    const chunks: string[] = []
+    let retries = 0
+    const result = await chat('GW_SILENT_FIRST now', {
+      callbacks: {
+        onText: (delta) => { chunks.push(delta); return true },
+        onRetry: () => { retries += 1 },
+      },
+    })
+    expect(result.text).toBe('Recovered')
+    expect(chunks.join('')).toBe('Recovered')
+    expect(retries).toBe(1)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now')
+    expect(attempts).toHaveLength(2)
+  })
+
+  it('does not resend a gateway failure after confirmed delivery', async () => {
+    // CodeRabbit round 16: a plain stream reset after a delivered reasoning
+    // delta used to stay `transport: true`; the dispatch retry then sent the
+    // turn twice and repeated visible output. Delivery must make every later
+    // failure a non-retryable truncation.
+    const thoughts: string[] = []
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_DELIVER_THEN_RESET now', {
+        callbacks: {
+          onThinking: (delta) => { thoughts.push(delta); return true },
+          onRetry: () => { retries += 1 },
+        },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(thoughts.join('')).toBe('visible-thought ')
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_DELIVER_THEN_RESET now')
+    expect(attempts).toHaveLength(1)
+  })
+
   it('model discovery converts gateway /v1/models into DiscoveredEntry-preserving models', async () => {
     const models = await refreshDiscovery({ force: true })
     const ids = models.map((m) => m.id)
@@ -562,5 +649,26 @@ describe('shim end-to-end in gateway mode', () => {
     expect(lastPrompt).toContain('first-turn-marker')
     expect(lastPrompt).toContain('second-turn-marker')
     expect(calls.at(-1)?.headers['x-doubao-deep-think']).toBe('1')
+  })
+
+  it('retries a buffered quota-notice prefix that never reached the client', async () => {
+    // CodeRabbit round 16: the shim reports onText false while the leading
+    // prefix is still held by the quota-notice guard. A mid-stream reset then
+    // stays retryable, onRetry clears the held prefix, and the second attempt
+    // is the only text the client sees.
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const token = shim.token()
+    const streaming = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: '3', stream: true, messages: [{ role: 'user', content: 'GW_BUFFERED_NOTICE now' }] }),
+    })
+    expect(streaming.status).toBe(200)
+    const body = await streaming.text()
+    expect(body).toContain('Recovered')
+    expect(body).not.toContain('本月额度已用完')
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_BUFFERED_NOTICE now')
+    expect(attempts).toHaveLength(2)
   })
 })

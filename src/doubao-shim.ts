@@ -1611,6 +1611,28 @@ function createTurnStopper(): {
     // failure): normal completion never aborts this signal.
     lifecycle.signal.addEventListener('abort', () => stopActiveTurn('abandoned'), { once: true })
 
+    /**
+     * Drop everything buffered for the current upstream attempt (CodeRabbit
+     * round 16). Used when switching accounts and when the transport retries an
+     * undelivered turn: any text that actually reached the client prevents that
+     * retry, so per-attempt accumulators can safely start over.
+     */
+    const resetAttemptBuffers = (): void => {
+      notifyRaw = ''
+      chunkRaw = ''
+      liveRaw = ''
+      pendingText = ''
+      fenceStarted = false
+      quotaNoticeOpen = false
+      quotaNoticePending = ''
+      sawUpstreamOutput = false
+      sawVisibleReasoning = false
+      // The new attempt opens its own turn: stale acceptance/stop ids would
+      // suppress this attempt's acceptance flush and target the old turn.
+      turnAccepted = false
+      stopper.reset()
+    }
+
     const callbacks = {
       // ANY upstream event renews the request lifecycle's idle timer: a
       // silent tool execution (ACP) or a quiet stretch of a long task must
@@ -1649,9 +1671,11 @@ function createTurnStopper(): {
         const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
         liveRaw = raw
         acceptGuardedText(fresh)
-        // Report the write: the transports use this to tell "the client has
-        // seen this" from "the turn merely produced it" (CodeRabbit round 15).
-        return true
+        // Report delivery ONLY once text actually reached the client
+        // (CodeRabbit round 16): the quota-notice guard, tool-fence tail and
+        // leading-whitespace drops keep visibleContentSent false, so a later
+        // timeout stays retryable instead of becoming a truncated answer.
+        return visibleContentSent
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         stopper.onTurnIds(ids, accounting.credentials)
@@ -1670,6 +1694,12 @@ function createTurnStopper(): {
           turnAccepted = true
           flushEmulatedText()
         }
+      },
+      // The transport discarded an undelivered retryable attempt and is
+      // resending the turn with this same callback object. Buffered text from
+      // the failed attempt must not leak into the retry (CodeRabbit round 16).
+      onRetry: () => {
+        resetAttemptBuffers()
       },
     }
     // Rebound when the turn moves to another account: see `freshTurnFor`.
@@ -1717,20 +1747,9 @@ function createTurnStopper(): {
           attemptPrompt = freshTurnFor(parsed, accounting.emulatedContractText)
           accounting.isContinuationTurn = false
           accounting.cachedPrefixMessages = 0
-          // The next account starts a new reply: drop the held prefix and all
+          // The next attempt starts a new reply: drop the held prefix and all
           // per-stream accumulation from the attempt that just failed.
-          notifyRaw = ''
-          chunkRaw = ''
-          liveRaw = ''
-          quotaNoticeOpen = false
-          quotaNoticePending = ''
-          sawUpstreamOutput = false
-          sawVisibleReasoning = false
-          // The new account opens its own thread: the old ACK and stopper state
-          // describe a turn that no longer exists, and leaving them set would
-          // suppress this account's own acceptance flush and stop request.
-          turnAccepted = false
-          stopper.reset()
+          resetAttemptBuffers()
           continue
         }
         // Nothing visible has gone out, so a relabel is still safe: an oversized

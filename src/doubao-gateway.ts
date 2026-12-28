@@ -512,18 +512,32 @@ export async function gatewayStreamChat(
       handleEvent(frame.data)
     }
   } catch (error) {
+    // Once the client has seen output, EVERY later failure is a truncated
+    // answer — not only silence/overflow (CodeRabbit round 16). A generic
+    // socket reset (or an SSE error frame) after a delivered delta must not
+    // stay retryable/transport: the dispatch retry would resend the turn and
+    // repeat visible output. Drop transport/httpStatus and keep only the
+    // classification metadata. With nothing delivered, silence/overflow and
+    // transport resets remain retryable recoveries.
+    if (deliveredViaCallbacks && options.signal?.aborted !== true) {
+      const upstream = error instanceof Error && error.name === 'DoubaoUpstreamError'
+        ? error as DoubaoUpstreamError
+        : undefined
+      const message = upstream?.message ?? ((error as Error)?.message ?? String(error))
+      throw new ErrorCtor(message, upstream?.code, upstream?.rateLimited === true, {
+        ...(upstream?.kindHint === undefined ? {} : { kind: upstream.kindHint }),
+        ...(upstream?.retryAfterMs === undefined ? {} : { retryAfterMs: upstream.retryAfterMs }),
+        truncated: true,
+      })
+    }
     if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
       // Partial-answer contract (CodeRabbit PR #33, major): a silence timeout
       // or an overflow is a TRANSPORT failure, not a risk-control hit — the
       // old conversion passed `retryable` into the `rateLimited` slot, cooling
       // the account for minutes as if the slider had fired. Delivered via
-      // callbacks → truncated (no auto-retry of a half-seen turn; CodeRabbit
-      // round 14: the local buffers and cached images are NOT client-visible,
-      // so they must not count); nothing delivered → retryable transport
+      // callbacks is handled above; nothing delivered → retryable transport
       // failure.
-      throw new ErrorCtor(error.message, undefined, false, deliveredViaCallbacks
-        ? { truncated: true }
-        : { transport: true, kind: 'network' })
+      throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
     }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
     if (options.signal?.aborted === true) throw error

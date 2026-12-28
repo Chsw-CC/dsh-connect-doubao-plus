@@ -34,6 +34,11 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] 网关分派层对未交付的可恢复失败重试一次**：任何内容交付前发生的静默超时/溢出，分派层重发一次——`truncated` 即交付信号，客户端已见输出后重发会重复可见内容，故此类错误仍直接传播。避免可恢复失败直达用户（路径指令：「A failure the plugin can retry should not reach the user」）。新增「首次连接被重置、第二次成功」分派重试测试。
   - **[major→实证排除] `piAiVersionCheck` 无默认参数**：参数为 `version: string | undefined`，测试显式传 `undefined` 正确进入「无法读取版本」分支；`resolvedPiAiVersion` 的 mock 属于另一个 runDoctor 用例（其断言的正是「不支持版本」分支）。
   - **[major→实证排除] 静态导入不会在 apply() 前失败**：pi-ai@0.82.1 的导出面已在 1.24.0 对 tarball 实证（两种导入形式均可解析）；版本断言位于 `createDoubaoAdapter`（装配期），`index.ts` 的 try 隔离适配器创建/注册失败——设置页、路由与签到照常运行（详见 1.24.0 记录与隔离测试文档）。
+- **CodeRabbit CLI 第 16 轮修复（4 项）**：
+  - **[major] 网关 ACP 响应源显式可关闭**：流式路径不再用普通生成器包装 irst_parts + acp_gen（外层生成器未启动时 close() 不会运行 finally，可能跳过内部取消/注销/释放锁）。新增 _AcpResponseStream：close() 无论是否开始迭代都关闭内部 stream_acp_parts()，把取消 CLI 轮次、注销 update/activity 监听器、释放会话锁的清理贯穿到底；sw.start() 失败同样先关闭响应源。Python 新增两项回归测试：首个步骤已交付且 client.prompt() 阻塞时关闭响应源（断言 client.cancel(sid)、两个监听器注销、同一会话锁可再取得）与未开始迭代即关闭。
+  - **[major] 未交付的网关静默首字节超时现在由分派层重试**：确认 chat() 直接走 streamChat()；首次请求只发响应头不发任何正文、触发首字节超时，第二次成功——客户端只收到成功结果，且服务端记录两次请求。ACP 未交付的 504 超时也纳入同一分派重试（仅 504 网络/超时，不重跑工具副作用）；新增 StreamCallbacks.onRetry 供分派层通知调用方清空失败尝试的缓冲状态；新增 	ests/acp-dispatch-retry.test.ts 覆盖首次静默、第二次成功的 ACP 回合。
+  - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 	rue，改为返回 isibleContentSent——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 mitContent() 丢弃时均为 alse，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
+  - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 	rackDelivery 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 	runcated: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
 
 ## 1.24.0 — 2026-12-28
 

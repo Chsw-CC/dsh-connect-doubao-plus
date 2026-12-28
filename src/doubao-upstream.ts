@@ -1384,12 +1384,14 @@ export interface StreamCallbacks {
    * needs the difference: a cumulative chunk re-sends the notify opening, and
    * forwarding both would show the first sentence twice.
    *
-   * RETURN CONTRACT (CodeRabbit round 15): return `true` when the delta was
-   * written to the END CLIENT. The transports use it to tell "the client has
-   * seen this" from "this turn merely produced it" — a non-stream caller's
-   * buffers never became client-visible, and an activity-only listener (image
-   * requests pass onText as an activity ping) writes nothing. Callback
-   * EXISTENCE alone must not decide truncation/retry semantics.
+   * RETURN CONTRACT (CodeRabbit rounds 15/16): return `true` once visible
+   * output from THIS turn has actually been written to the END CLIENT. The
+   * transports use it to tell "the client has seen this" from "this turn
+   * merely produced it" — buffered text (quota-notice guard, tool fence,
+   * leading whitespace), a non-stream caller's buffers and an activity-only
+   * listener (image requests pass onText as an activity ping) are NOT
+   * delivery. Callback EXISTENCE alone must not decide truncation/retry
+   * semantics.
    */
   onText?: (delta: string, source?: 'notify' | 'chunk') => boolean | void
   /** Private reasoning deltas (deep-think turns); never part of the answer. Same return contract as onText. */
@@ -1406,6 +1408,13 @@ export interface StreamCallbacks {
    * turn is accepted" event — never fired on that egress.
    */
   onAccepted?: () => void
+  /**
+   * The transport discarded an undelivered retryable attempt and is starting
+   * over with the same callbacks. Callers must drop per-attempt buffered state
+   * (quota-notice guard, tool-fence tail, partial text accumulators); any text
+   * already reported as delivered prevents this retry in the first place.
+   */
+  onRetry?: () => void
 }
 
 /**
@@ -2494,24 +2503,98 @@ export async function streamChat(
   // CodeRabbit: ACP handles text chat only — the CLI does not implement the
   // imageGen skill and would return no images, so image generation stays on the
   // HTTP gateway path even when ACP is the default transport.
+  const trackDelivery = (callbacks: StreamCallbacks | undefined): {
+    callbacks: StreamCallbacks | undefined
+    delivered: () => boolean
+    reset: () => void
+  } => {
+    if (callbacks === undefined) {
+      return { callbacks: undefined, delivered: () => false, reset: () => {} }
+    }
+    let delivered = false
+    const tracked: StreamCallbacks = {
+      ...callbacks,
+      ...(callbacks.onText === undefined
+        ? {}
+        : {
+            onText: (delta: string, source?: 'notify' | 'chunk') => {
+              const written = callbacks.onText?.(delta, source)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+      ...(callbacks.onThinking === undefined
+        ? {}
+        : {
+            onThinking: (delta: string) => {
+              const written = callbacks.onThinking?.(delta)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+    }
+    return { callbacks: tracked, delivered: () => delivered, reset: () => { delivered = false } }
+  }
+
   const mode = transportMode()
   const isImageGen = options.skill === 'imageGen'
-  if (mode === 'acp' && !isImageGen) return acpStreamChat(prompt, options, DoubaoUpstreamError)
+  if (mode === 'acp' && !isImageGen) {
+    // An ACP timeout BEFORE any output reached the client is recoverable too
+    // (CodeRabbit round 16): resend once. Only 504 network/timeout failures
+    // qualify — an RPC error after tool side effects (or a missing CLI) must
+    // not re-run the turn. The delivered flag (not just error.truncated) is the
+    // final guard against repeating visible output.
+    const track = trackDelivery(options.callbacks)
+    let acpAttempt = 0
+    for (;;) {
+      try {
+        return await acpStreamChat(
+          prompt,
+          track.callbacks === undefined ? options : { ...options, callbacks: track.callbacks },
+          DoubaoUpstreamError,
+        )
+      } catch (error) {
+        if (acpAttempt === 0
+          && !track.delivered()
+          && error instanceof DoubaoUpstreamError
+          && !error.truncated
+          && error.kindHint === 'network'
+          && error.httpStatus === 504
+          && isRetryableFailure(error)) {
+          acpAttempt += 1
+          track.reset()
+          options.callbacks?.onRetry?.()
+          continue
+        }
+        throw error
+      }
+    }
+  }
   if (mode === 'gateway' || (mode === 'acp' && isImageGen)) {
     // A gateway failure BEFORE anything reached the client is recoverable —
     // resend once instead of surfacing it (path instruction: "a failure the
-    // plugin can retry should not reach the user"; CodeRabbit round 15). The
-    // truncated flag is the delivery signal: once the client has seen output,
-    // a resend would repeat it, so those errors keep propagating. One extra
-    // attempt only; aborts and non-transport errors pass through.
+    // plugin can retry should not reach the user"; CodeRabbit rounds 15/16).
+    // Track the callback-reported delivery as well as error.truncated: a
+    // failure after confirmed delivery must never resend. Call onRetry before
+    // the second attempt so the shim drops buffered text from the failed turn.
+    const track = trackDelivery(options.callbacks)
     let gatewayAttempt = 0
     for (;;) {
       try {
-        return await gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+        return await gatewayStreamChat(
+          prompt,
+          track.callbacks === undefined ? options : { ...options, callbacks: track.callbacks },
+          DoubaoUpstreamError,
+        )
       } catch (error) {
-        if (gatewayAttempt === 0 && error instanceof DoubaoUpstreamError
-          && !error.truncated && isRetryableFailure(error)) {
+        if (gatewayAttempt === 0
+          && !track.delivered()
+          && error instanceof DoubaoUpstreamError
+          && !error.truncated
+          && isRetryableFailure(error)) {
           gatewayAttempt += 1
+          track.reset()
+          options.callbacks?.onRetry?.()
           continue
         }
         throw error

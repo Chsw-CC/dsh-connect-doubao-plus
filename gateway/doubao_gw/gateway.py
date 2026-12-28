@@ -106,6 +106,51 @@ class PeekStream:
             pass
 
 
+class _AcpResponseStream:
+    """Iterator over peeked ACP parts plus the live generator, with reliable close.
+
+    CodeRabbit round 16: closing the response source MUST always propagate to
+    stream_acp_parts(), whose finally cancels the CLI turn, unregisters its
+    update/activity listeners and releases the per-session lock. A generator
+    wrapper only runs its finally after the first next(); this object's
+    close() closes the inner generator unconditionally, even if the response
+    is abandoned before iteration starts.
+    """
+
+    def __init__(self, first_parts, acp_gen):
+        self._prefix = list(first_parts)
+        self._index = 0
+        self._gen = acp_gen
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index < len(self._prefix):
+            part = self._prefix[self._index]
+            self._index += 1
+            return part
+        gen = self._gen
+        if gen is None:
+            raise StopIteration
+        try:
+            return next(gen)
+        except StopIteration:
+            self._gen = None
+            raise
+
+    def close(self):
+        gen = self._gen
+        self._gen = None
+        self._prefix = []
+        self._index = 0
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
+
 def _kind_to_http(kind: str) -> tuple[int, str]:
     return {
         "auth": (502, "upstream_auth_failed"),
@@ -848,20 +893,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         raise RequestError(str(exc), exc.status, code)
                 else:
                     if acp_gen is not None:
-                        def _acp_stream():
-                            try:
-                                yield from first_parts
-                                yield from acp_gen
-                            finally:
-                                # The consumer may abandon us mid-turn (gateway
-                                # error, client disconnect): close the ACP
-                                # generator so its own finally cancels the CLI
-                                # turn (stream_acp_parts cancel-on-exit).
-                                try:
-                                    acp_gen.close()
-                                except Exception:
-                                    pass
-                        ps = _acp_stream()
+                        ps = _AcpResponseStream(first_parts, acp_gen)
                     else:
                         ps = iter(first_parts)
                     transport_used = "acp"
@@ -976,7 +1008,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # ---------------- streaming ----------------
             sw = _SseWriter(self, "chatcmpl-" + os.urandom(12).hex(), body["model"], int(time.time()))
             stream_writer = sw
-            sw.start()
+            try:
+                sw.start()
+            except Exception:
+                # Headers never reached the client: release the ACP turn/lock
+                # before the outer error path reports the failed response.
+                close = getattr(ps, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                raise
             role_sent = False
             first_token_ms = None
             usage = None

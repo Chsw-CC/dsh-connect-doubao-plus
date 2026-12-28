@@ -29,6 +29,8 @@ const toolMode = process.env.FAKE_ACP_TOOL === '1'
 // tool steps arrive BEFORE the answer instead of being buffered to the end.
 let releaseWaiter = null
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
+const silentFirst = process.env.FAKE_ACP_SILENT_FIRST === '1'
+let promptCount = 0
 let cancelled = false
 let pendingPromptId = null
 
@@ -99,7 +101,8 @@ rl.on('line', (line) => {
       const sessionId = params?.sessionId
       pendingPromptId = id
       cancelled = false
-      if (silentMs > 0) {
+      promptCount += 1
+      if (silentMs > 0 && (!silentFirst || promptCount === 1)) {
         // Silent generation / tool execution: no updates at all until the turn ends.
         setTimeout(() => {
           if (!cancelled && pendingPromptId === id) {
