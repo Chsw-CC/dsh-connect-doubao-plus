@@ -14,6 +14,7 @@ import {
   readFrames,
   settleStream,
   MAX_STREAM_PARSE_BYTES,
+  MAX_STREAM_FRAME_LINES,
   StreamParseOverflowError,
   StreamSilenceError,
 } from '../src/doubao-stream.ts'
@@ -223,6 +224,27 @@ describe('readFrames', () => {
     stream.close()
     await run
     expect(collected).toEqual([2 * 1024 * 1024])
+  })
+
+  it('bounds a torrent of empty data lines by the line cap', async () => {
+    // Zero-byte values: frameDataBytes would never grow past the byte cap,
+    // but onChunk renews the watchdog on every raw chunk — the line cap must
+    // stop the array from growing without bound (CodeRabbit round 4).
+    const stream = controlled()
+    const failure = await (async () => {
+      try {
+        stream.push('data:\n'.repeat(MAX_STREAM_FRAME_LINES + 16))
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          // no terminating blank line: the frame never completes
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+    expect((failure as StreamParseOverflowError).retryable).toBe(true)
+    stream.close()
   })
 })
 

@@ -41,13 +41,14 @@ class FrameParser {
   private frame: PendingFrame | undefined
   private lineParts: string[] = []
   private linePartsBytes = 0
+  private frameDataLines = 0
   private frameDataBytes = 0
 
   private addLinePart(line: string): void {
     this.linePartsBytes += Buffer.byteLength(line)
     this.lineParts.push(line)
-    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES) {
-      throw new StreamParseOverflowError('line', this.linePartsBytes)
+    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES || this.lineParts.length > MAX_STREAM_FRAME_LINES) {
+      throw new StreamParseOverflowError('line', this.linePartsBytes, this.lineParts.length)
     }
   }
 
@@ -72,6 +73,7 @@ class FrameParser {
         const frame = this.frame
         this.frame = undefined
         this.frameDataBytes = 0
+        this.frameDataLines = 0
         if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
           frames.push({
             ...(frame.id !== undefined ? { id: frame.id } : {}),
@@ -92,9 +94,12 @@ class FrameParser {
       if (field === 'event') this.frame.event = value
       else if (field === 'id') this.frame.id = value
       else {
-        this.frameDataBytes += Buffer.byteLength(value)
-        if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES) {
-          throw new StreamParseOverflowError('frame', this.frameDataBytes)
+        // +1 per line accounts for the '\n' joiner, so even empty `data:`
+        // lines grow the accounted budget (CodeRabbit full-review round 4).
+        this.frameDataBytes += Buffer.byteLength(value) + 1
+        this.frameDataLines += 1
+        if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES || this.frameDataLines > MAX_STREAM_FRAME_LINES) {
+          throw new StreamParseOverflowError('frame', this.frameDataBytes, this.frameDataLines)
         }
         this.frame.data.push(value)
       }
@@ -139,14 +144,23 @@ export class StreamSilenceError extends Error {
 export const MAX_STREAM_PARSE_BYTES = 16 * 1024 * 1024
 
 /**
+ * Cap on the NUMBER of pending fragments per incomplete line / data lines per
+ * incomplete frame. The byte cap alone cannot bound a torrent of EMPTY `data:`
+ * lines (every value is zero bytes, so `frameDataBytes` never grows while the
+ * array does), and `onChunk` renews the watchdog on every raw chunk (CodeRabbit
+ * full-review round 4). Legitimate frames carry a handful of data lines.
+ */
+export const MAX_STREAM_FRAME_LINES = 65_536
+
+/**
  * Raised when a pending line or frame grows past {@link MAX_STREAM_PARSE_BYTES}.
  * readFrames' existing `finally` cancels the reader on the way out.
  */
 export class StreamParseOverflowError extends Error {
   readonly retryable: boolean
-  constructor(what: 'line' | 'frame', bytes: number) {
+  constructor(what: 'line' | 'frame', bytes: number, lines: number) {
     super(
-      `豆包 SSE 解析缓冲超限（未完成${what === 'line' ? '行' : '帧'}累计 ${bytes} 字节，上限 ${MAX_STREAM_PARSE_BYTES}），已中止这一轮。`,
+      `豆包 SSE 解析缓冲超限（未完成${what === 'line' ? '行' : '帧'}累计 ${bytes} 字节 / ${lines} 段，上限 ${MAX_STREAM_PARSE_BYTES} 字节 / ${MAX_STREAM_FRAME_LINES} 段），已中止这一轮。`,
     )
     this.name = 'StreamParseOverflowError'
     this.retryable = true

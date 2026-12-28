@@ -176,7 +176,12 @@ describe('acpStreamChat against a fake agent', () => {
     expect(events).toContain('[acp] tool_call')
     // The answer itself is untouched by the step lines.
     expect(result.text).toBe('Hello from the fake agent.')
-    expect(result.reasoningText).toBe('thinking… ')
+    // Steps accumulate into reasoningText as well, so the returned result
+    // matches what streamed live (CodeRabbit full-review round 4).
+    expect(result.reasoningText).toContain('thinking… ')
+    expect(result.reasoningText).toContain('🔧 工具执行中：Bash')
+    expect(result.reasoningText).toContain('✅ 工具完成：Bash')
+    expect(result.reasoningText).toContain('📋 计划更新（2 项）')
   })
 
   it('does not abort a silent in-flight turn on the client idle watchdog', async () => {

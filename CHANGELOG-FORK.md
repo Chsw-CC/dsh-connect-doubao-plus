@@ -2,6 +2,16 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.25.0 — 2026-12-28
+
+- **CodeRabbit 全量审查（v1.20.0..main）第 1–4 轮修复**，停止条件为连续两轮全量 0 发现：
+  - **[major] 流预算切换时机**：`readFrames` 原先在首个「已解析帧」才从首字节预算切到空闲预算；SSE 注释不产生帧，纯心跳开头的流会被 4 分钟首字节预算误杀。现改为收到首个原始字节即切换，并新增注释首块回归测试。
+  - **[minor] 环境变量预算越界**：`gatewayEnvMs` / `doubaoStreamIdleMs` / `turnBudget` 拒绝超过 2^31-1 ms 的值（Node 会将其钳为 1 ms 导致立即中止），回退默认值；`0` 仍表示禁用。新增越界回归测试。
+  - **[major→实证排除] `engines.dsh` 预发布匹配**：DSH 兼容性检查（`dsh-app-boot`）使用 `semver.satisfies(version, range, { includePrerelease: true })`，`0.3.0-rc.5` / `0.4.0-rc.1` 均通过、`0.5.0*` 拒绝；清单测试升级为真实 semver 匹配断言（新增 `semver` 开发依赖），不再只查范围文本。
+  - **[major] SSE 解析缓冲无上限**：无换行 torrent 可无限增长 `lineParts` / `frame.data`，且 `onChunk` 会持续续期看门狗。现对未完成行与未完成帧的数据行设 16 MiB 字节 + 65,536 段双重上限（空 `data:` 行按 1 字节/行计入），超限抛 `StreamParseOverflowError`，两个消费端转为可重试网络错误；新增 2 项回归测试。
+  - **[minor] ACP 步骤未计入 `reasoning`**：工具/计划步骤原先只经 `onThinking` 发出，返回结果的 `reasoningText` / `thinking` 与用量统计不含步骤，非流式调用方完全丢失步骤。现步骤同步写入 `reasoning` 累加器。
+  - **[major] 宿主看门狗与心跳不一致**：宿主 `dsh-llm-pi-ai` 的 `idleWatchdog` 只在 provider 流产出块时续期（`pulse()` 从未被调用，已对 app.asar 实证），SSE 注释心跳到不了宿主——纯心跳长任务会在 30 分钟被宿主中止，尽管插件自身活动感知看门狗会保持其存活。宿主侧 `streamIdleTimeoutMs` 改为固定 24h 最后兜底（死 socket 仍由插件 30 分钟生命周期计时器捕获），env 旋钮只调插件自身的活动感知预算。
+
 ## 1.24.0 — 2026-12-28
 
 - **CodeRabbit 三轮审查修复**（自审 → 审查 → 修改 → 再审查，直至无新问题）：

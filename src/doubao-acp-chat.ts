@@ -597,6 +597,12 @@ export async function acpStreamChat(
           const step = formatStep(update)
           if (step !== null) {
             accept(sid)
+            // Accumulate the step in `reasoning` too, so the returned result
+            // (reasoningText / thinking) and the usage accounting match what
+            // streamed live — and non-streaming callers that have no
+            // onThinking callback still keep the steps (CodeRabbit full-review
+            // round 4).
+            reasoning += step
             options.callbacks?.onThinking?.(step)
           }
           if (typeof kind === 'string' && kind.includes('tool')) {

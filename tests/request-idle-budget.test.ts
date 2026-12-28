@@ -59,28 +59,19 @@ describe('hostStreamIdleTimeoutMs', () => {
     else process.env.DSH_DOUBAO_REQUEST_IDLE_MS = saved
   })
 
-  it('maps the disabled budget (0) to the 24h host ceiling', () => {
-    // dsh-llm-pi-ai validates streamIdleTimeoutMs as a POSITIVE finite value;
-    // passing the plugin's own 0 there throws during provider registration.
-    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '0'
-    expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
+  it('is always the 24h backstop, independent of the env knob', () => {
+    // The host's idleWatchdog only renews when the provider stream yields a
+    // chunk; SSE comment heartbeats never reach it, so the host copy must not
+    // be the guard that fires first on a heartbeat-only task. The env knob
+    // tunes the plugin's own heartbeat-aware budgets instead (CodeRabbit
+    // full-review round 4).
     expect(HOST_STREAM_IDLE_DISABLED_MS).toBe(86_400_000)
-  })
-
-  it('never forwards an out-of-range raw value to the host', () => {
-    // An out-of-range value falls back to the default budget, which passes
-    // through unchanged; only the disabled budget (0) maps to the host ceiling.
-    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '2147483648'
-    expect(hostStreamIdleTimeoutMs()).toBe(1_800_000)
-    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '0'
-    expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
-  })
-
-  it('passes a positive budget through unchanged', () => {
-    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '600000'
-    expect(hostStreamIdleTimeoutMs()).toBe(600_000)
+    for (const value of ['0', '600000', '2147483648', 'abc']) {
+      process.env.DSH_DOUBAO_REQUEST_IDLE_MS = value
+      expect(hostStreamIdleTimeoutMs(), value).toBe(HOST_STREAM_IDLE_DISABLED_MS)
+    }
     delete process.env.DSH_DOUBAO_REQUEST_IDLE_MS
-    expect(hostStreamIdleTimeoutMs()).toBe(1_800_000)
+    expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
   })
 })
 

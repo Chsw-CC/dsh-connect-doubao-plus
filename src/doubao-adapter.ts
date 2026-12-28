@@ -298,8 +298,10 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
     displayName: providerName,
-    // The host validates this as a positive finite value; a disabled plugin
-    // budget (0) maps to 24 h there instead (see hostStreamIdleTimeoutMs).
+    // Last-resort backstop: the host watchdog only renews on provider-stream
+    // yields, so SSE comment heartbeats never reach it; the plugin's own
+    // env-tunable, heartbeat-aware budgets are the effective guards (see
+    // hostStreamIdleTimeoutMs).
     streamIdleTimeoutMs: hostStreamIdleTimeoutMs(),
     // A failed turn may already have consumed quota or produced tool calls.
     retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-connect-doubao-plus retryPolicy'),
