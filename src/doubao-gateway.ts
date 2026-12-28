@@ -509,6 +509,11 @@ export async function gatewayStreamChat(
       // aborted by the lifecycle budget even though the socket is alive.
       onChunk: () => { options.callbacks?.onEvent?.('gateway-activity') },
     })) {
+      // [DONE] terminates the OpenAI stream: stop reading and let the
+      // generator cleanup cancel the body. Trailing keepalive/garbage (or an
+      // overflow with no newline) must not turn a completed answer into an
+      // error (CodeRabbit PR #33).
+      if (frame.data.trim() === '[DONE]') break
       handleEvent(frame.data)
     }
   } catch (error) {

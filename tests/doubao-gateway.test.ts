@@ -235,6 +235,14 @@ beforeAll(async () => {
           setTimeout(() => res.destroy(), 30).unref()
           return
         }
+        if (prompt === 'GW_DONE_THEN_GARBAGE now') {
+          // CodeRabbit PR #33: the answer and [DONE] are complete; a huge
+          // un-terminated data line AFTER [DONE] must not fail the turn.
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ content: 'Complete' }))}\n\ndata: [DONE]\n\ndata: ${'y'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+          res.end()
+          return
+        }
         if (prompt === 'GW_BUFFERED_NOTICE now') {
           // CodeRabbit round 16: the first attempt streams only a quota-notice
           // prefix, which the shim buffers (NOT delivered), then the socket
@@ -466,6 +474,13 @@ describe('gatewayStreamChat', () => {
     const err = caught as DoubaoUpstreamError
     expect(err.truncated).toBe(false)
     expect(isRetryableFailure(err)).toBe(true)
+  })
+
+  it('stops reading at [DONE] so trailing garbage cannot fail a completed answer', async () => {
+    // CodeRabbit PR #33 thread: the answer and [DONE] completed; a huge
+    // unterminated line AFTER [DONE] must not turn the turn into a failure.
+    const result = await gatewayStreamChat('GW_DONE_THEN_GARBAGE now', {}, DoubaoUpstreamError)
+    expect(result.text).toBe('Complete')
   })
 
   it('keeps an overflow before any answer a retryable transport failure', async () => {
