@@ -164,6 +164,27 @@ describe('readFrames', () => {
     await run
     expect(collected).toEqual(['SSE_ACK', 'STREAM_CHUNK'])
   })
+
+  it('switches to the idle budget on a comment-only first chunk', async () => {
+    // A `: keepalive` comment is not a frame, but it proves the socket is
+    // alive: a heartbeat-only opening must not be aborted by the shorter
+    // first-event budget (CodeRabbit review, 2026-12-28).
+    const stream = controlled()
+    const collected: string[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 5, idleMs: 400 })) {
+        collected.push(f.event ?? '')
+      }
+    })()
+    stream.push(': keepalive\n\n')
+    // Far beyond the first-event budget: the comment already switched the
+    // budget to idle, so no abort happens and the frame still arrives.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    stream.push(frame('SSE_ACK', '{}'))
+    stream.close()
+    await run
+    expect(collected).toEqual(['SSE_ACK'])
+  })
 })
 
 describe('settleStream', () => {

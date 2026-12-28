@@ -143,11 +143,11 @@ export async function* readFrames(
   const onChunk = options.onChunk
   const decoder = new TextDecoder()
   const parser = new FrameParser()
-  let sawFrame = false
+  let sawBytes = false
 
   type Chunk = Awaited<ReturnType<typeof reader.read>>
   const readChunk = async (): Promise<Chunk> => {
-    const budget = sawFrame ? idleMs : firstEventMs
+    const budget = sawBytes ? idleMs : firstEventMs
     if (budget <= 0) return await reader.read()
     let timer: ReturnType<typeof setTimeout> | undefined
     const deadline = new Promise<never>((_, reject) => {
@@ -168,9 +168,14 @@ export async function* readFrames(
         yield* parser.push(`${decoder.decode()}\n\n`).frames
         return
       }
+      // ANY raw byte means the stream has started: switch to the idle budget
+      // even when this chunk is only an SSE comment. The parser drops
+      // comments, so a comment-only opening must not keep the shorter
+      // first-event budget — a heartbeat proves the socket is alive
+      // (CodeRabbit review, 2026-12-28).
+      sawBytes = true
       if (onChunk !== undefined) onChunk()
       const { frames } = parser.push(decoder.decode(value, { stream: true }))
-      if (frames.length > 0) sawFrame = true
       for (const frame of frames) yield frame
     }
   } finally {
