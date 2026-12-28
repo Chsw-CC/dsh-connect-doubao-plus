@@ -697,7 +697,24 @@ describe('doubao-upstream delegation in gateway mode', () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 300))
     controller.abort()
-    const result = await caught
+    // CodeRabbit round 26: the abort must terminate the wait IMMEDIATELY, not
+    // after the full Retry-After (5s). Without signal handling in the wait,
+    // `caught` still resolves with AbortError + one request once the 5s wait
+    // elapses — Node rejects the already-aborted signal before the second fetch
+    // sends — so the assertions below would pass anyway. Race a 1s deadline
+    // (clearly shorter than the ~5s remaining wait): if the wait has not ended
+    // by then, the abort did not interrupt it, and the test fails.
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => reject(new Error('retry wait did not terminate within 1s of abort')), 1_000)
+      deadlineTimer.unref?.()
+    })
+    let result: unknown
+    try {
+      result = await Promise.race([caught, deadline])
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
+    }
     expect((result as Error).name).toBe('AbortError')
     expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')).toHaveLength(1)
   })

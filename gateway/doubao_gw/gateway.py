@@ -1093,15 +1093,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if account is not None:
                     st.pool.mark_failure(account.id, f.error.kind, str(f.error))
                 record("error", code, error_code=_kind_to_http(f.error.kind)[1], error_message=str(f.error), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
-                # CodeRabbit round 25: a tool step or delivered answer before the
-                # failure makes a resend unsafe (tool re-execution / repeated
-                # output) — mark it truncated so the dispatch does not retry.
+                # CodeRabbit round 25/26: a TOOL STEP before the failure is a
+                # real side effect — a resend would re-execute it — so mark it
+                # truncated. Answer CONTENT is deliberately NOT a signal here:
+                # the gateway sending content does not mean the end client saw
+                # it (a non-stream caller only buffers it), and content delivery
+                # is judged plugin-side (track.delivered()). Marking on content
+                # would wrongly block the safe recovery of an undelivered turn.
                 sw.error(f.error, status=code if code != 200 else 502,
-                         truncated=tool_step_emitted or emitted_content > 0)
+                         truncated=tool_step_emitted)
                 return
             except Exception as exc:
-                sw.error(StreamError(str(exc), kind="server"), status=502,
-                         truncated=tool_step_emitted or emitted_content > 0)
+                # CodeRabbit round 26: classify an AcpError (acp_idle_timeout,
+                # acp_timeout, auth/param rejections from the CLI) with its own
+                # code/kind instead of flattening it into a generic server error.
+                acp = exc if isinstance(exc, AcpError) else None
+                if acp is not None:
+                    kind = "network" if acp.code in ("acp_timeout", "acp_idle_timeout") else "server"
+                    sw.error(StreamError(str(acp), kind=kind, code=acp.code), status=502,
+                             truncated=tool_step_emitted)
+                else:
+                    sw.error(StreamError(str(exc), kind="server"), status=502,
+                             truncated=tool_step_emitted)
                 record("error", 502, error_code="stream_error", error_message=str(exc), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
                 return
             finally:

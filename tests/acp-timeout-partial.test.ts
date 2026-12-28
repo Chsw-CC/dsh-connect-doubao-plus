@@ -221,4 +221,29 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     expect(chunks.join('')).toBe('Hello from the fake agent.')
     expect(chunks.join('')).not.toContain('LATE-LEAK')
   })
+
+  it('does not treat an unconfirmed cancellation as a retryable timeout', async () => {
+    // CodeRabbit round 26: the fake agent delays its 'cancelled' response 1500ms
+    // past the cancel — BEYOND the 1000ms drain window. The drain times out
+    // WITHOUT confirming the old turn's end, so the timeout must be non-retryable:
+    // a dispatch retry reusing this session (its listener filters by sessionId
+    // only) could pick up the old turn's trailing updates. Without the
+    // confirmation check this 504 would stay retryable and the session-reusing
+    // retry would fire into a possibly-contaminated session.
+    const client = makeClient({
+      FAKE_ACP_LATE_UPDATE: '1',
+      FAKE_ACP_LATE_UPDATE_DELAY_MS: '1500',
+    }, 'drain-unconfirmed')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const error = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session, conversationId: 'drain-unconfirmed-conv' },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
 })

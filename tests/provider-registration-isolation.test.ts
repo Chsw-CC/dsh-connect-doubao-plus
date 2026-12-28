@@ -155,6 +155,9 @@ describe('provider registration isolation', () => {
     expect(createDoubaoAdapter).toHaveBeenCalledTimes(1)
     expect(llm.registerAdapter).not.toHaveBeenCalled()
     expect(llm.registerConfigurableProviders).not.toHaveBeenCalled()
+    // CodeRabbit round 26: the model catalog must not be published when the
+    // adapter registration failed — the picker would list adapter-less models.
+    expect(llm.registerModelDiscovery).not.toHaveBeenCalled()
     expect(ctx.logger.error).toHaveBeenCalledWith(
       'dsh-connect-doubao-plus: provider registration failed',
       expect.any(Error),
@@ -196,6 +199,10 @@ describe('provider registration isolation', () => {
 
     expect(releaseAdapter).toHaveBeenCalledTimes(1)
     expect(invalidate).not.toHaveBeenCalled()
+    // CodeRabbit round 26: the partial registration rolled back (adapterRelease
+    // reset to undefined), so the model catalog must not be published either —
+    // otherwise the picker would list models with no adapter behind them.
+    expect(llm.registerModelDiscovery).not.toHaveBeenCalled()
     expect(ctx.logger.error).toHaveBeenCalledWith(
       'dsh-connect-doubao-plus: provider registration failed',
       expect.any(Error),

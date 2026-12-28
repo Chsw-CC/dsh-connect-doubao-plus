@@ -120,11 +120,17 @@ export function createAcpStepFormatter(): (update: Record<string, unknown>) => s
       // call to in_progress (e.g. a rawOutput patch after `completed`).
       // `pending` is its own state: the call has NOT started executing yet,
       // and the real `in_progress` update that follows must still show.
+      //
+      // CodeRabbit round 26: ACP v1 lets the FIRST tool_call omit `status`,
+      // defaulting it to `pending` — so a first call with no status must still
+      // show a waiting step. Only a LATER tool_call_update with no status means
+      // "unchanged" and keeps the call's last known state.
       const statusRaw = typeof update.status === 'string' ? update.status : undefined
+      const omittedDefault = kind === 'tool_call' ? 'pending' : undefined
       const state = statusRaw === 'failed' ? 'failed'
         : statusRaw === 'completed' ? 'completed'
         : statusRaw === 'pending' ? 'pending'
-        : statusRaw === undefined ? lastState.get(callId)
+        : statusRaw === undefined ? (lastState.get(callId) ?? omittedDefault)
         : 'in_progress'
       if (state === undefined) return null
       if (lastState.get(callId) === state) return null
@@ -469,8 +475,13 @@ export function stageAcpImages(
  * a hard cap for a misbehaving agent that never replies.
  */
 const ACP_CANCEL_DRAIN_MAX_MS = 1_000
-async function drainSessionUpdates(client: AcpClient, sid: string): Promise<void> {
-  await client.waitForLateSettle(sid, ACP_CANCEL_DRAIN_MAX_MS)
+/**
+ * Resolves `true` when the cancelled turn's completion signal arrived (safe to
+ * reuse the session), `false` when the wait timed out (the old turn's end is
+ * UNCONFIRMED — CodeRabbit round 26 — so a retry must not reuse this session).
+ */
+async function drainSessionUpdates(client: AcpClient, sid: string): Promise<boolean> {
+  return client.waitForLateSettle(sid, ACP_CANCEL_DRAIN_MAX_MS)
 }
 
 /**
@@ -585,6 +596,14 @@ export async function acpStreamChat(
    * a timeout after this must NOT resend the turn (which would re-run them).
    */
   let sawToolActivity = false
+  /**
+   * CodeRabbit round 26: whether the cancelled turn's completion signal arrived
+   * during the drain. `true` (the default, and the value when the turn completed
+   * cleanly) means the session is safe to reuse; `false` means the wait timed
+   * out and the old turn's end is UNCONFIRMED — a retry reusing this session
+   * could pick up its trailing updates, so the timeout is made non-retryable.
+   */
+  let drainConfirmed = true
   let accepted = false
   const cancelFlag = { cancelled: false }
   // Tool/plan steps become reasoning-panel lines: visible progress during a
@@ -739,7 +758,11 @@ export async function acpStreamChat(
           // final updates after the cancel notification. Drain them HERE, under
           // the lock, so a dispatch retry reusing this session (whose listener
           // filters by sessionId only) cannot pick them up into the new round.
-          await drainSessionUpdates(client, sid)
+          // CodeRabbit round 26: record whether the cancellation was CONFIRMED
+          // (the agent's late 'cancelled' response arrived). An unconfirmed turn
+          // makes the timeout non-retryable below, so a retry never reuses a
+          // session whose old turn may still emit trailing updates.
+          drainConfirmed = await drainSessionUpdates(client, sid)
         }
         staged.cleanup()
         if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
@@ -784,6 +807,19 @@ export async function acpStreamChat(
         })
       }
       throw mapped
+    }
+    // CodeRabbit round 26: the cancellation could NOT be confirmed (the drain
+    // timed out waiting for the agent's 'cancelled' response), so the old turn's
+    // end is unconfirmed. A dispatch retry reusing this session could pick up the
+    // old turn's trailing updates (its listener filters by sessionId only). Make
+    // an unconfirmed-turn timeout non-retryable rather than resend into a
+    // possibly-contaminated session; a confirmed timeout keeps its 504 recovery.
+    if (!drainConfirmed && error instanceof AcpError && error.code === 'acp_timeout') {
+      const mapped = toUpstreamError(error, ErrorCtor)
+      throw new ErrorCtor(mapped.message, mapped.code, false, {
+        ...(mapped.kindHint === undefined ? {} : { kind: mapped.kindHint }),
+        truncated: true,
+      })
     }
     throw toUpstreamError(error, ErrorCtor)
   }

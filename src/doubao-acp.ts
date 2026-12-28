@@ -629,33 +629,42 @@ export class AcpClient {
   }
 
   /**
-   * Resolve when a prompt that timed out client-side for `sessionId` delivers
-   * its LATE response (CodeRabbit round 25), or after `timeoutMs` — whichever
-   * comes first. The ACP turn drain awaits this after `session/cancel` so the
-   * cancelled turn's trailing updates are received and discarded BEFORE a retry
-   * reuses the session; a misbehaving agent that never replies simply hits the
-   * timeout and the drain falls back to its quiet window. Never rejects.
+   * Resolve `true` when a prompt that timed out client-side for `sessionId`
+   * delivers its LATE response (the agent's completion signal), or `false` after
+   * `timeoutMs` — whichever comes first. The ACP turn drain awaits this after
+   * `session/cancel` so the cancelled turn's trailing updates are received and
+   * discarded BEFORE a retry reuses the session; the boolean lets the caller
+   * tell "cancellation confirmed" from "wait timed out" and refuse to reuse an
+   * UNCONFIRMED session (CodeRabbit round 26). Never rejects.
    */
-  waitForLateSettle(sessionId: string, timeoutMs: number): Promise<void> {
+  waitForLateSettle(sessionId: string, timeoutMs: number): Promise<boolean> {
     return new Promise((resolve) => {
       let done = false
-      const finish = (): void => {
-        if (done) return
-        done = true
-        if (timer !== null) clearTimeout(timer)
+      const cleanup = (): void => {
         const waiters = this.sessionLateSettled.get(sessionId)
         if (waiters !== undefined) {
-          const idx = waiters.indexOf(finish)
+          const idx = waiters.indexOf(onLate)
           if (idx >= 0) waiters.splice(idx, 1)
           if (waiters.length === 0) this.sessionLateSettled.delete(sessionId)
         }
-        resolve()
       }
-      const timer = setTimeout(finish, timeoutMs)
+      const onLate = (): void => {
+        if (done) return
+        done = true
+        if (timer !== null) clearTimeout(timer)
+        cleanup()
+        resolve(true)
+      }
+      const timer = setTimeout(() => {
+        if (done) return
+        done = true
+        cleanup()
+        resolve(false)
+      }, timeoutMs)
       timer.unref?.()
       const list = this.sessionLateSettled.get(sessionId)
-      if (list === undefined) this.sessionLateSettled.set(sessionId, [finish])
-      else list.push(finish)
+      if (list === undefined) this.sessionLateSettled.set(sessionId, [onLate])
+      else list.push(onLate)
     })
   }
 

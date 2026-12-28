@@ -41,6 +41,16 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 `true`，改为返回 `visibleContentSent`——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 `emitContent()` 丢弃时均为 `false`，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
   - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 `trackDelivery` 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 `truncated`: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
 
+- **CodeRabbit CLI 第 26 轮修复（9 项：7 修复 + 1 实证排除 + 1 已知限制）**：
+  - **[major] 网关 truncated 标记只认工具副作用，不认正文**：round 25 用 `tool_step_emitted || emitted_content > 0` 标记 truncated，但「网关已发送正文」≠「最终客户端已见正文」——非流式调用只把正文存入插件缓冲区。正文交付与否由插件侧 `track.delivered()` 判定（流式调用经 onText 上报）；网关再按正文标记 truncated 会错误阻止未交付回合的安全重试。现网关只按 `tool_step_emitted`（真实副作用）标记。
+  - **[minor] 增量消费期间的 AcpError 保留业务分类**：首个片段之后从 `_run_prompt` 冒出的 `acp_idle_timeout`/`acp_timeout` 等已分类错误，原经通用异常分支统一压成 `kind="server"` 并丢弃 `AcpError.code`。现通用分支之前单独转换 AcpError：超时类映射为 network、其余 server，并保留其业务码。
+  - **[minor] 首次 tool_call 省略 status 默认 pending**：ACP v1 允许首个 `tool_call` 省略 `status`（默认 pending）。原逻辑对无历史的首次调用读 `lastState`（undefined）返回 null，合法的等待步骤不显示。现区分 `tool_call`（省略 status → pending）与 `tool_call_update`（省略 status → 保持上一状态）。更新步骤格式测试。
+  - **[major Question→实证排除] 任务回退后网络重试不重新启用任务模式**：task-fallback 运行后，调用方用粘性 `taskModeDropped` 标志（`attempt` 中 `plan.dropsTaskMode || taskModeDropped ? false : facts.taskMode`）与同步更新的 `facts.taskMode` 线程化——后续 network-retry（`dropsTaskMode: false`）仍解析为 taskMode:false，已确认不可用的任务运行时不会被重新启用。round 21 的该机制已覆盖此路径。
+  - **[major] 数字 710022004 区分验证挑战与普通限流**：710022004 兼作滑块验证挑战与普通限流。round 25 的数字码分支不区分，验证挑战会被归为 throttled（暂停账号）而非 rate_limited（引导用户过滑块）。现按 `upstream.kind` 区分：verify → rate_limited，其余 → throttled，与字符串码分支一致；两者均不可重试。
+  - **[major] 取消未确认时超时不再可重试**：round 25 的排空等待代理迟到的 `cancelled` 响应，但 `waitForLateSettle` 超时与完成都正常返回，分派重试无法区分「取消已确认」与「等待超时」——CLI 在 1000ms 排空窗口后才发出旧回合尾随更新时，复用同一会话的重试仍会吸入。现 `waitForLateSettle` 返回是否确认；排空未确认（超时）时，超时错误标记 truncated，阻止复用未确认会话的重试。新增「取消响应延迟 1500ms（超排空窗口）→ 超时不可重试」测试。
+  - **[minor] 中止测试加完成期限**：原 GW_RETRY_ABORT 测试即使重试等待完全忽略 abort 信号也会通过——等满 5s 后第二次 fetch 因信号已中止被 Node 在发送前拒绝，仍得到 AbortError + 一次请求。现 abort 后竞态 1s 完成期限（明显短于剩余等待），等待未在中止后立即结束则测试失败。
+  - **[minor] 注册隔离测试断言模型发现未注册**：两个隔离测试（适配器构建失败、目录注册失败回滚）原未断言 `registerModelDiscovery` 未被调用——移除 round 25 的门控守卫测试仍通过。现补该断言。
+  - **[major→已知限制] 连接在错误帧前重置时的工具重发**：round 25 的 truncated 标记仅在错误帧抵达时生效；若工具已执行（副作用）但连接在错误帧之前重置，插件收到的是可重试传输错误，分派重发会再次执行工具。完整保证需网关幂等键（按请求去重）或网关显式确认「无副作用」——二者均超出插件级改动。鉴于插件↔网关走 localhost（重置极罕见）、且触发窗口狭窄（工具步骤与错误帧之间），round 25 的 truncated 标记已覆盖常见失败路径，此项记为已知限制。
 - **CodeRabbit CLI 第 25 轮修复（10 项全部处理）**：
   - **[major] ACP `stop()` 先终止进程再关闭 stdin**：原顺序先 `stdin.close()` 再 `kill()`——写线程阻塞在 `stdin.write()` 时持有管道写锁，缓冲管道 close() 会刷新并等待该锁（CPython `_io/textio`），调用线程随之再次阻塞，永远到不了 `kill()` 与 `_request_gate` 的 finally，发送超时仍不能结束请求。现先 `kill()`（进程死亡关闭管道读端，阻塞写随即抛错退出），再 `close()`。
   - **[major] ACP 排空前先移除本轮输出监听器**：原 finally 先取消+排空、后 `offUpdate()`——排空期间 `AcpClient.dispatch` 仍调用全部监听器，迟到旧轮文本会进入本轮输出回调并把 `clientSawOutput` 置真，使超时被标为 truncated、阻断本应允许的恢复。现先 `offUpdate()/offActivity()` 再取消+排空（会话锁仍由 withLock 持有至排空结束），排空只丢弃尾随更新、不改变失败回合的交付状态。

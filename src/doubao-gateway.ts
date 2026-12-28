@@ -283,7 +283,7 @@ function gatewayFailure(
   const retry = retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
     ? { retryAfterMs: retryAfterSeconds * 1000 }
     : {}
-  // CodeRabbit round 25: classify the known terminal NUMERIC business codes so
+  // CodeRabbit round 25/26: classify the known terminal NUMERIC business codes so
   // a business rejection carried in an SSE error frame (synthetic 502) is not
   // flattened into a generic retryable upstream 5xx and resent by the dispatch
   // layer. Setting only the code lets classifyDoubaoFailure derive the terminal
@@ -293,6 +293,13 @@ function gatewayFailure(
     case 710020202:
       return new ErrorCtor(message, 710020202, false, { httpStatus: status, kind: 'upstream' })
     case 710022004:
+      // CodeRabbit round 26: 710022004 doubles as the slider-verify challenge and
+      // plain throttling. upstream.kind disambiguates (verify → rate_limited so
+      // the user is sent to clear the slider, else throttled to pause the
+      // account), mirroring the string-code cases below. Both stay non-retryable.
+      return kind === 'verify'
+        ? new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited', ...retry })
+        : new ErrorCtor(message, 710022004, false, { httpStatus: status, kind: 'throttled', ...retry })
     case 710012001:
     case 712017004:
     case 710010702:

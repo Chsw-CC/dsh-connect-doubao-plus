@@ -41,8 +41,13 @@ describe('createAcpStepFormatter', () => {
     // A rawOutput patch without status must NOT resurrect in_progress after
     // the call already finished (ACP updates carry only changed fields).
     expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', rawOutput: 'done' })).toBeNull()
-    // An update before any status arrives has nothing to show yet.
-    expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'Read' })).toBeNull()
+    // CodeRabbit round 26: ACP v1 lets the FIRST tool_call omit `status`
+    // (default pending), so a first call with no status shows a waiting step
+    // rather than nothing.
+    expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'Read' }))
+      .toBe('⏳ 工具等待执行：Read\n')
+    // A tool_call_update for a call with no known name still has nothing to show.
+    expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c9', rawOutput: 'x' })).toBeNull()
   })
 
   it('distinguishes pending from in_progress', () => {
