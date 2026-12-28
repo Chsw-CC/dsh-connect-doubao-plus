@@ -610,8 +610,15 @@ export async function acpStreamChat(
             // usage accounting match the live stream — CodeRabbit round 4),
             // but NOT into `reasoning`: steps alone must never satisfy the
             // non-empty-reply checks below (CodeRabbit round 6).
-            reasoningAll += step
-            options.callbacks?.onThinking?.(step)
+            // Steps are their own lines: pad a newline when the preceding
+            // text does not already end with one, and send the SAME padded
+            // string to the callback and the buffer so live output matches
+            // the returned result (CodeRabbit full-review round 10).
+            const padded = reasoningAll === '' || reasoningAll.endsWith('\n')
+              ? step
+              : `\n${step}`
+            reasoningAll += padded
+            options.callbacks?.onThinking?.(padded)
           }
           if (typeof kind === 'string' && kind.includes('tool')) {
             options.callbacks?.onEvent?.(`[acp] ${kind}`)
