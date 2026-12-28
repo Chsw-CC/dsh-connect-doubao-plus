@@ -13,6 +13,8 @@ import {
   parseFrames,
   readFrames,
   settleStream,
+  MAX_STREAM_PARSE_BYTES,
+  StreamParseOverflowError,
   StreamSilenceError,
 } from '../src/doubao-stream.ts'
 
@@ -184,6 +186,43 @@ describe('readFrames', () => {
     stream.close()
     await run
     expect(collected).toEqual(['SSE_ACK'])
+  })
+
+  it('throws StreamParseOverflowError when an incomplete line exceeds the cap', async () => {
+    // One `data: ` line with no newline: the parser must bail instead of
+    // buffering forever — onChunk renews the idle watchdog on every raw
+    // chunk, so without the cap a newline-less torrent would also keep the
+    // request alive while it eats memory (CodeRabbit review, 2026-12-28).
+    const stream = controlled()
+    const failure = await (async () => {
+      try {
+        stream.push(`data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+        for await (const _ of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+          // no complete frame ever arrives
+        }
+        return null
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(failure).toBeInstanceOf(StreamParseOverflowError)
+    expect((failure as StreamParseOverflowError).retryable).toBe(true)
+    stream.close()
+  })
+
+  it('still parses a legitimate multi-megabyte frame', async () => {
+    // A whole-message FULL_MSG_NOTIFY-style line, well under the cap.
+    const stream = controlled()
+    const collected: number[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+        collected.push(f.data.length)
+      }
+    })()
+    stream.push(`event: FULL_MSG_NOTIFY\ndata: ${'y'.repeat(2 * 1024 * 1024)}\n\n`)
+    stream.close()
+    await run
+    expect(collected).toEqual([2 * 1024 * 1024])
   })
 })
 

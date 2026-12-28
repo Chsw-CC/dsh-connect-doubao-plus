@@ -27,7 +27,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
 import { DOUBAO_DEFAULT_MODEL_ID, DOUBAO_IMAGE_MODEL_ID, SKILL_CARRIER_MODEL_ID } from './doubao-catalog.ts'
-import { readFrames, StreamSilenceError } from './doubao-stream.ts'
+import { readFrames, StreamParseOverflowError, StreamSilenceError } from './doubao-stream.ts'
 import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 import type {
@@ -503,7 +503,7 @@ export async function gatewayStreamChat(
       handleEvent(frame.data)
     }
   } catch (error) {
-    if (error instanceof StreamSilenceError) {
+    if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
       throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
     }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error

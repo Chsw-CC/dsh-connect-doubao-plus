@@ -37,6 +37,7 @@ import {
   readFrames,
   settleStream,
   StreamSilenceError,
+  StreamParseOverflowError,
   type StreamFrame,
 } from './doubao-stream.ts'
 import {
@@ -3447,7 +3448,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // its `kind`. Translate at the boundary instead of teaching the transport
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
-    if (error instanceof StreamSilenceError) {
+    if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
       throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
     }
     throw error

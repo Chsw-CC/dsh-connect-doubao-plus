@@ -40,6 +40,16 @@ interface PendingFrame {
 class FrameParser {
   private frame: PendingFrame | undefined
   private lineParts: string[] = []
+  private linePartsBytes = 0
+  private frameDataBytes = 0
+
+  private addLinePart(line: string): void {
+    this.linePartsBytes += Buffer.byteLength(line)
+    this.lineParts.push(line)
+    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES) {
+      throw new StreamParseOverflowError('line', this.linePartsBytes)
+    }
+  }
 
   push(chunk: string): { frames: StreamFrame[]; consumed: number } {
     const frames: StreamFrame[] = []
@@ -50,9 +60,10 @@ class FrameParser {
       let line = chunk.slice(start, newline)
       start = newline + 1
       if (this.lineParts.length > 0) {
-        this.lineParts.push(line)
+        this.addLinePart(line)
         line = this.lineParts.join('')
         this.lineParts = []
+        this.linePartsBytes = 0
       }
       if (line.endsWith('\r')) line = line.slice(0, -1)
 
@@ -60,6 +71,7 @@ class FrameParser {
         consumed = start
         const frame = this.frame
         this.frame = undefined
+        this.frameDataBytes = 0
         if (frame !== undefined && (frame.data.length > 0 || frame.event !== undefined)) {
           frames.push({
             ...(frame.id !== undefined ? { id: frame.id } : {}),
@@ -79,10 +91,16 @@ class FrameParser {
       this.frame ??= { data: [] }
       if (field === 'event') this.frame.event = value
       else if (field === 'id') this.frame.id = value
-      else this.frame.data.push(value)
+      else {
+        this.frameDataBytes += Buffer.byteLength(value)
+        if (this.frameDataBytes > MAX_STREAM_PARSE_BYTES) {
+          throw new StreamParseOverflowError('frame', this.frameDataBytes)
+        }
+        this.frame.data.push(value)
+      }
     }
 
-    if (start < chunk.length) this.lineParts.push(chunk.slice(start))
+    if (start < chunk.length) this.addLinePart(chunk.slice(start))
     return { frames, consumed }
   }
 }
@@ -105,6 +123,32 @@ export class StreamSilenceError extends Error {
   constructor(budgetMs: number) {
     super(`豆包 ${String(Math.round(budgetMs / 1000))} 秒没有回传任何数据，已中止这一轮（网络中断或上游卡住）。`)
     this.name = 'StreamSilenceError'
+    this.retryable = true
+  }
+}
+
+/**
+ * Cap for the parser's pending buffers: one incomplete line, or one
+ * incomplete frame's accumulated data lines. A peer that keeps sending bytes
+ * without a newline must not grow the buffer without bound — `onChunk`
+ * renews the idle watchdog on every raw chunk, so without this cap a
+ * newline-less torrent would also keep the request alive while it eats
+ * memory (CodeRabbit review, 2026-12-28). Legitimate frames — including
+ * whole-message `FULL_MSG_NOTIFY` lines on long turns — stay far below this.
+ */
+export const MAX_STREAM_PARSE_BYTES = 16 * 1024 * 1024
+
+/**
+ * Raised when a pending line or frame grows past {@link MAX_STREAM_PARSE_BYTES}.
+ * readFrames' existing `finally` cancels the reader on the way out.
+ */
+export class StreamParseOverflowError extends Error {
+  readonly retryable: boolean
+  constructor(what: 'line' | 'frame', bytes: number) {
+    super(
+      `豆包 SSE 解析缓冲超限（未完成${what === 'line' ? '行' : '帧'}累计 ${bytes} 字节，上限 ${MAX_STREAM_PARSE_BYTES}），已中止这一轮。`,
+    )
+    this.name = 'StreamParseOverflowError'
     this.retryable = true
   }
 }
