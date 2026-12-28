@@ -442,21 +442,29 @@ export function apply(ctx: DoubaoPluginContext, config: ReturnType<typeof Config
     // The checklist decides which entries exist in DSH's model picker. Routing
     // is a separate axis: the picked entry travels as `model_item_key`, and
     // `input_skill` (生图) is a third axis on top of that.
-    try {
-      discoveryRelease = ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
-        if (request.provider !== undefined && request.provider !== DOUBAO_PROVIDER) return []
-        const catalog = await refreshDiscovery()
-        return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
-          id: model.id,
-          name: model.name,
-          contextWindow: DOUBAO_CONTEXT_WINDOW,
-          maxTokens: DOUBAO_MAX_TOKENS,
-          inputModalities: supportsImageInput(model.id) ? ['text' as const, 'image' as const] : ['text' as const],
-        }))
-      })
-    } catch (error: unknown) {
-      // Discovery is optional: the provider still streams without it.
-      ctx.logger.error('dsh-connect-doubao-plus: model discovery registration failed', error)
+    // CodeRabbit round 25: only publish the model catalog when the adapter
+    // registration actually landed (adapterRelease set). If provider
+    // registration failed and was rolled back, listing Doubao models in the
+    // picker would offer models with no adapter behind them — the user picks
+    // one and gets an opaque provider error. Settings, routes and check-in
+    // still run regardless.
+    if (adapterRelease !== undefined) {
+      try {
+        discoveryRelease = ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
+          if (request.provider !== undefined && request.provider !== DOUBAO_PROVIDER) return []
+          const catalog = await refreshDiscovery()
+          return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
+            id: model.id,
+            name: model.name,
+            contextWindow: DOUBAO_CONTEXT_WINDOW,
+            maxTokens: DOUBAO_MAX_TOKENS,
+            inputModalities: supportsImageInput(model.id) ? ['text' as const, 'image' as const] : ['text' as const],
+          }))
+        })
+      } catch (error: unknown) {
+        // Discovery is optional: the provider still streams without it.
+        ctx.logger.error('dsh-connect-doubao-plus: model discovery registration failed', error)
+      }
     }
 
     /**

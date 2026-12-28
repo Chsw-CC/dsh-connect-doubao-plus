@@ -321,6 +321,11 @@ describe('pool failover', () => {
     for (let i = 0; i < 100 && stops.length === 0; i += 1) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
+    // CodeRabbit round 25: the loop exits on the FIRST stop record, so a
+    // regression that sends break_stream_msg twice would still pass if the
+    // second request lands late. Give it a brief stability window before
+    // asserting "exactly once".
+    await new Promise(resolve => setTimeout(resolve, 150))
     expect(stops).toHaveLength(1)
     expect(stops[0]?.cookie).toContain('a-session')
     expect(stops[0]?.body.uplink_body.break_stream_msg_uplink_body).toMatchObject({

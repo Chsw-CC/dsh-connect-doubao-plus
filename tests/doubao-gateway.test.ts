@@ -24,6 +24,7 @@ import {
   chat,
   classifyDoubaoFailure,
   ensureProject,
+  isInvalidParamFailure,
   isRetryableFailure,
   isRiskChallengeFailure,
   probeAccount,
@@ -274,6 +275,14 @@ beforeAll(async () => {
           // error event. handleEvent turns any error event into a 502 envelope;
           // dispatch must NOT resend something moderation already refused.
           sse(res, [{ error: { message: 'blocked by moderation', code: 'content_blocked' } }])
+          return
+        }
+        if (prompt.includes('GW_NUMERIC_PARAM_FAIL')) {
+          // CodeRabbit round 25: a NUMERIC business code (710020202 invalid
+          // param) in an SSE error frame. The producer (_SseWriter.error) sends
+          // `error.code or error.kind`, which can be numeric; gatewayFailure
+          // must classify it as terminal so the dispatch does NOT resend.
+          sse(res, [{ error: { message: 'invalid param', code: 710020202 } }])
           return
         }
         if (prompt === 'GW_RETRY_AFTER now') {
@@ -714,6 +723,33 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(isRetryableFailure(failure)).toBe(false)
     expect(retries).toBe(0)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_CONTENT_BLOCKED now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a numeric invalid-param business rejection', async () => {
+    // CodeRabbit round 25: the SSE error frame carries the NUMERIC business code
+    // 710020202. The producer (_SseWriter.error) sends `error.code or error.kind`,
+    // which can be numeric; without numeric-code classification it would flatten
+    // into a generic retryable 502 upstream error and the dispatch would resend a
+    // terminal parameter rejection.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_NUMERIC_PARAM_FAIL now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.code).toBe(710020202)
+    expect(isInvalidParamFailure(failure)).toBe(true)
+    // The dispatch gate (isTransientGatewayFailure) excludes an invalid-param
+    // rejection even though its synthetic 502 would otherwise look retryable,
+    // so the terminal rejection is sent exactly once.
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_NUMERIC_PARAM_FAIL now')
     expect(attempts).toHaveLength(1)
   })
 

@@ -727,6 +727,15 @@ export async function acpStreamChat(
           images: [],
         }
       } finally {
+        // CodeRabbit round 25: remove THIS round's output listeners FIRST, so
+        // trailing updates arriving during the cancel/drain below cannot
+        // re-enter the output callbacks or flip the failed round's delivery
+        // state — a late chunk would set clientSawOutput and turn the timeout
+        // into a non-retryable truncated error, blocking the recovery the drain
+        // is meant to enable. The session lock is still held (withLock wraps
+        // the whole finally), so the drain still serialises against a retry.
+        offUpdate()
+        offActivity()
         // On any exit that is not a clean completion, cancel the CLI's running
         // turn (the RPC timeout alone only rejects our Promise; the CLI would
         // keep generating / running tools). Keep the session mapping so the
@@ -739,8 +748,6 @@ export async function acpStreamChat(
           // filters by sessionId only) cannot pick them up into the new round.
           await drainSessionUpdates(client, sid)
         }
-        offUpdate()
-        offActivity()
         staged.cleanup()
         if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
         if (options.signal !== undefined) {

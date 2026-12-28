@@ -41,6 +41,16 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 `true`，改为返回 `visibleContentSent`——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 `emitContent()` 丢弃时均为 `false`，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
   - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 `trackDelivery` 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 `truncated`: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
 
+- **CodeRabbit CLI 第 25 轮修复（10 项中 8 项修复；2 项需跨栈/客户端设计，暂缓）**：
+  - **[major] ACP `stop()` 先终止进程再关闭 stdin**：原顺序先 `stdin.close()` 再 `kill()`——写线程阻塞在 `stdin.write()` 时持有管道写锁，缓冲管道 close() 会刷新并等待该锁（CPython `_io/textio`），调用线程随之再次阻塞，永远到不了 `kill()` 与 `_request_gate` 的 finally，发送超时仍不能结束请求。现先 `kill()`（进程死亡关闭管道读端，阻塞写随即抛错退出），再 `close()`。
+  - **[major] ACP 排空前先移除本轮输出监听器**：原 finally 先取消+排空、后 `offUpdate()`——排空期间 `AcpClient.dispatch` 仍调用全部监听器，迟到旧轮文本会进入本轮输出回调并把 `clientSawOutput` 置真，使超时被标为 truncated、阻断本应允许的恢复。现先 `offUpdate()/offActivity()` 再取消+排空（会话锁仍由 withLock 持有至排空结束），排空只丢弃尾随更新、不改变失败回合的交付状态。
+  - **[major] 网关数字业务码在解析边界分类**：生产者 `_SseWriter.error` 以 `error.code or error.kind` 填充 `code`，可能是数字业务码（如 710020202）；`gatewayFailure` 原只识别字符串 code，数字码被扁平为可重试的通用 502 upstream，分派层重发本应终止的请求。现保留并分类已知终止数字码（710020202 参数拒绝、710022004 限流、710012001 会话失效、712017004 项目约束、710010702 任务运行时），由 `classifyDoubaoFailure` 的码规则或 `isInvalidParamFailure` 判定终止。新增数字码 SSE 错误帧不重发测试。
+  - **[minor] 模型发现仅在适配器注册成功后发布**：provider 注册失败回滚后（`adapterRelease === undefined`），外层 catch 仅记录日志、初始化继续，后续 `registerModelDiscovery` 仍无条件执行——宿主模型选择器会列出没有适配器背后的豆包模型，用户选中后得到不透明 provider 错误。现以 `adapterRelease !== undefined` 门控；设置页、路由、签到不受影响。
+  - **[trivial] 静态依赖断言覆盖更多导入形式**：round 23 的正则漏掉 `import Foo, { bar }`（默认+命名）、`export * from`、副作用导入 `import '@peer/...'`。现绑定形式补全默认+命名与无 `as` 命名空间，并单独匹配副作用导入。
+  - **[trivial] 生图测试断言救援通道未触及**：原只断言 fetch 一次、retries 零——若回归把超时的生图轮次路由进页面救援，`relay.chat` 会被调用（图片生成两次）而两项断言仍通过。现补 `expect(relay.chat).not.toHaveBeenCalled()`。
+  - **[trivial] 账号故障转移「恰好一次」断言加稳定等待**：等待循环在第一条 stop 记录即退出，晚到的第二次 `break_stream_msg` 不会被计入。现断言前加 150ms 稳定窗口。
+  - **[minor] 「不重试」测试断言请求恰好一次**：四处直连溢出/部分回答测试只断言 truncated/isRetryableFailure，重试回归会在第二次尝试产生相同错误而仍通过（客户端却收到重复增量）。`stubFetch` 现返回 mock，四处补 `toHaveBeenCalledTimes(1)`。
+  - **[暂缓·需设计] ACP 取消完成信号 / 网关 ACP 工具副作用传播**：两项 major 分别要求「等待旧回合取消完成信号再重试」（ACP v1 的 cancel 是通知、超时后响应被丢弃，无干净完成信号；会话隔离会丢失上下文连续性）与「网关把工具执行状态传播给插件以避免重发」（需 Python 网关 + TS 跨栈改动）。两者均需更大的设计变更，本轮先行提交其余 8 项，这两项留待专门处理。
 - **CodeRabbit CLI 第 24 轮修复（8 项：6 修复 + 2 实证排除）**：
   - **[major] ACP 发送超时终止共享进程，杜绝滞留写线程复活旧请求**：第 23 轮的有界发送超时后仅删除 `pending` 并抛错，被弃写线程仍在守护线程中——CLI 恢复读取后旧请求会被送达并执行工具（响应因无 pending 被丢弃，但副作用已发生），且本地 prompt 工作线程已退出、清理不会进入会话中止分支。现发送超时即调用 `stop()` 终止共享 CLI（stdin 关闭 + kill，滞留写线程随之 EPIPE 退出），下一次 `prepare()` 重启全新进程、陈旧持久化会话回退为新会话；同一 CLI 上所有会话都卡在僵死进程上，故非误伤。错误状态 502（非 504），ACP 分派重试亦不会重发该轮。新增「停读限时失败并终止进程」断言。
   - **[minor] 超时环境值拒绝非有限与超上限值**：`DOUBAO_ACP_GATE_TIMEOUT_SECONDS=inf`/`1e100` 能通过朴素正数检查，但 `Lock.acquire(timeout=...)` 超过 `threading.TIMEOUT_MAX` 会抛 `OverflowError` 而非回退默认。现 `_env_seconds` 同时要求 `math.isfinite` 且 `<= threading.TIMEOUT_MAX`，越界回退默认值。新增边界测试。

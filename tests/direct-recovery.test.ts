@@ -164,5 +164,10 @@ describe('image generation retry safety', () => {
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(retries).toBe(0)
+    // CodeRabbit round 25: image generation is non-idempotent. A regression
+    // that routed the timed-out image turn into the page rescue would call
+    // relay.chat (generating the image a second time) while fetch stayed at one
+    // call and retries at zero — so assert the rescue channel was untouched.
+    expect(relay.chat).not.toHaveBeenCalled()
   })
 })

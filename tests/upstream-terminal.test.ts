@@ -63,8 +63,13 @@ function sseResponse(chunks: string[]): Response {
 const ACK = frame('SSE_ACK', { ack_client_meta: { conversation_id: 'conv-1' } })
 const END = frame('SSE_REPLY_END', {})
 
-function stubFetch(make: () => Response | Promise<Response>): void {
-  vi.stubGlobal('fetch', vi.fn(make))
+function stubFetch(make: () => Response | Promise<Response>) {
+  const mock = vi.fn(make)
+  vi.stubGlobal('fetch', mock)
+  // Returned so a "must not retry" test can assert the request went out exactly
+  // once (CodeRabbit round 25): without the count, a retry regression would
+  // produce the same final error on attempt two and still pass.
+  return mock
 }
 
 beforeEach(() => {
@@ -148,7 +153,7 @@ describe('terminal verdict', () => {
     // makes an overflow a TRUNCATED answer. `transport: true` would let
     // isRetryableFailure auto-retry a turn the client has already seen half
     // of, opening a new thread and duplicating the visible half-answer.
-    stubFetch(() => sseResponse([
+    const fetchMock = stubFetch(() => sseResponse([
       ACK,
       frame('STREAM_CHUNK', textBlock('partial ')),
       `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
@@ -158,6 +163,10 @@ describe('terminal verdict', () => {
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
+    // CodeRabbit round 25: prove the turn was NOT resent — a retry regression
+    // would resend and duplicate the visible half-answer even though the final
+    // error still classifies as truncated/non-retryable.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('treats prose flushed by SSE_ACK as delivered when the stream then goes silent', async () => {
@@ -203,7 +212,7 @@ describe('terminal verdict', () => {
   it('counts streamed reasoning as a partial answer for overflow', async () => {
     // Reasoning-only turns are still partial answers: the user watched the
     // thinking panel fill up, so an overflow must not auto-retry either.
-    stubFetch(() => sseResponse([
+    const fetchMock = stubFetch(() => sseResponse([
       ACK,
       frame('STREAM_CHUNK', textBlock('', { blockType: 10040, blockId: 'think-1' })),
       frame('STREAM_CHUNK', textBlock('推理中', { blockId: 'think-2', parentId: 'think-1' })),
@@ -214,6 +223,9 @@ describe('terminal verdict', () => {
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
+    // CodeRabbit round 25: the reasoning was visible, so a resend would repeat
+    // it — assert the request went out exactly once.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('keeps a parse overflow before any acknowledgement a retryable transport failure', async () => {
@@ -232,12 +244,14 @@ describe('terminal verdict', () => {
     // billed server-side), so a later overflow is not a safe-to-resend
     // transport failure even though nothing reached the client — the transport
     // flag (and thus x-should-retry) must stay off.
-    stubFetch(() => sseResponse([ACK, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
+    const fetchMock = stubFetch(() => sseResponse([ACK, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
     const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(false)
     expect(isRetryableFailure(failure)).toBe(false)
+    // CodeRabbit round 25: the acknowledged task must not be resent.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('converts a pre-ack connection reset into a retryable transport failure', async () => {
@@ -285,7 +299,7 @@ describe('terminal verdict', () => {
     // Garbage between the answer and SSE_REPLY_END: readFrames raises the
     // stashed overflow on the next pull, the end frame is never reached, and
     // the partial answer is reported as truncated (no auto-retry).
-    stubFetch(() => sseResponse([
+    const fetchMock = stubFetch(() => sseResponse([
       ACK,
       frame('STREAM_CHUNK', textBlock('一半')),
       `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`,
@@ -296,6 +310,9 @@ describe('terminal verdict', () => {
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
+    // CodeRabbit round 25: the half-answer was visible, so a resend would
+    // duplicate it — assert the request went out exactly once.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('surfaces the task-runtime failure instead of a generic network error on overflow', async () => {

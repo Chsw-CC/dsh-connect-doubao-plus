@@ -73,11 +73,13 @@ describe('doctor stays runnable outside the host', () => {
     const peerFree = ['cli-doctor.ts', 'doubao-store.ts', 'doubao-status.ts', 'cli-probe.ts', 'doubao-config-values.ts']
     for (const file of peerFree) {
       const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
-      // CodeRabbit round 23: the binding list may span multiple lines
-      // (`import {\n  Schema,\n} from '...'`), so the match must not stop at
-      // the first newline. The binding forms are explicit: braced (newlines
-      // allowed inside, no nested braces), namespace, or a default identifier.
-      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|\*\s+as\s+[\w$]+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      // CodeRabbit round 23 + 25: cover EVERY static peer-import form — named /
+      // default / default+named / namespace bindings (possibly multi-line) and
+      // `export * from` — so a regression to any of them fails the test.
+      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|[\w$]+\s*,\s*\{[^{}]*\}|\*\s+as\s+[\w$]+|\*\s+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      // Side-effect-only `import '@peer/...'` (no binding, no `from`) — also a
+      // load-time ERR_MODULE_NOT_FOUND for the standalone doctor.
+      expect(source, file).not.toMatch(/^\s*import\s+['"]@(?:deepseek-ai|earendil-works)\//m)
       expect(source, file).not.toMatch(/from\s+['"]\.\/doubao-config\.ts['"]/)
     }
     const valuesSource = readFileSync(new URL('../src/doubao-config-values.ts', import.meta.url), 'utf8')

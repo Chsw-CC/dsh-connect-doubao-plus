@@ -261,6 +261,7 @@ function gatewayFailure(
   retryAfterSeconds?: number,
 ): DoubaoUpstreamError {
   let code = ''
+  let numericCode: number | undefined
   let kind = ''
   let message = ''
   try {
@@ -268,6 +269,11 @@ function gatewayFailure(
     if (parsed.error !== undefined) {
       if (typeof parsed.error.message === 'string') message = parsed.error.message
       if (typeof parsed.error.code === 'string') code = parsed.error.code
+      // CodeRabbit round 25: the producer (_SseWriter.error) fills `code` with
+      // `error.code or error.kind`, which can be a NUMERIC Doubao business code
+      // (e.g. 710020202) rather than a string kind. Preserve it so a terminal
+      // business rejection wrapped in an SSE error frame is not flattened.
+      if (typeof parsed.error.code === 'number') numericCode = parsed.error.code
       if (typeof parsed.error.upstream?.kind === 'string') kind = parsed.error.upstream.kind
     }
   } catch {
@@ -277,6 +283,23 @@ function gatewayFailure(
   const retry = retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
     ? { retryAfterMs: retryAfterSeconds * 1000 }
     : {}
+  // CodeRabbit round 25: classify the known terminal NUMERIC business codes so
+  // a business rejection carried in an SSE error frame (synthetic 502) is not
+  // flattened into a generic retryable upstream 5xx and resent by the dispatch
+  // layer. Setting only the code lets classifyDoubaoFailure derive the terminal
+  // kind from its code rules; 710020202 (invalid param) has no kind rule of its
+  // own and is caught by isInvalidParamFailure in the dispatch gate.
+  switch (numericCode) {
+    case 710020202:
+      return new ErrorCtor(message, 710020202, false, { httpStatus: status, kind: 'upstream' })
+    case 710022004:
+    case 710012001:
+    case 712017004:
+    case 710010702:
+      return new ErrorCtor(message, numericCode, false, { httpStatus: status })
+    default:
+      break
+  }
   switch (code) {
     case 'upstream_verify_required':
       return new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited', ...retry })

@@ -648,12 +648,19 @@ class AcpClient:
             except Exception:
                 pass
         if child is not None:
+            # CodeRabbit round 25: kill BEFORE closing stdin. A writer thread
+            # blocked in stdin.write() holds the pipe's write lock, and
+            # close() on a buffered pipe flushes and waits for that lock
+            # (CPython _io/textio) — closing first would block THIS caller too,
+            # re-creating the very hang stop() exists to break. Killing the
+            # process closes the pipe's read end, the blocked write raises, and
+            # the subsequent close() is then safe.
             try:
-                child.stdin.close()
+                child.kill()
             except Exception:
                 pass
             try:
-                child.kill()
+                child.stdin.close()
             except Exception:
                 pass
 
