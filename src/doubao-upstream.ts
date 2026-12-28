@@ -2597,6 +2597,13 @@ export async function streamChat(
     // Track the callback-reported delivery as well as error.truncated: a
     // failure after confirmed delivery must never resend. Call onRetry before
     // the second attempt so the shim drops buffered text from the failed turn.
+    // Image generation is NOT idempotent: an activity-only onText never
+    // reports delivery, and a resend would regenerate the image and charge
+    // the account twice (CodeRabbit round 20). Keep its own circuit breaker
+    // in charge instead of dispatching a retry here.
+    // Respect a gateway Retry-After hint before the one resend, with a short
+    // upper bound: a longer hint fails fast instead of blocking the turn.
+    const GATEWAY_RETRY_MAX_WAIT_MS = 5_000
     const track = trackDelivery(options.callbacks)
     let gatewayAttempt = 0
     for (;;) {
@@ -2607,11 +2614,16 @@ export async function streamChat(
           DoubaoUpstreamError,
         )
       } catch (error) {
-        if (gatewayAttempt === 0
+        if (!isImageGen
+          && gatewayAttempt === 0
+          && options.signal?.aborted !== true
           && !track.delivered()
           && error instanceof DoubaoUpstreamError
           && !error.truncated
           && isTransientGatewayFailure(error)) {
+          const waitMs = error.retryAfterMs
+          if (waitMs !== undefined && waitMs > GATEWAY_RETRY_MAX_WAIT_MS) throw error
+          if (waitMs !== undefined && waitMs > 0) await delay(waitMs, options.signal)
           gatewayAttempt += 1
           track.reset()
           options.callbacks?.onRetry?.()
@@ -3668,6 +3680,9 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       if (partial) {
         throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
       }
+      // A task-runtime failure already identified in a notify frame must not
+      // be masked by a later silent stall either (CodeRabbit round 20).
+      if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
       throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
     }
     throw error

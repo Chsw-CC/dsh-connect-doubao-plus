@@ -269,6 +269,35 @@ beforeAll(async () => {
           sse(res, [{ error: { message: 'blocked by moderation', code: 'content_blocked' } }])
           return
         }
+        if (prompt === 'GW_RETRY_AFTER now') {
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now').length
+          if (attempts <= 1) {
+            sendJson(res, 503, {
+              error: { message: 'busy', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+            }, { 'retry-after': '0.12' })
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_RETRY_AFTER_TOO_LONG now') {
+          sendJson(res, 503, {
+            error: { message: 'busy long', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          }, { 'retry-after': '10' })
+          return
+        }
+        if (prompt === 'GW_RETRY_ABORT now') {
+          sendJson(res, 503, {
+            error: { message: 'busy abort', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          }, { 'retry-after': '5' })
+          return
+        }
+        if (prompt === 'IMAGE_GEN_TRANSIENT_FAIL now') {
+          sendJson(res, 503, {
+            error: { message: 'image timeout', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          })
+          return
+        }
         if (prompt.includes('IMAGE_GEN')) {
           sse(res, [
             { id: 'c', object: 'chat.completion.chunk', created: 1, model: 'gw', choices: [], doubao_images: ['https://img.test/a.png'] },
@@ -584,6 +613,59 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(silentFirstFallbackFired).toBe(false)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now')
     expect(attempts).toHaveLength(2)
+  })
+
+  it('waits for a short retryAfterMs before the single gateway resend', async () => {
+    // CodeRabbit round 20: gateway transient failures carry Retry-After as
+    // retryAfterMs; the dispatch retry must respect the hint.
+    const started = Date.now()
+    let retries = 0
+    const result = await streamChat('GW_RETRY_AFTER now', {
+      callbacks: { onRetry: () => { retries += 1 } },
+    })
+    expect(result.text).toBe('Recovered')
+    expect(Date.now() - started).toBeGreaterThanOrEqual(90)
+    expect(retries).toBe(1)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now')).toHaveLength(2)
+  })
+
+  it('does not resend when retryAfterMs exceeds the bounded wait', async () => {
+    // CodeRabbit round 20: a long Retry-After must fail fast instead of
+    // blocking the turn (or ignoring the hint and retrying immediately).
+    let retries = 0
+    const caught = await streamChat('GW_RETRY_AFTER_TOO_LONG now', {
+      callbacks: { onRetry: () => { retries += 1 } },
+    }).catch((error: unknown) => error)
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.retryAfterMs).toBe(10000)
+    expect(retries).toBe(0)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER_TOO_LONG now')).toHaveLength(1)
+  })
+
+  it('aborts a gateway retry wait when the caller signal fires', async () => {
+    // CodeRabbit round 20: the retryAfterMs wait must observe options.signal.
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 25)
+    timer.unref()
+    const caught = await streamChat('GW_RETRY_ABORT now', {
+      signal: controller.signal,
+    }).catch((error: unknown) => error)
+    expect((caught as Error).name).toBe('AbortError')
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')).toHaveLength(1)
+  })
+
+  it('does not resend an image generation request after a transient gateway failure', async () => {
+    // CodeRabbit round 20: image generation is non-idempotent; a resend would
+    // regenerate the image and consume quota twice. The error remains
+    // retryable for the caller, but dispatch must not resend it.
+    const caught = await streamChat('IMAGE_GEN_TRANSIENT_FAIL now', {
+      skill: 'imageGen',
+    }).catch((error: unknown) => error)
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(isRetryableFailure(failure)).toBe(true)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'IMAGE_GEN_TRANSIENT_FAIL now')).toHaveLength(1)
   })
 
   it('does not resend a gateway content rejection carried in a 502 error envelope', async () => {

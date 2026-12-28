@@ -278,6 +278,33 @@ describe('terminal verdict', () => {
     expect(failure.truncated).toBe(false)
   })
 
+  it('surfaces the task-runtime failure instead of a generic network error on silence', async () => {
+    // CodeRabbit round 20: an identified agent_err_real_answer notify must
+    // survive a silent stall too, not only a parse overflow.
+    process.env.DSH_DOUBAO_IDLE_MS = '20'
+    const placeholder = frame('STREAM_MSG_NOTIFY', {
+      content: {
+        ext: { expose_reason: 'agent_err_real_answer' },
+        content_block: [textBlock('task placeholder')],
+      },
+    })
+    const encoder = new TextEncoder()
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ACK + placeholder))
+      },
+    })
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(stalled, {
+      status: 200, headers: { 'content-type': 'text/event-stream' },
+    }))))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.code).toBe(710010702) // CODE_TASK_RUNTIME_UNAVAILABLE
+    expect(failure.truncated).toBe(false)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
   it('converts a silence timeout to a retryable transport failure, not an account cooldown', async () => {
     // CodeRabbit PR #33 (major): the old conversion passed `retryable` into
     // the `rateLimited` slot — a plain timeout cooled the account as a risk

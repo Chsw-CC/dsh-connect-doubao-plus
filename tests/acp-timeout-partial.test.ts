@@ -68,7 +68,7 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     ).catch((caught: unknown) => caught)
     expect(thinking.join('').trim()).not.toBe('')
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
-    const failure = error as DoubaoUpstreamError
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
   })
@@ -87,7 +87,7 @@ describe('acpStreamChat timeout partial-answer contract', () => {
       DoubaoUpstreamError,
     ).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
-    const failure = error as DoubaoUpstreamError
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
     expect(failure.truncated).toBe(false)
     expect(isRetryableFailure(failure)).toBe(true)
   })
@@ -105,7 +105,7 @@ describe('acpStreamChat timeout partial-answer contract', () => {
       DoubaoUpstreamError,
     ).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
-    const failure = error as DoubaoUpstreamError
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
   })
@@ -121,7 +121,7 @@ describe('acpStreamChat timeout partial-answer contract', () => {
       DoubaoUpstreamError,
     ).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
-    const failure = error as DoubaoUpstreamError
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
     expect(failure.truncated).toBe(false)
     expect(failure.rateLimited).toBe(false)
     expect(classifyDoubaoFailure(failure)).not.toBe('rate_limited')

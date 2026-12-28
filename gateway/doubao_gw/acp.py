@@ -179,9 +179,19 @@ class AcpClient:
         method = msg.get("method")
         rid = msg.get("id")
         if method and rid is not None:
-            self._activity((msg.get("params") or {}).get("sessionId"))
+            params = msg.get("params") or {}
+            sid = params.get("sessionId")
+            if isinstance(sid, str) and sid in self._aborted_sessions:
+                # A detached session's server->client requests (permission,
+                # fs read/write) must not execute either. Notifications are
+                # dropped below; requests get an explicit cancellation error
+                # instead of reaching _serve_request (CodeRabbit round 20).
+                self._send({"jsonrpc": "2.0", "id": rid,
+                            "error": {"code": -32000, "message": "session aborted"}})
+                return
+            self._activity(sid)
             try:
-                result = self._serve_request(method, msg.get("params") or {})
+                result = self._serve_request(method, params)
             except Exception as exc:
                 self._send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(exc)}})
                 return

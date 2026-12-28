@@ -209,6 +209,10 @@ class AcpChatSession:
         self.client = client
         self.logger = logger or (lambda m: None)
         self.sessions = client.load_session_map()
+        # Guards every mutation of self.sessions together with its disk write:
+        # concurrent prepare/forget on different cwd|model keys hold separate
+        # per-key turn locks but share this dict and file (CodeRabbit round 20).
+        self._sessions_lock = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         # Session keys with a turn currently running on the shared CLI. One
@@ -238,17 +242,19 @@ class AcpChatSession:
             return self._locks[key]
 
     def _persist(self, key: str, sid: str):
-        """Persist the session mapping; raise on failure to avoid silent loss."""
-        self.sessions[key] = sid
-        try:
-            self.client.save_session_map(self.sessions)
-        except Exception as exc:
-            self.logger(f"[acp] session map persist FAILED: {exc}; in-memory only")
+        """Persist the session mapping; serialize mutation + file write."""
+        with self._sessions_lock:
+            self.sessions[key] = sid
+            try:
+                self.client.save_session_map(self.sessions)
+            except Exception as exc:
+                self.logger(f"[acp] session map persist FAILED: {exc}; in-memory only")
 
     def prepare(self, cwd: str, model_key: str, effort: int | None = None) -> str:
         self.client.ensure_started()
         key = self._key(cwd, model_key)
-        sid = self.sessions.get(key)
+        with self._sessions_lock:
+            sid = self.sessions.get(key)
         if isinstance(sid, str) and sid:
             try:
                 result = self.client.load_session(sid, cwd)
@@ -283,7 +289,9 @@ class AcpChatSession:
 
     def forget(self, cwd: str, model_key: str):
         key = self._key(cwd, model_key)
-        if key in self.sessions:
+        with self._sessions_lock:
+            if key not in self.sessions:
+                return
             self.sessions.pop(key, None)
             try:
                 self.client.save_session_map(self.sessions)

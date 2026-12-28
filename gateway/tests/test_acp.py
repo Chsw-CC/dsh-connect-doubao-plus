@@ -172,6 +172,56 @@ class TestAcpChatSession(unittest.TestCase):
         with self.assertRaises(AcpError):
             self.session.prepare("/tmp", "wk-1")
 
+    def test_concurrent_persist_and_forget_serialize_map_updates(self):
+        """CodeRabbit round 20: _persist and forget share one map lock."""
+        self.session.sessions = {"/a|m": "A"}
+        entered = threading.Event()
+        release = threading.Event()
+        gate = threading.Lock()
+        active = 0
+        overlap = False
+        snapshots: list[dict] = []
+
+        def save(mapping):
+            nonlocal active, overlap
+            with gate:
+                active += 1
+                if active > 1:
+                    overlap = True
+                first = len(snapshots) == 0
+                if first:
+                    entered.set()
+                snapshots.append(dict(mapping))
+            if first:
+                release.wait(3)
+            with gate:
+                active -= 1
+
+        self.client.save_session_map.side_effect = save
+        persist_thread = threading.Thread(target=self.session._persist, args=("/b|m", "B"))
+        persist_thread.start()
+        self.assertTrue(entered.wait(3))
+        forget_started = threading.Event()
+
+        def run_forget():
+            forget_started.set()
+            self.session.forget("/b", "m")
+
+        forget_thread = threading.Thread(target=run_forget)
+        forget_thread.start()
+        self.assertTrue(forget_started.wait(3))
+        time.sleep(0.05)
+        # The forget must wait for the in-flight save instead of racing it.
+        self.assertTrue(forget_thread.is_alive())
+        release.set()
+        persist_thread.join(3)
+        forget_thread.join(3)
+        self.assertFalse(persist_thread.is_alive())
+        self.assertFalse(forget_thread.is_alive())
+        self.assertFalse(overlap)
+        self.assertEqual(self.session.sessions, {"/a|m": "A"})
+        self.assertEqual(snapshots[-1], {"/a|m": "A"})
+
 
 class TestStreamingParts(unittest.TestCase):
     def _make_manager(self, updates: list[dict], result: dict | None = None, error: Exception | None = None):
@@ -620,6 +670,34 @@ class TestAcpClientAbortSession(unittest.TestCase):
         client._dispatch({"jsonrpc": "2.0", "method": "session/update",
                           "params": {"sessionId": "sess-B", "update": {}}})
         self.assertEqual([p["sessionId"] for p in seen], ["sess-B"])
+
+    def test_aborted_session_server_requests_are_rejected(self):
+        """CodeRabbit round 20: permission / fs requests from an aborted
+        session must not reach _serve_request; other sessions continue."""
+        client = object.__new__(AcpClient)
+        client.lock = threading.RLock()
+        client._aborted_sessions = {"sess-A"}
+        client.open_sessions = {"sess-B"}
+        sent: list[dict] = []
+        client._send = sent.append
+        served: list[tuple] = []
+        client._serve_request = lambda method, params: (served.append((method, params)), {"ok": True})[1]
+        client._activity = lambda sid=None: None
+        for rid, method, params in [
+            (1, "session/request_permission", {"sessionId": "sess-A"}),
+            (2, "fs/write_text_file", {"sessionId": "sess-A", "path": "x", "content": "y"}),
+        ]:
+            client._dispatch({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        self.assertEqual(served, [])
+        self.assertEqual(len(sent), 2)
+        for message in sent:
+            self.assertIn("error", message)
+            self.assertEqual(message["error"]["code"], -32000)
+        client._dispatch({"jsonrpc": "2.0", "id": 3, "method": "session/request_permission",
+                          "params": {"sessionId": "sess-B"}})
+        self.assertEqual(served, [("session/request_permission", {"sessionId": "sess-B"})])
+        self.assertEqual(sent[-1]["id"], 3)
+        self.assertEqual(sent[-1]["result"], {"ok": True})
 
 
 def stream_sync(manager, preset, text, effort=5, updates=None):

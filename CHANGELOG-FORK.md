@@ -41,6 +41,14 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 `true`，改为返回 `visibleContentSent`——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 `emitContent()` 丢弃时均为 `false`，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
   - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 `trackDelivery` 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 `truncated`: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
 
+- **CodeRabbit CLI 第 20 轮修复（7 项：6 修复 + 1 已有覆盖验证）**：
+  - **[major] 网关会话映射持久化串行化**：`AcpChatSession._persist()` / `forget()` 此前只持有各自 per-key 锁，却共改 `self.sessions` 并写同一文件；不同 `cwd|model` 并发时旧快照可覆盖新会话映射。新增 `_sessions_lock` 覆盖映射读取/修改、序列化与文件替换；准备阶段读取映射同样在锁内。新增并发 persist/forget 不重叠与最终快照断言测试。
+  - **[major] 已中止会话的 server→client RPC 一并拦截**：`AcpClient._dispatch()` 此前仅对通知检查 `_aborted_sessions`，带 `id` 的 `session/request_permission` / `fs/write_text_file` 仍会进入 `_serve_request()` 并执行。现在在任何 method 请求分派前检查会话中止状态，已中止会话直接返回 JSON-RPC 错误 `-32000 session aborted`，其他会话正常处理；新增测试断言权限/写文件不执行且会话 B 仍可用。
+  - **[minor] 网关重试尊重 `retryAfterMs` 并有上限**：分派层重发前若错误带 `retryAfterMs`，用可被 `options.signal` 中断的 `delay` 等待；超过 5 秒上限直接抛错，不阻塞也不忽略提示。新增短等待重试、超长提示 fail-fast、abort 中断等待 3 项回归测试。
+  - **[minor] 静默超时保留已识别的任务运行时错误**：直连路径 `StreamSilenceError` 分支此前缺少 `taskAgentError` 检查，`agent_err_real_answer` 占位通知后静默会被误报为可重试 `transport/network`。现在与解析溢出分支一致，无交付且已识别任务错误时抛出 `CODE_TASK_RUNTIME_UNAVAILABLE`（710010702）；新增回归测试。
+  - **[major] 生图请求不再走网关闭环重发**：`streamChat` 网关分派层对 `isImageGen` 也会重试，而生图 `onText` 只是活动心跳、不返回交付标记，重发会重新生成图片并重复消耗额度。现在网关分派重试显式排除生图请求，保留生图自身的熔断逻辑；新增一次性 503 上游超时仅发一次请求的回归测试。
+  - **[major→已有覆盖验证] ACP 工具执行后未交付 504 不会重发**：第 17/19 轮已实现 `sawToolActivity` 截断语义与 `tests/acp-dispatch-retry.test.ts` 工具计数断言（prompt 一次、工具执行一次、`onRetry` 零次、不可重试），本轮复核无回归。
+  - **[major→类型用法修正] 测试文件动态导入类的类型断言**：`tests/acp-timeout-partial.test.ts` 4 处 `as DoubaoUpstreamError` 改为 `as InstanceType<typeof DoubaoUpstreamError>`；核实 `npm run typecheck` 当前仅包含 `src` 与 `src/client`（`tsconfig*.json` 的 include 不含 `tests`），因此此前 `npm run check` 未报错，但修正后若未来纳入测试类型检查也不会失败。
 - **CodeRabbit CLI 第 19 轮修复（5 项：4 修复 + 1 已有覆盖验证）**：
   - **[minor] 网关分派重试排除永久业务拒绝**：`isRetryableFailure` 先按业务分类，审核拒绝（网关 SSE error 曾被统一包成 502、`kindHint: content_blocked`）、账号冷却、验证要求、认证/额度等永久判定不再因 HTTP 5xx 被判可重试；网关分派层改用 `isTransientGatewayFailure`，只允许 network 类型传输失败/超时/协议错误及未分类的上游 5xx 重发一次。新增网关 `content_blocked` SSE 拒绝只发一次请求的回归测试。
   - **[major] 交付跟踪覆盖 `onTurnIds` 返回值**：`trackDelivery` 除 `onText`/`onThinking` 外也包装 `onTurnIds`，回调返回 `true`（例如 ACK 刷出暂存正文）即记为已交付，后续失败不会被分派层重发。核查 ACP 回调顺序：`accept()` 在首个 `onText` 之前调用 `onTurnIds`，且首个片段前不存在可被 ACK 刷出的缓冲正文，因此「先 onText(false) → 再 onTurnIds(true) → 504」在 ACP 当前路径不可达；加固后任何未来顺序同样安全。
