@@ -246,6 +246,27 @@ describe('readFrames', () => {
     expect((failure as StreamParseOverflowError).retryable).toBe(true)
     stream.close()
   })
+
+  it('parses a legitimate long line delivered one byte per chunk', async () => {
+    // ~70 KiB data line, one byte per chunk: far more fragments than the
+    // fragment cap, but the total is legitimate. Coalescing must keep the
+    // line alive instead of raising a network error (CodeRabbit round 9).
+    const stream = controlled()
+    const collected: number[] = []
+    const run = (async () => {
+      for await (const f of readFrames(stream.reader, { firstEventMs: 0, idleMs: 0 })) {
+        collected.push(f.data.length)
+      }
+    })()
+    const payload = 'z'.repeat(70 * 1024)
+    const bytes = new TextEncoder().encode(`data: ${payload}\n\n`)
+    for (let i = 0; i < bytes.length; i += 1) {
+      stream.push(String.fromCharCode(bytes[i]!))
+    }
+    stream.close()
+    await run
+    expect(collected).toEqual([payload.length])
+  })
 })
 
 describe('settleStream', () => {

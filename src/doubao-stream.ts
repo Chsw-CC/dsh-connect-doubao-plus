@@ -47,7 +47,16 @@ class FrameParser {
   private addLinePart(line: string): void {
     this.linePartsBytes += Buffer.byteLength(line)
     this.lineParts.push(line)
-    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES || this.lineParts.length > MAX_STREAM_FRAME_LINES) {
+    // Coalesce once the fragment count grows: fine-grained network chunking
+    // (e.g. one byte per chunk) must not reject a legitimate line whose
+    // TOTAL bytes are still under the cap — joining keeps the array bounded
+    // instead of throwing (CodeRabbit full-review round 9). The byte cap
+    // still bounds single-line size; the logical `data:`-line cap lives on
+    // the frame side (frameDataLines) and is unaffected by chunking.
+    if (this.lineParts.length > MAX_STREAM_FRAME_LINES) {
+      this.lineParts = [this.lineParts.join('')]
+    }
+    if (this.linePartsBytes > MAX_STREAM_PARSE_BYTES) {
       throw new StreamParseOverflowError('line', this.linePartsBytes, this.lineParts.length)
     }
   }
