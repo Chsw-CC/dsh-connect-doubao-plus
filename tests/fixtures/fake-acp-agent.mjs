@@ -37,6 +37,12 @@ const toolCountFile = process.env.FAKE_ACP_TOOL_COUNT_FILE
 // Hold-answer mode: emit a message chunk then wait (no tool activity), so a
 // non-stream caller fills local buffers without any client delivery or side effect.
 const holdAnswer = process.env.FAKE_ACP_HOLD_ANSWER === '1'
+// Late-update mode (CodeRabbit round 24): the FIRST prompt holds; on cancel the
+// agent emits one distinctive old-turn update a short delay later — mimicking a
+// real CLI that flushes the cancelled turn's final chunk after the cancel
+// notification. A later prompt completes normally, so a drain test can prove the
+// late update was discarded before the retry subscribed.
+const lateUpdate = process.env.FAKE_ACP_LATE_UPDATE === '1'
 // Safety timeout for a held answer (tests may shorten it).
 const holdMs = Number(process.env.FAKE_ACP_HOLD_MS ?? '10000') || 10000
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
@@ -91,6 +97,22 @@ rl.on('line', (line) => {
       for (const state of [...activePrompts.values()]) {
         if (sid !== undefined && state.sessionId !== sid) continue
         state.cancelled = true
+        if (lateUpdate && !state.responseSent) {
+          // CodeRabbit round 24: flush the cancelled turn's final update a short
+          // delay AFTER the cancel, so a drain under test has a late update to
+          // catch and a no-drain path would leak it into the next turn.
+          const lateState = state
+          setTimeout(() => {
+            if (lateState.responseSent) return
+            notify('session/update', {
+              sessionId: lateState.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE-LEAK ' } },
+            })
+            finishPrompt(lateState, 'cancelled')
+            lateState.waiter?.()
+          }, 60)
+          continue
+        }
         finishPrompt(state, 'cancelled')
         state.waiter?.()
       }
@@ -188,6 +210,13 @@ rl.on('line', (line) => {
           if (toolCountFile) appendFileSync(toolCountFile, '1\n')
           // Hold the answer until released. The safety timeout keeps a broken
           // test from hanging the suite forever.
+          if (state.cancelled || state.responseSent) return
+          await waitForRelease(state)
+          if (state.cancelled || state.responseSent) return
+        } else if (lateUpdate && promptCount === 1) {
+          // CodeRabbit round 24: hold the FIRST prompt silently until cancelled
+          // or released. The cancel handler emits the late LATE-LEAK update; a
+          // later prompt (promptCount > 1) completes normally below.
           if (state.cancelled || state.responseSent) return
           await waitForRelease(state)
           if (state.cancelled || state.responseSent) return

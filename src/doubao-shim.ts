@@ -1091,7 +1091,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   }
 
 /** Translate one Doubao failure into the OpenAI error envelope pi-ai expects. */
-  function writeFailure(res: ServerResponse, error: unknown): void {
+  function writeFailure(res: ServerResponse, error: unknown, clientRetryable?: boolean): void {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
     if (res.writableEnded || res.destroyed) return
@@ -1115,7 +1115,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // stream is not. Only genuinely transient failures may carry a retryable
     // code, otherwise a slider challenge would burn the whole retry budget
     // before failing, and an internal bug would look like a timeout.
-    const retryable = isRetryableFailure(error)
+    //
+    // `clientRetryable` lets a non-idempotent caller (image generation) suppress
+    // the hint even when the failure carries `transport`: the task may already
+    // be submitted and billed, and a client resubmit would regenerate it.
+    const retryable = clientRetryable ?? isRetryableFailure(error)
     const retryAfterMs = error instanceof DoubaoUpstreamError ? error.retryAfterMs : undefined
     if (!res.headersSent) res.setHeader('x-should-retry', retryable ? 'true' : 'false')
     writeOpenAIError(res, status, errorCodeFor(kind, retryable), message, { retryable, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) })
@@ -1376,7 +1380,12 @@ function createTurnStopper(): {
         const status = failure.kindHint === 'timeout' ? 504 : 502
         writeOpenAIError(res, status, failure.kindHint === 'timeout' ? 'timeout' : 'upstream_error', failure.message)
       } else if (failure instanceof DoubaoUpstreamError || failure instanceof DoubaoRequestTimeoutError) {
-        writeFailure(res, failure)
+        // CodeRabbit round 24: image generation is non-idempotent and the
+        // plugin runs no internal retry for image turns. An upstream timeout
+        // here may mean the task was already submitted and billed, so the
+        // client must not be told to resubmit (x-should-retry stays false) —
+        // even when the failure carries `transport` from the gateway path.
+        writeFailure(res, failure, false)
       } else {
         writeOpenAIError(res, 502, 'upstream_error', failure instanceof Error ? failure.message : String(failure))
       }

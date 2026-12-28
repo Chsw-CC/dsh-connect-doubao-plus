@@ -18,6 +18,7 @@ Line protocol (newline-delimited JSON):
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import threading
@@ -29,7 +30,13 @@ from .config import data_dir
 
 
 def _env_seconds(name: str, default: float) -> float:
-    """Read a positive-float timeout from the environment, falling back to `default`."""
+    """Read a positive-float timeout from the environment, falling back to `default`.
+
+    CodeRabbit round 24: reject values threading cannot use. `inf` / `1e100`
+    pass a naive positivity check but make `Lock.acquire(timeout=...)` raise
+    OverflowError (the hard bound is `threading.TIMEOUT_MAX`); non-finite or
+    over-bound values fall back to the default instead of crashing request().
+    """
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -37,7 +44,9 @@ def _env_seconds(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    if not math.isfinite(value) or value <= 0 or value > threading.TIMEOUT_MAX:
+        return default
+    return value
 
 
 # CodeRabbit round 23: a hung CLI (not reading stdin) fills the pipe and blocks
@@ -504,6 +513,18 @@ class AcpClient:
                     self.pending.pop(rid, None)
                 if timer is not None:
                     timer.cancel()
+                # CodeRabbit round 24: the write timed out because the CLI is
+                # not reading stdin — a process-level failure. The abandoned
+                # writer thread would still deliver this stale request when the
+                # CLI recovers, running its tools AFTER the caller saw a
+                # failure (deleting `pending` only drops the response). Terminate
+                # the shared CLI so the stale write dies with it; the next
+                # prepare() restarts a fresh process and a stale persisted
+                # session falls back to a new one. Every session on this CLI is
+                # equally stuck on the hung process, so this is not collateral
+                # damage. The error carries status 502 (not 504), so the ACP
+                # dispatch retry never resubmits the turn either.
+                self.stop()
                 raise AcpError("豆包 CLI 进程不可用", "acp_unavailable", 502)
         finally:
             if gated:

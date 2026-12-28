@@ -216,15 +216,55 @@ describe('terminal verdict', () => {
     expect(isRetryableFailure(failure)).toBe(false)
   })
 
-  it('keeps a parse overflow before any answer a retryable transport failure', async () => {
-    // Nothing was delivered: the socket never produced an answer, so the
-    // retryable transport recovery stands.
-    stubFetch(() => sseResponse([ACK, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
+  it('keeps a parse overflow before any acknowledgement a retryable transport failure', async () => {
+    // Nothing was delivered AND the task was never acknowledged (no SSE_ACK):
+    // the retryable transport recovery stands.
+    stubFetch(() => sseResponse([`data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
     const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
     expect(failure.truncated).toBe(false)
     expect(isRetryableFailure(failure)).toBe(true)
+  })
+
+  it('does not retry a parse overflow after the task was acknowledged', async () => {
+    // CodeRabbit round 24: SSE_ACK confirms the task (it may be running /
+    // billed server-side), so a later overflow is not a safe-to-resend
+    // transport failure even though nothing reached the client — the transport
+    // flag (and thus x-should-retry) must stay off.
+    stubFetch(() => sseResponse([ACK, `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`]))
+    const error = await streamChat('hi', { credentials }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(false)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('converts a pre-ack connection reset into a retryable transport failure', async () => {
+    // CodeRabbit round 24: a raw stream-read failure (connection reset before
+    // SSE_ACK) used to propagate unclassified, so `transientNetwork` — which
+    // only accepts DoubaoUpstreamError — never saw it and the direct path lost
+    // its auto-retry, while the gateway path converted the same failure. It is
+    // now classified as a retryable transport network error and retried once.
+    const fetchMock = vi.fn(() => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { controller.error(new Error('read ECONNRESET')) },
+      })
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let retries = 0
+    const error = await streamChat('hi', {
+      credentials,
+      callbacks: { onRetry: () => { retries += 1 } },
+    }).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(classifyDoubaoFailure(failure)).toBe('network')
+    expect(isRetryableFailure(failure)).toBe(true)
+    expect(failure.truncated).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(retries).toBe(1)
   })
 
   it('completes a turn whose end marker lands before same-chunk garbage', async () => {

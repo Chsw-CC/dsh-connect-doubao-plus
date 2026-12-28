@@ -52,6 +52,7 @@ import {
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
 import { gatewayProbe, gatewayStreamChat } from './doubao-gateway.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import { managedEgress, transportMode } from './doubao-transport.ts'
 import { acpStreamChat } from './doubao-acp-chat.ts'
 import {
@@ -3286,9 +3287,16 @@ export async function consumeStream(
    * Two budgets, both env-tunable, 0 disables the watchdog:
    *   FIRST_EVENT   nothing at all has arrived yet (thinking/prefill is silent)
    *   IDLE          frames arrived, then the stream went quiet
+   *
+   * CodeRabbit round 24: envDuration accepts any non-negative finite number,
+   * but Node clamps a timer delay above 2^31-1 to 1 ms — an out-of-range env
+   * value would make the direct stream time out almost immediately (and the
+   * network retry would fail the same way). Cap the two stream budgets here;
+   * envDuration stays uncapped because the risk-cooldown durations use it too.
    */
-  const firstEventMs = envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000)
-  const idleMs = envDuration('DSH_DOUBAO_IDLE_MS', 240_000)
+  const capBudget = (ms: number): number => Math.min(ms, MAX_TIMER_DELAY_MS)
+  const firstEventMs = capBudget(envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000))
+  const idleMs = capBudget(envDuration('DSH_DOUBAO_IDLE_MS', 240_000))
   const texts: string[] = []
   /** Text carried by STREAM_MSG_NOTIFY instead of by chunk deltas. */
   const notifyTexts: string[] = []
@@ -3300,6 +3308,13 @@ export async function consumeStream(
    */
   let deliveredText = false
   let deliveredReasoning = false
+  /**
+   * Set when SSE_ACK confirms the task (CodeRabbit round 24). An acknowledged
+   * task may already be billed, so a later timeout must NOT advertise
+   * retryability — a compliant client resubmitting would regenerate (and
+   * double-charge), especially for non-idempotent image generation.
+   */
+  let turnAcknowledged = false
   /** Generated images, in arrival order (may repeat a task while it streams). */
   const images: DoubaoImage[] = []
   /** Private reasoning (deep-think turns), kept out of the answer. */
@@ -3550,6 +3565,9 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // its question id.
       questionId = ack.query_list?.[0]?.question_id ?? questionId
       messageId = ack.query_list?.[0]?.question_id ?? messageId
+      // CodeRabbit round 24: the server confirmed the task — a later timeout is
+      // no longer a safe-to-resend transport failure.
+      turnAcknowledged = true
       if (callbacks?.onTurnIds?.({ conversationId, questionId }) === true) deliveredText = true
       return
     }
@@ -3704,7 +3722,14 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
         throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
       }
       if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
-      throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
+      // CodeRabbit round 24: an ACKNOWLEDGED task may already be billed, so a
+      // later timeout is not a safe-to-resend transport failure — drop the
+      // transport flag (isRetryableFailure then returns false, and the shim's
+      // x-should-retry stays false). Unacknowledged keeps the retryable
+      // transport recovery.
+      throw new DoubaoUpstreamError(error.message, undefined, false, turnAcknowledged
+        ? { kind: 'network' }
+        : { transport: true, kind: 'network' })
     }
     if (error instanceof StreamSilenceError) {
       // Same contract (CodeRabbit PR #33, major): a silence timeout is a
@@ -3719,9 +3744,31 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // A task-runtime failure already identified in a notify frame must not
       // be masked by a later silent stall either (CodeRabbit round 20).
       if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
-      throw new DoubaoUpstreamError(error.message, undefined, false, { transport: true, kind: 'network' })
+      // CodeRabbit round 24: acknowledged-task gating, same as the overflow
+      // branch above — a confirmed task's timeout is not retryable.
+      throw new DoubaoUpstreamError(error.message, undefined, false, turnAcknowledged
+        ? { kind: 'network' }
+        : { transport: true, kind: 'network' })
     }
-    throw error
+    // CodeRabbit round 24: a raw stream-read failure (connection reset before
+    // SSE_ACK, a terminated socket, …) used to propagate unclassified, so
+    // `transientNetwork` — which only accepts DoubaoUpstreamError — never saw
+    // it and the direct path lost its auto-retry, while the gateway path
+    // converts the same failure to a transport error. Classify it here under
+    // the same partial-answer / acknowledgement contracts as the two budgets
+    // above. Already-classified DoubaoUpstreamError and abort errors pass
+    // through untouched (streamChat's throwIfAborted owns custom-reason
+    // cancellations first).
+    if (error instanceof DoubaoUpstreamError) throw error
+    if ((error as { name?: string }).name === 'AbortError') throw error
+    const readMessage = (error as Error)?.message ?? String(error)
+    if (partial) {
+      throw new DoubaoUpstreamError(readMessage, undefined, false, { truncated: true })
+    }
+    if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
+    throw new DoubaoUpstreamError(readMessage, undefined, false, turnAcknowledged
+      ? { kind: 'network' }
+      : { transport: true, kind: 'network' })
   }
 
   const chunkText = texts.join('')

@@ -452,6 +452,35 @@ export function stageAcpImages(
 }
 
 /**
+ * CodeRabbit round 24: wait until a session's update stream goes quiet after a
+ * cancellation. ACP v1 lets the CLI emit the cancelled turn's FINAL updates
+ * after the `session/cancel` notification; the dispatch retry reuses the same
+ * session and subscribes a fresh listener, and that listener filters by
+ * sessionId only — so late old-turn updates arriving after the retry
+ * subscribes would leak into the new round's content/reasoning. Draining here,
+ * under the per-session lock, receives and discards those updates before the
+ * retry can subscribe. Bounded on both sides: a quiet window drains the late
+ * updates, a hard cap keeps a chatty CLI from stalling the turn.
+ */
+const ACP_CANCEL_DRAIN_QUIET_MS = 150
+const ACP_CANCEL_DRAIN_MAX_MS = 1_000
+async function drainSessionUpdates(client: AcpClient, sid: string): Promise<void> {
+  let lastUpdate = Date.now()
+  const off = client.onUpdate((params) => {
+    const paramsSession = params.sessionId
+    if (typeof paramsSession === 'string' && paramsSession === sid) lastUpdate = Date.now()
+  })
+  try {
+    const deadline = Date.now() + ACP_CANCEL_DRAIN_MAX_MS
+    while (Date.now() - lastUpdate < ACP_CANCEL_DRAIN_QUIET_MS && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  } finally {
+    off()
+  }
+}
+
+/**
  * One ACP chat turn, translated into the DoubaoChatResult / StreamCallbacks
  * contract the shim consumes. Mirrors `gatewayStreamChat`'s signature so the
  * shim can pick a transport per turn.
@@ -704,6 +733,11 @@ export async function acpStreamChat(
         // Doubao-side conversation survives interruption and can be resumed.
         if (!completed) {
           try { client.cancel(sid) } catch { /* best effort */ }
+          // CodeRabbit round 24: ACP v1 lets the CLI emit the cancelled turn's
+          // final updates after the cancel notification. Drain them HERE, under
+          // the lock, so a dispatch retry reusing this session (whose listener
+          // filters by sessionId only) cannot pick them up into the new round.
+          await drainSessionUpdates(client, sid)
         }
         offUpdate()
         offActivity()

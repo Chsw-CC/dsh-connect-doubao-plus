@@ -151,4 +151,39 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     expect(classifyDoubaoFailure(failure)).not.toBe('rate_limited')
     expect(isRetryableFailure(failure)).toBe(true)
   })
+
+  it('drains a cancelled turn\'s late updates before a retry reuses the session', async () => {
+    // CodeRabbit round 24: the fake agent flushes one distinctive old-turn
+    // update 60ms AFTER the cancel notification (a real CLI may do the same —
+    // ACP v1 allows updates between the cancel notification and its effect).
+    // The first turn times out; its finally cancels and DRAINS the session's
+    // update stream under the lock, so the retry — a second acpStreamChat on
+    // the same session, whose listener filters by sessionId only — cannot pick
+    // the late update into its content. SLOW mode spreads the retry's chunks
+    // out so the late update would reliably land inside its window if the drain
+    // were removed (then the answer would contain LATE-LEAK).
+    const client = makeClient({ FAKE_ACP_LATE_UPDATE: '1', FAKE_ACP_SLOW: '1' }, 'drain')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    // First turn: holds, times out at the pinned 500ms RPC budget.
+    const first = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session, conversationId: 'drain-conv' },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(first).toBeInstanceOf(DoubaoUpstreamError)
+    // Retry on the same session: must complete with ONLY the fresh answer.
+    const chunks: string[] = []
+    const result = await acpStreamChat(
+      'run it',
+      {
+        modelKey: '9', workDir: here, client, session, conversationId: 'drain-conv',
+        callbacks: { onText: (delta) => { chunks.push(delta); return true } },
+      },
+      DoubaoUpstreamError,
+    )
+    expect(result.text).toBe('Hello from the fake agent.')
+    expect(chunks.join('')).toBe('Hello from the fake agent.')
+    expect(chunks.join('')).not.toContain('LATE-LEAK')
+  })
 })

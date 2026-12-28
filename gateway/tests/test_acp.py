@@ -791,6 +791,10 @@ class TestAcpClientAbortSession(unittest.TestCase):
         stdin.flush.side_effect = lambda: None
         client.child = MagicMock()
         client.child.stdin = stdin
+        # CodeRabbit round 24: a send timeout terminates the hung CLI so the
+        # abandoned writer thread cannot deliver the stale request after the
+        # CLI recovers. Mock stop() and assert it ran.
+        client.stop = MagicMock()
         # Short send bound so the test does not wait the 15s default.
         with patch("doubao_gw.acp.ACP_SEND_TIMEOUT_SECONDS", 0.2):
             started = time.monotonic()
@@ -800,6 +804,7 @@ class TestAcpClientAbortSession(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "acp_unavailable")
         # Bounded: failed near the send bound, not the 30s RPC timeout.
         self.assertLess(elapsed, 5.0)
+        client.stop.assert_called_once()
         # The pending entry was cleaned up and the gate released.
         self.assertEqual(client.pending, {})
         block.set()  # let the abandoned writer thread finish
@@ -807,6 +812,21 @@ class TestAcpClientAbortSession(unittest.TestCase):
         client._request_gate.release()
         # abort_session() can now run and rejects nothing (no pending) cleanly.
         self.assertEqual(client.abort_session("sess-A"), 0)
+
+
+class TestEnvSecondsBounds(unittest.TestCase):
+    def test_rejects_non_finite_and_over_bound_values(self):
+        """CodeRabbit round 24: `inf` / `1e100` / nan / negative / garbage env
+        values fall back to the default instead of reaching Lock.acquire, which
+        raises OverflowError above threading.TIMEOUT_MAX."""
+        from doubao_gw.acp import _env_seconds
+        for raw in ("inf", "1e100", "nan", "-5", "abc", "", "0"):
+            with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": raw}):
+                self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 15.0, raw)
+        with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "7.5"}):
+            self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 7.5)
+        with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": str(threading.TIMEOUT_MAX * 2)}):
+            self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 15.0)
 
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
