@@ -17,6 +17,12 @@
  *                            'cancelled' and stop emitting.
  *
  * Set FAKE_ACP_SLOW=1 to delay message chunks (cancellation tests).
+ *
+ * Every prompt has its OWN state (cancelled flag, release waiter, response
+ * flag). A cancelled prompt never clears the next prompt's waiter and never
+ * emits updates after cancellation, even when the same process is reused for
+ * a subsequent turn (CodeRabbit round 19). `test/release` targets the newest
+ * waiting prompt, or the one named by `sessionId` / `promptId`.
  */
 import { createInterface } from 'node:readline'
 import { appendFileSync } from 'node:fs'
@@ -31,15 +37,39 @@ const toolCountFile = process.env.FAKE_ACP_TOOL_COUNT_FILE
 // Hold-answer mode: emit a message chunk then wait (no tool activity), so a
 // non-stream caller fills local buffers without any client delivery or side effect.
 const holdAnswer = process.env.FAKE_ACP_HOLD_ANSWER === '1'
-// Mid-turn delivery tests: in tool mode the fake agent holds the answer
-// until the client sends a `test/release` notification, so a test can prove
-// tool steps arrive BEFORE the answer instead of being buffered to the end.
-let releaseWaiter = null
+// Safety timeout for a held answer (tests may shorten it).
+const holdMs = Number(process.env.FAKE_ACP_HOLD_MS ?? '10000') || 10000
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
 const silentFirst = process.env.FAKE_ACP_SILENT_FIRST === '1'
 let promptCount = 0
-let cancelled = false
-let pendingPromptId = null
+/** JSON-RPC id -> per-prompt state. */
+const activePrompts = new Map()
+
+const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`)
+const notify = (method, params) => send({ jsonrpc: '2.0', method, params })
+
+function finishPrompt(state, stopReason) {
+  if (state.responseSent) return
+  state.responseSent = true
+  activePrompts.delete(state.id)
+  send({ jsonrpc: '2.0', id: state.id, result: { stopReason } })
+}
+
+/** Wait until `test/release` wakes THIS prompt, cancellation wakes it, or the
+ * safety timeout fires. Cleanup only touches this prompt's own waiter slot. */
+function waitForRelease(state) {
+  return new Promise((resolve) => {
+    let timer = null
+    const finish = () => {
+      if (state.waiter !== finish) return
+      state.waiter = null
+      if (timer !== null) clearTimeout(timer)
+      resolve()
+    }
+    state.waiter = finish
+    timer = setTimeout(finish, holdMs)
+  })
+}
 
 const rl = createInterface({ input: process.stdin })
 rl.on('line', (line) => {
@@ -51,23 +81,28 @@ rl.on('line', (line) => {
     return
   }
   const { id, method, params } = msg
-  const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`)
-  const notify = (method2, params2) => send({ jsonrpc: '2.0', method: method2, params: params2 })
 
   if (id === undefined) {
     // Client notification (e.g. session/cancel).
     if (method === 'session/cancel') {
-      cancelled = true
-      if (pendingPromptId !== null) {
-        const pid = pendingPromptId
-        pendingPromptId = null
-        send({ jsonrpc: '2.0', id: pid, result: { stopReason: 'cancelled' } })
+      const sid = params?.sessionId
+      // Mark the matching prompt(s) cancelled, resolve their RPC immediately,
+      // and wake any held answer so it returns without emitting a byte.
+      for (const state of [...activePrompts.values()]) {
+        if (sid !== undefined && state.sessionId !== sid) continue
+        state.cancelled = true
+        finishPrompt(state, 'cancelled')
+        state.waiter?.()
       }
     }
-    if (method === 'test/release' && releaseWaiter !== null) {
-      const resolve = releaseWaiter
-      releaseWaiter = null
-      resolve()
+    if (method === 'test/release') {
+      const sid = params?.sessionId
+      const promptId = params?.promptId
+      const target = promptId !== undefined
+        ? activePrompts.get(promptId)
+        : [...activePrompts.values()].reverse().find((state) =>
+          state.waiter !== null && (sid === undefined || state.sessionId === sid))
+      target?.waiter?.()
     }
     return
   }
@@ -106,20 +141,24 @@ rl.on('line', (line) => {
       break
     case 'session/prompt': {
       const sessionId = params?.sessionId
-      pendingPromptId = id
-      cancelled = false
+      const state = {
+        id,
+        sessionId,
+        cancelled: false,
+        waiter: null,
+        responseSent: false,
+      }
+      activePrompts.set(id, state)
       promptCount += 1
       if (silentMs > 0 && (!silentFirst || promptCount === 1)) {
         // Silent generation / tool execution: no updates at all until the turn ends.
         setTimeout(() => {
-          if (!cancelled && pendingPromptId === id) {
-            pendingPromptId = null
-            send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
-          }
+          if (!state.cancelled && !state.responseSent) finishPrompt(state, 'end_turn')
         }, silentMs)
         break
       }
       const emit = async () => {
+        if (state.cancelled || state.responseSent) return
         // Thought chunk arrives immediately (so a mid-turn abort still sees it).
         notify('session/update', {
           sessionId,
@@ -149,21 +188,17 @@ rl.on('line', (line) => {
           if (toolCountFile) appendFileSync(toolCountFile, '1\n')
           // Hold the answer until released. The safety timeout keeps a broken
           // test from hanging the suite forever.
-          await Promise.race([
-            new Promise((resolve) => { releaseWaiter = resolve }),
-            new Promise((resolve) => setTimeout(resolve, 10_000)),
-          ])
-          releaseWaiter = null
+          if (state.cancelled || state.responseSent) return
+          await waitForRelease(state)
+          if (state.cancelled || state.responseSent) return
         } else if (holdAnswer) {
           notify('session/update', {
             sessionId,
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } },
           })
-          await Promise.race([
-            new Promise((resolve) => { releaseWaiter = resolve }),
-            new Promise((resolve) => setTimeout(resolve, 10_000)),
-          ])
-          releaseWaiter = null
+          if (state.cancelled || state.responseSent) return
+          await waitForRelease(state)
+          if (state.cancelled || state.responseSent) return
         }
         const steps = [
           ['agent_message_chunk', 'Hello '],
@@ -171,9 +206,9 @@ rl.on('line', (line) => {
           ['agent_message_chunk', 'the fake agent.'],
         ]
         for (const [kind, text] of steps) {
-          if (cancelled) return
+          if (state.cancelled || state.responseSent) return
           if (slow) await new Promise((r) => setTimeout(r, 60))
-          if (cancelled) return
+          if (state.cancelled || state.responseSent) return
           notify('session/update', {
             sessionId,
             update: { sessionUpdate: kind, content: { type: 'text', text } },
@@ -181,10 +216,7 @@ rl.on('line', (line) => {
         }
       }
       void emit().then(() => {
-        if (!cancelled && pendingPromptId === id) {
-          pendingPromptId = null
-          send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
-        }
+        if (!state.cancelled && !state.responseSent) finishPrompt(state, 'end_turn')
       })
       break
     }

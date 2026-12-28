@@ -2539,6 +2539,19 @@ export async function streamChat(
               return written
             },
           }),
+      // An acceptance callback can FLUSH buffered prose and report that write
+      // through its return value (CodeRabbit round 19). Track it too: the
+      // dispatch retry must not resend once any callback confirmed delivery,
+      // regardless of which callback did it or in what order.
+      ...(callbacks.onTurnIds === undefined
+        ? {}
+        : {
+            onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
+              const written = callbacks.onTurnIds?.(ids)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
     }
     return { callbacks: tracked, delivered: () => delivered, reset: () => { delivered = false } }
   }
@@ -2598,7 +2611,7 @@ export async function streamChat(
           && !track.delivered()
           && error instanceof DoubaoUpstreamError
           && !error.truncated
-          && isRetryableFailure(error)) {
+          && isTransientGatewayFailure(error)) {
           gatewayAttempt += 1
           track.reset()
           options.callbacks?.onRetry?.()
@@ -2692,6 +2705,16 @@ export async function streamChat(
       && !browserRelayEnabled(),
     taskRuntimeMissing: error instanceof DoubaoUpstreamError
       && (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message)),
+    // A direct attempt can fail with a recoverable transport error (silence
+    // timeout / parse overflow / refused connection) before any delivery or
+    // acknowledgement. That is eligible for ONE same-channel retry instead of
+    // reaching the user as an error they would have to retry themselves
+    // (CodeRabbit round 19). A truncated error or acknowledged turn is never
+    // eligible: planAttempts itself also refuses after emittedText/ack.
+    transientNetwork: error instanceof DoubaoUpstreamError
+      && !error.truncated
+      && error.transport === true
+      && isRetryableFailure(error),
     emittedText,
     acknowledged,
   })
@@ -2713,6 +2736,10 @@ export async function streamChat(
     } catch (error) {
       options.signal?.throwIfAborted()
       lastError = error
+      // A network-retry attempt is already the one recovery; a second failure
+      // is terminal (never loop). Other non-primary plans (task fallback /
+      // risk rescue) were terminal before this change and stay so.
+      if (plan.reason === 'network-retry') break
       if (plan.reason !== 'primary') break
       const next = planAttempts(facts, failureOf(error))[0]
       if (next === undefined) break
@@ -3943,9 +3970,34 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
  */
 export function isRetryableFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
+  // Business verdicts are terminal even when the gateway envelopes them in a
+  // 5xx (content moderation is a 502 there, all-accounts-cooling a 503). The
+  // HTTP status alone used to call those retryable and let the gateway
+  // dispatch resend a request the upstream had already refused for good
+  // (CodeRabbit round 19). Only network failures and ordinary upstream 5xx
+  // remain retryable.
+  const kind = classifyDoubaoFailure(error)
+  if (kind !== 'network' && kind !== 'upstream') return false
   if (error.transport) return true
   if (error.httpStatus !== undefined) return error.httpStatus >= 500
   return false
+}
+
+/**
+ * Whether the GATEWAY DISPATCH layer may resend a failure (CodeRabbit round
+ * 19). The gateway reports business rejections with HTTP 502/503 as well —
+ * `content_blocked` is a 502 and `all_accounts_cooling` a 503 in its error
+ * envelope — so `isRetryableFailure`'s HTTP-status check alone would resend a
+ * request the upstream refused for a permanent reason. Classify first: only
+ * network failures (transport / upstream_timeout / protocol error) and
+ * unclassified upstream 5xx qualify. Validation, moderation, quota, auth,
+ * verification and throttling decisions are terminal for this dispatch.
+ */
+function isTransientGatewayFailure(error: DoubaoUpstreamError): boolean {
+  if (error.truncated || !isRetryableFailure(error)) return false
+  const kind = classifyDoubaoFailure(error)
+  if (kind === 'network') return true
+  return kind === 'upstream' && (error.httpStatus ?? 0) >= 500
 }
 
 /**

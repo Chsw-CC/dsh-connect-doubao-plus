@@ -58,7 +58,7 @@ export interface PlannedAttempt {
   /** True when this attempt leaves task mode (the runtime-missing fallback). */
   dropsTaskMode: boolean
   /** Why this attempt exists, for logs and tests. */
-  reason: 'primary' | 'task-fallback' | 'risk-rescue'
+  reason: 'primary' | 'task-fallback' | 'risk-rescue' | 'network-retry'
 }
 
 /**
@@ -113,6 +113,13 @@ export interface RouteFailure {
   emittedText: boolean
   /** An acknowledged turn can be billed before the first text delta. */
   acknowledged?: boolean
+  /**
+   * The direct channel failed before any delivery or acknowledgement with a
+   * retryable transport error (silence timeout, parse overflow, refused
+   * connection). One same-channel retry is safe: the client has seen nothing
+   * and no server turn id exists yet.
+   */
+  transientNetwork?: boolean
 }
 
 /**
@@ -136,6 +143,16 @@ export function planAttempts(
 ): PlannedAttempt[] {
   if (failure.acknowledged || failure.emittedText) return []
   const attempts: PlannedAttempt[] = []
+
+  // A direct turn that failed with a retryable transport error before any
+  // delivery or acknowledgement gets ONE same-channel retry. This is the
+  // silent-timeout recovery: the failure is transient and the client saw
+  // nothing, so surfacing it would ask the user to retry something the plugin
+  // can retry itself. The attempt is still terminal after it runs (the loop
+  // only plans after a primary attempt), so a second failure surfaces.
+  if (failure.transientNetwork && primaryEgress(facts) === 'direct') {
+    attempts.push({ egress: 'direct', dropsTaskMode: false, reason: 'network-retry' })
+  }
 
   // A task turn that never reached its runtime may retry as plain chat only
   // while the client is still blank. Once prose OR reasoning escaped, a replay

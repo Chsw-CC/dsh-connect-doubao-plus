@@ -229,4 +229,50 @@ describe('AcpClient lifecycle against a fake agent', () => {
     client.stop()
     expect(client.running).toBe(false)
   })
+
+  it('keeps a cancelled prompt from disturbing the next prompt after the same process is reused', async () => {
+    // CodeRabbit round 19: the fake agent used to keep ONE global
+    // releaseWaiter / cancelled / pendingPromptId. A cancelled held prompt's
+    // safety timer could clear the NEXT prompt's waiter and then stream its
+    // old answer. Each prompt now owns its cancellation flag and waiter.
+    const client = makeClient({ FAKE_ACP_HOLD_ANSWER: '1', FAKE_ACP_HOLD_MS: '600' })
+    liveClients.push(client)
+    await client.ensureStarted()
+    const { sessionId } = await client.newSession(here)
+    const texts: string[] = []
+    client.onUpdate((params) => {
+      const update = (params.update as Record<string, unknown> | undefined) ?? {}
+      if (update.sessionUpdate !== 'agent_message_chunk') return
+      const content = (update.content as Record<string, unknown> | undefined) ?? {}
+      if (typeof content.text === 'string') texts.push(content.text)
+    })
+    const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+    const waitFor = async (check: () => boolean, why: string): Promise<void> => {
+      for (let i = 0; i < 100; i += 1) {
+        if (check()) return
+        await sleep(10)
+      }
+      throw new Error(`timed out waiting for ${why}`)
+    }
+    const first = client.prompt(sessionId, 'first', 0)
+    await waitFor(() => texts.length >= 1, 'the first prompt to emit its held chunk')
+    client.cancel(sessionId)
+    await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' })
+    // The cancelled prompt's old safety timer fires about 250ms AFTER the
+    // second prompt starts waiting; in the old fixture that timer cleared the
+    // second waiter and streamed the cancelled answer as extra text.
+    await sleep(350)
+    const beforeSecond = texts.length
+    const second = client.prompt(sessionId, 'second', 0)
+    await waitFor(() => texts.length > beforeSecond, 'the second prompt to emit its held chunk')
+    await sleep(320)
+    expect(texts.slice(beforeSecond)).toEqual(['partial '])
+    client.notify('test/release', { sessionId })
+    const result = await Promise.race([
+      second,
+      sleep(150).then(() => { throw new Error('test/release did not wake the second prompt') }),
+    ])
+    expect(result).toMatchObject({ stopReason: 'end_turn' })
+    expect(texts.filter((text) => text === 'Hello ')).toHaveLength(1)
+  }, 15_000)
 })

@@ -79,6 +79,23 @@ describe('planAttempts', () => {
     expect(planAttempts(base, clean)).toEqual([])
   })
 
+  it('plans one direct retry for an undelivered transient network failure', () => {
+    expect(planAttempts(base, { ...clean, transientNetwork: true })).toEqual([
+      { egress: 'direct', dropsTaskMode: false, reason: 'network-retry' },
+    ])
+    // Once anything reached the client or the turn was acknowledged, replaying
+    // would duplicate visible output or bill a second server turn.
+    expect(planAttempts(base, { ...clean, transientNetwork: true, emittedText: true })).toEqual([])
+    expect(planAttempts(base, { ...clean, transientNetwork: true, acknowledged: true })).toEqual([])
+  })
+
+  it('does not plan a direct network retry for a page or desktop primary', () => {
+    const pageFacts: RouteFacts = { ...base, pageEnabled: true }
+    expect(planAttempts(pageFacts, { ...clean, transientNetwork: true })).toEqual([])
+    const desktopFacts: RouteFacts = { ...base, desktopEnabled: true }
+    expect(planAttempts(desktopFacts, { ...clean, transientNetwork: true })).toEqual([])
+  })
+
   it('rescues a risk challenge through the page', () => {
     const plan = planAttempts(base, { ...clean, riskChallenge: true })
     expect(plan).toHaveLength(1)

@@ -262,6 +262,13 @@ beforeAll(async () => {
           sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
           return
         }
+        if (prompt.includes('GW_CONTENT_BLOCKED')) {
+          // CodeRabbit round 19: a business rejection carried inside an SSE
+          // error event. handleEvent turns any error event into a 502 envelope;
+          // dispatch must NOT resend something moderation already refused.
+          sse(res, [{ error: { message: 'blocked by moderation', code: 'content_blocked' } }])
+          return
+        }
         if (prompt.includes('IMAGE_GEN')) {
           sse(res, [
             { id: 'c', object: 'chat.completion.chunk', created: 1, model: 'gw', choices: [], doubao_images: ['https://img.test/a.png'] },
@@ -577,6 +584,29 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(silentFirstFallbackFired).toBe(false)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now')
     expect(attempts).toHaveLength(2)
+  })
+
+  it('does not resend a gateway content rejection carried in a 502 error envelope', async () => {
+    // CodeRabbit round 19: content moderation arrives through gatewayFailure
+    // with httpStatus 502 and kindHint content_blocked. isRetryableFailure
+    // used to see only the status and the dispatch retry sent the refused
+    // prompt a second time. Business verdicts are terminal; one request only.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_CONTENT_BLOCKED now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.kindHint).toBe('content_blocked')
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_CONTENT_BLOCKED now')
+    expect(attempts).toHaveLength(1)
   })
 
   it('does not resend a gateway failure after confirmed delivery', async () => {

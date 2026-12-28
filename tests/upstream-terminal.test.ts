@@ -299,6 +299,44 @@ describe('terminal verdict', () => {
       delete process.env.DSH_DOUBAO_FIRST_EVENT_MS
     }
   })
+
+  it('retries a direct silent first-event timeout once and delivers only the successful attempt', async () => {
+    // CodeRabbit round 19: before this, a direct timeout before any delivery
+    // returned a retryable transport failure but nothing retried it — the
+    // host retry budget is zero, so a transient stall reached the user. The
+    // primary attempt times out silently; the planned network retry succeeds
+    // and the client sees only that result.
+    process.env.DSH_DOUBAO_FIRST_EVENT_MS = '25'
+    let attempts = 0
+    let retries = 0
+    const chunks: string[] = []
+    const fetchMock = vi.fn(() => {
+      attempts += 1
+      if (attempts === 1) {
+        const silent = new ReadableStream<Uint8Array>({ start() { /* never enqueues */ } })
+        return Promise.resolve(new Response(silent, {
+          status: 200, headers: { 'content-type': 'text/event-stream' },
+        }))
+      }
+      return Promise.resolve(sseResponse([ACK, frame('STREAM_CHUNK', textBlock('recovered')), END]))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const result = await streamChat('hi', {
+        credentials,
+        callbacks: {
+          onText: (delta) => { chunks.push(delta); return true },
+          onRetry: () => { retries += 1 },
+        },
+      })
+      expect(result.text).toBe('recovered')
+      expect(chunks.join('')).toBe('recovered')
+      expect(retries).toBe(1)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      delete process.env.DSH_DOUBAO_FIRST_EVENT_MS
+    }
+  })
 })
 
 describe('failure classification', () => {
