@@ -187,11 +187,15 @@ describe('terminal verdict', () => {
   })
 
   it('completes a turn whose end marker lands before same-chunk garbage', async () => {
-    // CodeRabbit PR #33 probe scenario: answer + SSE_REPLY_END, then an
-    // overflowing line. The consumer breaks on the end marker before the
-    // stashed overflow can fire — the complete answer must resolve.
+    // CodeRabbit PR #33 probe scenario: the answer, SSE_REPLY_END AND the
+    // overflowing tail share ONE chunk — concatenated, because separate
+    // enqueues would let the consumer exit at the end frame before ever
+    // reading the tail, passing even with the same-chunk fix reverted (CodeRabbit
+    // round 14). The consumer breaks on the end marker before the stashed
+    // overflow can fire — the complete answer must resolve.
     const garbage = `data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`
-    stubFetch(() => sseResponse([ACK, frame('STREAM_CHUNK', textBlock('完整')), frame('SSE_REPLY_END', {}), garbage]))
+    const oneChunk = ACK + frame('STREAM_CHUNK', textBlock('完整')) + frame('SSE_REPLY_END', {}) + garbage
+    stubFetch(() => sseResponse([oneChunk]))
     const result = await streamChat('hi', { credentials })
     expect(result.text).toBe('完整')
   })

@@ -382,9 +382,28 @@ describe('gatewayStreamChat', () => {
   })
 
   it('marks an overflow after a partial answer as truncated, not retryable', async () => {
-    // CodeRabbit full-review round 12: the client already saw "partial " —
-    // `transport: true` would let isRetryableFailure auto-retry a half-seen
-    // turn, opening a new thread and duplicating the visible answer.
+    // CodeRabbit full-review round 12 + PR #33 round 14: the STREAMING shim
+    // passes onText, so the delta really reached the client — an overflow
+    // after it is a truncated answer, and `transport: true` would let
+    // isRetryableFailure auto-retry a half-seen turn.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {
+        callbacks: { onText: () => {} },
+      }, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(true)
+    expect(isRetryableFailure(err)).toBe(false)
+  })
+
+  it('keeps an overflow retryable when no callback made the text visible', async () => {
+    // CodeRabbit round 14: a non-stream caller gets no onText — the partial
+    // text was never client-visible (and cached images ship with the RESULT,
+    // not mid-turn), so the retryable transport recovery stands.
     let caught: unknown
     try {
       await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {}, DoubaoUpstreamError)
@@ -393,8 +412,8 @@ describe('gatewayStreamChat', () => {
     }
     expect(caught).toBeInstanceOf(DoubaoUpstreamError)
     const err = caught as DoubaoUpstreamError
-    expect(err.truncated).toBe(true)
-    expect(isRetryableFailure(err)).toBe(false)
+    expect(err.truncated).toBe(false)
+    expect(isRetryableFailure(err)).toBe(true)
   })
 
   it('keeps an overflow before any answer a retryable transport failure', async () => {

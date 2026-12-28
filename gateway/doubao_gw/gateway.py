@@ -813,13 +813,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         # Consume incrementally (CodeRabbit PR #33): the whole
                         # turn used to be buffered with list() BEFORE the SSE
                         # response started, so tool/plan steps only reached the
-                        # client after generation finished. Peek the FIRST part
-                        # here — it is the session-setup boundary (prepare +
-                        # meta), so the `auto` fallback stays honest — then let
-                        # the streaming loop deliver everything else as the CLI
-                        # produces it. Mid-turn ACP failures after the first
-                        # delivery can no longer fall back to HTTP (the
-                        # response has started); they surface as stream errors.
+                        # client after generation finished. Peek past the setup
+                        # boundary (meta) AND the first deliverable part: an
+                        # AcpError before the first delivery still falls back to
+                        # HTTP under `auto` (the old list() caught it; peeking
+                        # meta alone did not — CodeRabbit round 14, meta is
+                        # produced BEFORE client.prompt() starts). From the
+                        # first delivery on, the streaming loop delivers live;
+                        # later failures surface as stream errors.
                         acp_gen = stream_acp_parts(
                             st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
                             idle_ms=acp_idle, hard_ms=acp_hard,
@@ -828,6 +829,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         first = next(acp_gen, None)
                         if first is not None:
                             first_parts = [first]
+                            if first[0] == "meta":
+                                nxt = next(acp_gen, None)
+                                if nxt is not None:
+                                    first_parts.append(nxt)
                     else:
                         first_parts = list(stream_acp_parts(
                             st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,

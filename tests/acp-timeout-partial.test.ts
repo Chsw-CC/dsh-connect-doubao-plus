@@ -45,8 +45,29 @@ function makeClient(env: Record<string, string>, suffix: string): InstanceType<t
 describe('acpStreamChat timeout partial-answer contract', () => {
   it('marks a timeout after delivered reasoning as truncated, not retryable', async () => {
     // Tool mode: the fake agent emits a thought chunk, then holds the answer
-    // until `test/release`. The 500ms RPC timer fires first.
+    // until `test/release`. The 500ms RPC timer fires first. The onThinking
+    // callback mirrors the STREAMING shim — the reasoning really reached the
+    // client, so a retry would duplicate visible output (CodeRabbit round 14:
+    // without the callback the local buffer alone must NOT block the retry).
     const client = makeClient({ FAKE_ACP_TOOL: '1' }, 'delivered')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const error = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session, callbacks: { onThinking: () => {} } },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('keeps a non-stream timeout retryable even after local buffers filled', async () => {
+    // CodeRabbit round 14: the non-stream shim path passes NO onText /
+    // onThinking — the result object is the only delivery, and it never
+    // happens on a failed turn. The local buffers must not block the retry.
+    const client = makeClient({ FAKE_ACP_TOOL: '1' }, 'nonstream')
     liveClients.push(client)
     const session = new AcpChatSession(client)
     const error = await acpStreamChat(
@@ -56,8 +77,8 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     ).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(DoubaoUpstreamError)
     const failure = error as DoubaoUpstreamError
-    expect(failure.truncated).toBe(true)
-    expect(isRetryableFailure(failure)).toBe(false)
+    expect(failure.truncated).toBe(false)
+    expect(isRetryableFailure(failure)).toBe(true)
   })
 
   it('keeps a timeout before any delivery a retryable 504, not a risk hit', async () => {

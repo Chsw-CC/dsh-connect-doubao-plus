@@ -423,6 +423,14 @@ export async function gatewayStreamChat(
   const images: DoubaoImage[] = []
   const seenUrls = new Set<string>()
   let accepted = false
+  /**
+   * Set when a callback ACTUALLY pushed content to the client (CodeRabbit
+   * full-review round 14): the local buffers and the cached image URLs are
+   * NOT client-visible — images ship with the RESULT after a successful
+   * return, and non-stream callers get no onText/onThinking at all. The
+   * partial-answer check in the transport catch counts THIS.
+   */
+  let deliveredViaCallbacks = false
   const accept = (): void => {
     if (accepted) return
     accepted = true
@@ -475,11 +483,13 @@ export async function gatewayStreamChat(
         accept()
         reasoning += delta.reasoning_content
         options.callbacks?.onThinking?.(delta.reasoning_content)
+        if (options.callbacks?.onThinking !== undefined) deliveredViaCallbacks = true
       }
       if (typeof delta.content === 'string' && delta.content !== '') {
         accept()
         content += delta.content
         options.callbacks?.onText?.(delta.content, 'chunk')
+        if (options.callbacks?.onText !== undefined) deliveredViaCallbacks = true
       }
     }
   }
@@ -504,14 +514,15 @@ export async function gatewayStreamChat(
     }
   } catch (error) {
     if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
-      // Partial-answer contract (CodeRabbit full-review round 12): once the
-      // gateway has streamed answer/reasoning/images to the client, a timeout
-      // or an overflow is a TRUNCATED answer — `transport: true` would make
-      // `isRetryableFailure` auto-retry a turn the client already saw half
-      // of. No transport flag then; with nothing delivered yet, keep the
-      // retryable transport recovery.
-      const partial = content !== '' || reasoning !== '' || images.length > 0
-      throw new ErrorCtor(error.message, undefined, false, partial
+      // Partial-answer contract (CodeRabbit PR #33, major): a silence timeout
+      // or an overflow is a TRANSPORT failure, not a risk-control hit — the
+      // old conversion passed `retryable` into the `rateLimited` slot, cooling
+      // the account for minutes as if the slider had fired. Delivered via
+      // callbacks → truncated (no auto-retry of a half-seen turn; CodeRabbit
+      // round 14: the local buffers and cached images are NOT client-visible,
+      // so they must not count); nothing delivered → retryable transport
+      // failure.
+      throw new ErrorCtor(error.message, undefined, false, deliveredViaCallbacks
         ? { truncated: true }
         : { transport: true, kind: 'network' })
     }

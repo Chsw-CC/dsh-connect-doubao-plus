@@ -25,6 +25,10 @@ Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内
   - **[minor] 任务占位文本不再计为部分回答**：`agent_err_real_answer` 占位文本进入 `notifyTexts` 但从不经 `onText` 交付——部分回答判定改为统计真实交付数（`deliveredNotify`）；尚未交付内容且已识别任务运行时错误时，溢出暴露 `CODE_TASK_RUNTIME_UNAVAILABLE` 的恢复路径而非通用网络错误。
   - **[minor] ACP 中途超时在已交付内容后不再自动重试**：`content`/`reasoningAll` 已交付后 `client.prompt` 超时，`toUpstreamError` 保留 504，而 `isRetryableFailure` 先检查 `httpStatus >= 500`，shim 会对已见一半的轮次自动重试（开新线程、重复可见内容）。现改为 truncated 且不带 httpStatus；未交付时保留 504 可重试恢复。新增独立测试文件（模块加载前钉住环境变量缩小 RPC 超时）。
   - **[minor] 网关 ACP 流式改为增量消费**：此前 `stream=true` 请求用 `list()` 收完整个回合才启动 SSE，工具/计划步骤在生成结束后才到达客户端（探针实证阻断实时交付承诺）。现窥探首个 part（会话设置边界，保留 `auto` 回退），其余按 CLI 产出增量送达；流循环 finally 关闭 parts 源，被放弃的 ACP 流经生成器 finally 取消 CLI 轮次；生成器 `completed` 标志在终止 yield 之前置位，「end」之后关闭不会误触取消。
+- **CodeRabbit CLI 第 14 轮修复（4 项）**：
+  - **[major] ACP 流式回退边界推迟到首个可交付片段**：`meta` 在 `client.prompt()` 启动前就产出，只窥探 meta 仅能捕获会话准备错误——CLI 在交付任何内容前失败时 `auto` 模式不再回退 HTTP（旧 `list()` 能捕获同一次失败）。现越过 meta 再窥探首个可交付片段，此前的 `AcpError` 仍走既有回退路径；首次交付后转为增量送达。
+  - **[major] 「已交付」按实际回调判定而非本地缓冲区**：非流式 shim 路径不提供 onText/onThinking（结果对象是唯一交付，失败轮次不会发生交付），本地缓冲区非空不代表客户端已见内容。ACP 超时与网关溢出/超时的部分回答判定改为只统计回调实际推送的内容；网关缓存的图片 URL 不再计为已交付（图片随成功返回后的结果交付）。新增非流式可重试性回归测试（TS 2 项 + 网关 1 项）。
+  - **[minor] 同块探针测试真正同块**：结束帧与超限尾部此前分别 enqueue，消费者可在读取尾部前于结束帧退出，测试无法防止修复回退。现拼接为单一数据块传入。
 
 ## 1.24.0 — 2026-12-28
 

@@ -549,6 +549,14 @@ export async function acpStreamChat(
   // Ordered thoughts + step lines: what the client saw as reasoning deltas
   // and what the returned result reports (CodeRabbit full-review round 4).
   let reasoningAll = ''
+  /**
+   * Set when a callback ACTUALLY pushed content to the client (CodeRabbit
+   * full-review round 14): a non-empty local buffer means nothing for
+   * non-stream callers — the shim's chat path provides no onText/onThinking,
+   * so the result object is the only delivery, and it never happens on a
+   * failed turn. The timeout catch below counts THIS, not the buffers.
+   */
+  let clientSawOutput = false
   let accepted = false
   const cancelFlag = { cancelled: false }
   // Tool/plan steps become reasoning-panel lines: visible progress during a
@@ -596,6 +604,7 @@ export async function acpStreamChat(
             accept(sid)
             content += piece
             options.callbacks?.onText?.(piece, 'chunk')
+            if (options.callbacks?.onText !== undefined) clientSawOutput = true
           }
         } else if (kind === 'agent_thought_chunk') {
           const piece = String(content0.text ?? '')
@@ -604,6 +613,7 @@ export async function acpStreamChat(
             reasoning += piece
             reasoningAll += piece
             options.callbacks?.onThinking?.(piece)
+            if (options.callbacks?.onThinking !== undefined) clientSawOutput = true
           }
         } else {
           // Tool calls / plans: surface as step lines (the CLI executes them
@@ -624,6 +634,7 @@ export async function acpStreamChat(
               : `\n${step}`
             reasoningAll += padded
             options.callbacks?.onThinking?.(padded)
+            if (options.callbacks?.onThinking !== undefined) clientSawOutput = true
           }
           if (typeof kind === 'string' && kind.includes('tool')) {
             options.callbacks?.onEvent?.(`[acp] ${kind}`)
@@ -705,8 +716,11 @@ export async function acpStreamChat(
     // retry opens a new thread and duplicates the visible output). Drop the
     // httpStatus and mark truncated. Nothing delivered → keep the 504
     // retryable recovery.
-    const delivered = content !== '' || reasoningAll !== ''
-    if (delivered && error instanceof AcpError && error.code === 'acp_timeout') {
+    //
+    // CodeRabbit round 14: `clientSawOutput`, NOT the local buffers — a
+    // non-stream caller has no onText/onThinking, so its buffers never became
+    // client-visible and its timeout stays retryable.
+    if (clientSawOutput && error instanceof AcpError && error.code === 'acp_timeout') {
       throw new ErrorCtor(error.message, undefined, false, { kind: 'upstream', truncated: true })
     }
     throw toUpstreamError(error, ErrorCtor)
