@@ -1,9 +1,13 @@
-import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   PI_AI_VERSION_RANGE,
   assertSupportedPiAiVersion,
+  assertPiAiVersion,
+  findPiAiVersionIn,
   isSupportedPiAiVersion,
   resolvedPiAiVersion,
   unsupportedPiAiVersionMessage,
@@ -54,5 +58,55 @@ describe('pi-ai version guard', () => {
     expect(message).toContain('@earendil-works/pi-ai@0.82.1')
     expect(message).toContain(PI_AI_VERSION_RANGE)
     expect(message).toContain('restart DeepSeek Harness')
+  })
+})
+
+describe('assertPiAiVersion rejection paths', () => {
+  // The success-path test above only exercises the INSTALLED (supported)
+  // copy. Deleting either rejection branch of the assertion must fail a
+  // test here (CodeRabbit full-review round 6).
+  it('throws for an unsupported resolved version', () => {
+    expect(() => assertPiAiVersion('0.82.1')).toThrow(/@earendil-works\/pi-ai@0\.82\.1/)
+    expect(() => assertPiAiVersion('0.82.1')).toThrow(/restart DeepSeek Harness/)
+    expect(() => assertPiAiVersion('0.88.0')).toThrow(PI_AI_VERSION_RANGE)
+  })
+
+  it('throws when the resolved version cannot be read', () => {
+    expect(() => assertPiAiVersion(undefined)).toThrow(/cannot determine/)
+    expect(() => assertPiAiVersion(undefined)).toThrow(PI_AI_VERSION_RANGE)
+  })
+
+  it('returns a supported version unchanged', () => {
+    expect(assertPiAiVersion('1.11.0')).toBe('1.11.0')
+    expect(assertPiAiVersion('0.85.0')).toBe('0.85.0')
+  })
+})
+
+describe('findPiAiVersionIn', () => {
+  const cleanup: string[] = []
+  afterEach(() => {
+    for (const dir of cleanup.splice(0)) {
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  })
+
+  it('finds the manifest by walking up from a nested entry point', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pi-ai-manifest-'))
+    cleanup.push(root)
+    mkdirSync(join(root, 'dist', 'api'), { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({
+      name: '@earendil-works/pi-ai',
+      version: '0.82.1',
+    }), 'utf8')
+    expect(findPiAiVersionIn(join(root, 'dist', 'api'))).toBe('0.82.1')
+  })
+
+  it('returns undefined when no manifest matches anywhere up the chain', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pi-ai-empty-'))
+    cleanup.push(root)
+    mkdirSync(join(root, 'nested'), { recursive: true })
+    // A manifest for a DIFFERENT package must not match.
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'some-other-pkg', version: '1.0.0' }), 'utf8')
+    expect(findPiAiVersionIn(join(root, 'nested'))).toBeUndefined()
   })
 })

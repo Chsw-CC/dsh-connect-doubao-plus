@@ -37,6 +37,32 @@ export function isSupportedPiAiVersion(version: string): boolean {
 }
 
 /**
+ * Walk up from `directory` until a package manifest named
+ * {@link PI_AI_PACKAGE} is found; return its version, or undefined.
+ * Split out so the rejection paths are testable with controlled fixtures
+ * (CodeRabbit full-review round 6).
+ */
+export function findPiAiVersionIn(directory: string): string | undefined {
+  let dir = directory
+  while (true) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+        name?: unknown
+        version?: unknown
+      }
+      if (manifest.name === PI_AI_PACKAGE && typeof manifest.version === 'string') {
+        return manifest.version
+      }
+    } catch {
+      // No readable manifest at this level; keep walking up.
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
+/**
  * Read the version of the pi-ai copy this module resolves at runtime.
  *
  * `import.meta.resolve` resolves the same way the adapter's static imports do,
@@ -56,22 +82,7 @@ export function resolvedPiAiVersion(): string | undefined {
   } catch {
     return undefined
   }
-  while (true) {
-    try {
-      const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as {
-        name?: unknown
-        version?: unknown
-      }
-      if (manifest.name === PI_AI_PACKAGE && typeof manifest.version === 'string') {
-        return manifest.version
-      }
-    } catch {
-      // No readable manifest at this level; keep walking up.
-    }
-    const parent = dirname(directory)
-    if (parent === directory) return undefined
-    directory = parent
-  }
+  return findPiAiVersionIn(directory)
 }
 
 /** The user-facing explanation for an unsupported resolved version. */
@@ -81,9 +92,13 @@ export function unsupportedPiAiVersionMessage(version: string): string {
     + 'Install a supported version (for example @earendil-works/pi-ai@1.11.0) in the DSH profile so it resolves at the profile root, then restart DeepSeek Harness.'
 }
 
-/** Throw a clear error unless the resolved pi-ai copy is supported. */
-export function assertSupportedPiAiVersion(): string {
-  const version = resolvedPiAiVersion()
+/**
+ * Pure assertion core: undefined → "cannot determine", unsupported → the
+ * recovery message, supported → the version. Split out so BOTH rejection
+ * branches are covered by tests without needing a hoisted bad copy installed
+ * (CodeRabbit full-review round 6).
+ */
+export function assertPiAiVersion(version: string | undefined): string {
   if (version === undefined) {
     throw new Error(
       `dsh-connect-doubao-plus: cannot determine the resolved ${PI_AI_PACKAGE} version; expected ${PI_AI_VERSION_RANGE}. `
@@ -94,4 +109,9 @@ export function assertSupportedPiAiVersion(): string {
     throw new Error(unsupportedPiAiVersionMessage(version))
   }
   return version
+}
+
+/** Throw a clear error unless the resolved pi-ai copy is supported. */
+export function assertSupportedPiAiVersion(): string {
+  return assertPiAiVersion(resolvedPiAiVersion())
 }

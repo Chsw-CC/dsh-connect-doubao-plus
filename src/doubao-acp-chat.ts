@@ -535,7 +535,15 @@ export async function acpStreamChat(
   const manager = options.session ?? shared.session
 
   let content = ''
+  // Actual agent_thought_chunk content ONLY. The truncation and empty-reply
+  // checks below must not be satisfied by tool/plan step lines alone: a turn
+  // that only reported steps and ended on `max_tokens` (or with no answer)
+  // is still a truncated/empty answer, not a successful one (CodeRabbit
+  // full-review round 6).
   let reasoning = ''
+  // Ordered thoughts + step lines: what the client saw as reasoning deltas
+  // and what the returned result reports (CodeRabbit full-review round 4).
+  let reasoningAll = ''
   let accepted = false
   const cancelFlag = { cancelled: false }
   // Tool/plan steps become reasoning-panel lines: visible progress during a
@@ -589,6 +597,7 @@ export async function acpStreamChat(
           if (piece !== '') {
             accept(sid)
             reasoning += piece
+            reasoningAll += piece
             options.callbacks?.onThinking?.(piece)
           }
         } else {
@@ -597,12 +606,11 @@ export async function acpStreamChat(
           const step = formatStep(update)
           if (step !== null) {
             accept(sid)
-            // Accumulate the step in `reasoning` too, so the returned result
-            // (reasoningText / thinking) and the usage accounting match what
-            // streamed live — and non-streaming callers that have no
-            // onThinking callback still keep the steps (CodeRabbit full-review
-            // round 4).
-            reasoning += step
+            // Steps accumulate into the ORDERED buffer (returned result and
+            // usage accounting match the live stream — CodeRabbit round 4),
+            // but NOT into `reasoning`: steps alone must never satisfy the
+            // non-empty-reply checks below (CodeRabbit round 6).
+            reasoningAll += step
             options.callbacks?.onThinking?.(step)
           }
           if (typeof kind === 'string' && kind.includes('tool')) {
@@ -656,7 +664,7 @@ export async function acpStreamChat(
         return {
           text: content,
           conversationId: sid,
-          ...(reasoning === '' ? {} : { reasoningText: reasoning }),
+          ...(reasoningAll === '' ? {} : { reasoningText: reasoningAll }),
           thinking: reasoning !== '',
           images: [],
         }
