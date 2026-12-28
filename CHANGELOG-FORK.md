@@ -2,6 +2,15 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.24.0 — 2026-12-28
+
+- **CodeRabbit 三轮审查修复**（自审 → 审查 → 修改 → 再审查，直至无新问题）：
+  - **[major] `DSH_DOUBAO_REQUEST_IDLE_MS=0` 现在真正禁用空闲中止**：此前 `onActivity()` 仍会装一个 0 ms 计时器导致请求立即中止；同时宿主 `dsh-llm-pi-ai` 校验 `streamIdleTimeoutMs` 必须为正有限值，传 0 会在 provider 注册时抛错——新增 `hostStreamIdleTimeoutMs()` 将禁用映射为宿主可接受的 24h 上限。新增 `tests/request-idle-budget.test.ts`。
+  - **[major→已验证排除] pi-ai@0.82.1 静态导入兼容性**：实测该版本 tarball 的导出面（`dist/index.js` 经 `export * from "./models.js"` 重导出 `createProvider`；`./api/*` 通配导出覆盖 `openai-completions.lazy`），两种导入形式均可解析，版本断言能在隔离 try/catch 内执行；结论记录在隔离测试文档中，无需改生产代码。
+  - **[minor] 步骤格式化器**：`tool_call_update` 省略 `status` 时保留调用已有状态（不再把终态重置为「执行中」）；`pending` 作为独立状态（⏳ 等待执行）与 `in_progress` 区分；TS 与 Python 网关镜像同步。
+  - **[minor] 活动通知补全**：`readFrames` 新增 `onChunk`（任何原始数据块，含被帧解析器丢弃的 SSE 注释），网关与直连路径接入 `onEvent`——「网关心跳刷新生命周期计时器」的承诺由文档修正为事实。
+  - 测试强化：计划上限断言恰好 8 行（TS + Python）、mid-turn 集成测试用 `test/release` 信号证明步骤在答案之前送达、状态保留/`pending` 区分用例。
+
 ## 1.23.0 — 2026-12-28
 
 - **合并 PR #31（IYun001）：pi-ai 版本不支持时快速失败**。当 Node 实际解析到的 `@earendil-works/pi-ai` 副本不在支持范围（`>=0.85.0 <0.88.0 || >=1.1.0 <2.0.0`，常见于同一 profile 内其他插件把旧版提升到根目录）时，`createDoubaoAdapter` 装配期即抛出带解析版本、支持范围与修复步骤的错误，取代首条带 system prompt 的消息才出现的 `Cannot read properties of undefined (reading 'length')`  opaque 失败；`dsh-connect-doubao-plus-doctor` 新增 `pi-ai` 检查（gateway 模式同样生效），provider 检查在不支持时跳过并说明原因。

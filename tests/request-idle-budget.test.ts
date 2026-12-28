@@ -9,6 +9,7 @@ import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createRequestLifecycle, doubaoStreamIdleMs } from '../src/doubao-http-response.ts'
+import { HOST_STREAM_IDLE_DISABLED_MS, hostStreamIdleTimeoutMs } from '../src/doubao-http-response.ts'
 
 function fakeRes(): EventEmitter & { writableEnded: boolean; destroyed: boolean } {
   const res = new EventEmitter() as EventEmitter & { writableEnded: boolean; destroyed: boolean }
@@ -36,6 +37,29 @@ describe('doubaoStreamIdleMs', () => {
     expect(doubaoStreamIdleMs()).toBe(1_800_000)
     process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '-5'
     expect(doubaoStreamIdleMs()).toBe(1_800_000)
+  })
+})
+
+describe('hostStreamIdleTimeoutMs', () => {
+  const saved = process.env.DSH_DOUBAO_REQUEST_IDLE_MS
+  afterEach(() => {
+    if (saved === undefined) delete process.env.DSH_DOUBAO_REQUEST_IDLE_MS
+    else process.env.DSH_DOUBAO_REQUEST_IDLE_MS = saved
+  })
+
+  it('maps the disabled budget (0) to the 24h host ceiling', () => {
+    // dsh-llm-pi-ai validates streamIdleTimeoutMs as a POSITIVE finite value;
+    // passing the plugin's own 0 there throws during provider registration.
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '0'
+    expect(hostStreamIdleTimeoutMs()).toBe(HOST_STREAM_IDLE_DISABLED_MS)
+    expect(HOST_STREAM_IDLE_DISABLED_MS).toBe(86_400_000)
+  })
+
+  it('passes a positive budget through unchanged', () => {
+    process.env.DSH_DOUBAO_REQUEST_IDLE_MS = '600000'
+    expect(hostStreamIdleTimeoutMs()).toBe(600_000)
+    delete process.env.DSH_DOUBAO_REQUEST_IDLE_MS
+    expect(hostStreamIdleTimeoutMs()).toBe(1_800_000)
   })
 })
 

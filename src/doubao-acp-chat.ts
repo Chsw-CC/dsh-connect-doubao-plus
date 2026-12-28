@@ -100,7 +100,7 @@ export function effortToAcp(level: number | undefined | null): string | undefine
  */
 export function createAcpStepFormatter(): (update: Record<string, unknown>) => string | null {
   const names = new Map<string, string>()
-  const lastState = new Map<string, 'in_progress' | 'completed' | 'failed'>()
+  const lastState = new Map<string, 'pending' | 'in_progress' | 'completed' | 'failed'>()
   return (update: Record<string, unknown>): string | null => {
     if (update === null || typeof update !== 'object') return null
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
@@ -115,16 +115,19 @@ export function createAcpStepFormatter(): (update: Record<string, unknown>) => s
       // ACP updates carry only the fields that changed: an omitted `status`
       // keeps the call's last known state instead of resetting a finished
       // call to in_progress (e.g. a rawOutput patch after `completed`).
+      // `pending` is its own state: the call has NOT started executing yet,
+      // and the real `in_progress` update that follows must still show.
       const statusRaw = typeof update.status === 'string' ? update.status : undefined
       const state = statusRaw === 'failed' ? 'failed'
         : statusRaw === 'completed' ? 'completed'
+        : statusRaw === 'pending' ? 'pending'
         : statusRaw === undefined ? lastState.get(callId)
         : 'in_progress'
       if (state === undefined) return null
       if (lastState.get(callId) === state) return null
       lastState.set(callId, state)
-      const mark = state === 'failed' ? '❌' : state === 'completed' ? '✅' : '🔧'
-      const label = state === 'failed' ? '失败' : state === 'completed' ? '完成' : '执行中'
+      const mark = state === 'failed' ? '❌' : state === 'completed' ? '✅' : state === 'pending' ? '⏳' : '🔧'
+      const label = state === 'failed' ? '失败' : state === 'completed' ? '完成' : state === 'pending' ? '等待执行' : '执行中'
       return `${mark} 工具${label}：${name}\n`
     }
     if (kind === 'plan') {

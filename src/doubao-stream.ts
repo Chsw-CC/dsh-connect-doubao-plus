@@ -114,6 +114,14 @@ export interface ReadStreamOptions {
   firstEventMs?: number
   /** Budget between frames once the stream has started. 0 disables. */
   idleMs?: number
+  /**
+   * Called for every raw chunk received, BEFORE parsing. SSE comment lines
+   * (`: keepalive`) are dropped by the frame parser, so this is the only
+   * signal that a silent-but-alive socket is still sending something;
+   * transports wire it to the request lifecycle's activity notification so a
+   * heartbeat-only turn is not aborted by the lifecycle budget.
+   */
+  onChunk?: () => void
 }
 
 /**
@@ -132,6 +140,7 @@ export async function* readFrames(
 ): AsyncGenerator<StreamFrame> {
   const firstEventMs = options.firstEventMs ?? 120_000
   const idleMs = options.idleMs ?? 240_000
+  const onChunk = options.onChunk
   const decoder = new TextDecoder()
   const parser = new FrameParser()
   let sawFrame = false
@@ -159,6 +168,7 @@ export async function* readFrames(
         yield* parser.push(`${decoder.decode()}\n\n`).frames
         return
       }
+      if (onChunk !== undefined) onChunk()
       const { frames } = parser.push(decoder.decode(value, { stream: true }))
       if (frames.length > 0) sawFrame = true
       for (const frame of frames) yield frame

@@ -47,12 +47,16 @@ def create_step_formatter():
             # `status` keeps the call's last known state instead of resetting
             # a finished call to in_progress (e.g. a rawOutput patch after
             # `completed`).
+            # `pending` is its own state: the call has NOT started executing
+            # yet, and the real `in_progress` update that follows must show.
             raw_status = update.get("status")
             raw_status = str(raw_status) if isinstance(raw_status, str) else None
             if raw_status == "failed":
                 state = "failed"
             elif raw_status == "completed":
                 state = "completed"
+            elif raw_status == "pending":
+                state = "pending"
             elif raw_status is None:
                 state = last_state.get(call_id)
             else:
@@ -62,8 +66,8 @@ def create_step_formatter():
             if last_state.get(call_id) == state:
                 return None
             last_state[call_id] = state
-            mark = "❌" if state == "failed" else "✅" if state == "completed" else "🔧"
-            label = {"failed": "失败", "completed": "完成"}.get(state, "执行中")
+            mark = "❌" if state == "failed" else "✅" if state == "completed" else "⏳" if state == "pending" else "🔧"
+            label = {"failed": "失败", "completed": "完成", "pending": "等待执行"}.get(state, "执行中")
             return f"{mark} 工具{label}：{name}\n"
         if kind == "plan":
             entries = update.get("entries") or []

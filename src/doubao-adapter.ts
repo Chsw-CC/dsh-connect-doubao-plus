@@ -26,7 +26,7 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import { MAX_IMAGES_PER_TURN, MAX_IMAGE_BYTES } from './doubao-image-input.ts'
 import type { DoubaoShim } from './doubao-shim.ts'
-import { DOUBAO_STREAM_IDLE_TIMEOUT_MS, doubaoStreamIdleMs } from './doubao-http-response.ts'
+import { hostStreamIdleTimeoutMs } from './doubao-http-response.ts'
 import { assertSupportedPiAiVersion } from './pi-ai-version.ts'
 import {
   DOUBAO_CONTEXT_WINDOW,
@@ -298,7 +298,9 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
     displayName: providerName,
-    streamIdleTimeoutMs: doubaoStreamIdleMs(),
+    // The host validates this as a positive finite value; a disabled plugin
+    // budget (0) maps to 24 h there instead (see hostStreamIdleTimeoutMs).
+    streamIdleTimeoutMs: hostStreamIdleTimeoutMs(),
     // A failed turn may already have consumed quota or produced tool calls.
     retryPolicy: resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'dsh-connect-doubao-plus retryPolicy'),
     configuredMaxTokens: new Map(),

@@ -4,6 +4,18 @@
  * The settings card, HTTP routes and check-in timer are what a user needs to
  * diagnose and repair the installation, so an adapter failure must stay
  * isolated from their registration.
+ *
+ * Real-entry loading under a hoisted pi-ai@0.82.1 was verified out-of-band
+ * (CodeRabbit review, 2026-12-28): that release's dist/index.js re-exports
+ * `createProvider` (`export * from "./models.js"`, declared in
+ * dist/models.js) and its `./api/*` export wildcard covers
+ * `api/openai-completions.lazy` (dist/api/openai-completions.lazy.js exports
+ * `openAICompletionsApi`). Both static imports in doubao-adapter.ts resolve,
+ * so the module loads, the version assertion inside createDoubaoAdapter runs
+ * under the isolation try/catch tested here, and the settings card and routes
+ * still register. This test mocks the adapter module, so it covers the
+ * RUNTIME-failure half of the isolation; the export-surface half is the
+ * static check recorded above.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 

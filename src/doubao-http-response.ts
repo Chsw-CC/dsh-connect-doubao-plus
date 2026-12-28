@@ -23,6 +23,22 @@ export function doubaoStreamIdleMs(): number {
   return Number.isFinite(n) && n >= 0 ? n : DOUBAO_STREAM_IDLE_TIMEOUT_MS
 }
 
+/**
+ * The budget to hand the HOST's stream watchdog. `@deepseek-ai/dsh-llm-pi-ai`
+ * validates `streamIdleTimeoutMs` as a POSITIVE finite value (and rejects
+ * anything above its internal timer cap): passing the plugin's own 0
+ * ("disabled") there throws during provider registration. Map 0 to 24 h —
+ * far beyond any real stream-idle gap, and safely under the host's cap — so
+ * `DSH_DOUBAO_REQUEST_IDLE_MS=0` disables the plugin's own lifecycle timer
+ * without breaking the host (CodeRabbit review, 2026-12-28).
+ */
+export const HOST_STREAM_IDLE_DISABLED_MS = 86_400_000
+
+export function hostStreamIdleTimeoutMs(): number {
+  const ms = doubaoStreamIdleMs()
+  return ms <= 0 ? HOST_STREAM_IDLE_DISABLED_MS : ms
+}
+
 export class DoubaoRequestTimeoutError extends Error {
   constructor(idleMs: number) {
     super(`豆包 ${Math.round(idleMs / 1000)} 秒内没有返回任何数据，已中止本次请求。`)

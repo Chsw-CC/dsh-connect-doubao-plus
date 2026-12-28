@@ -3429,7 +3429,15 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
   // `break` here — including the one just below, which fires the moment the end
   // marker lands — still closes the socket and stops the upstream turn.
   try {
-    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+    for await (const frame of readFrames(reader, {
+      firstEventMs,
+      idleMs,
+      // Doubao's SSE heartbeats are parsed as frames but carry no answer
+      // text; without this hook a heartbeat-only stretch would never renew
+      // the shim's request-lifecycle idle timer even though the socket is
+      // alive (CodeRabbit review, 2026-12-28).
+      onChunk: () => { callbacks?.onEvent?.('doubao-activity') },
+    })) {
       handle(frame)
       if (ended) break
     }

@@ -289,6 +289,19 @@ class TestStepFormatter(unittest.TestCase):
         # An update before any status arrives has nothing to show yet.
         self.assertIsNone(fmt({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read"}))
 
+    def test_pending_is_distinct_from_in_progress(self):
+        fmt = create_step_formatter()
+        # ACP v1 `pending` means the call has not started executing yet.
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "pending"}),
+            "⏳ 工具等待执行：Bash\n",
+        )
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress"}),
+            "🔧 工具执行中：Bash\n",
+        )
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress"}))
+
     def test_kind_fallback_and_unknown_calls(self):
         fmt = create_step_formatter()
         self.assertEqual(

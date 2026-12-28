@@ -488,7 +488,15 @@ export async function gatewayStreamChat(
   const firstEventMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS', 240_000)
   const idleMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_IDLE_MS', 1_800_000)
   try {
-    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+    for await (const frame of readFrames(reader, {
+      firstEventMs,
+      idleMs,
+      // Any socket activity — data frames OR `: keepalive` comments — renews
+      // the shim's request-lifecycle idle timer. The frame parser drops
+      // comments, so without this a heartbeat-only turn would still be
+      // aborted by the lifecycle budget even though the socket is alive.
+      onChunk: () => { options.callbacks?.onEvent?.('gateway-activity') },
+    })) {
       handleEvent(frame.data)
     }
   } catch (error) {

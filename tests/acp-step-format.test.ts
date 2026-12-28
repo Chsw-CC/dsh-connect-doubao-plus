@@ -45,6 +45,17 @@ describe('createAcpStepFormatter', () => {
     expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'Read' })).toBeNull()
   })
 
+  it('distinguishes pending from in_progress', () => {
+    const format = createAcpStepFormatter()
+    // ACP v1 `pending` means the call has not started executing yet.
+    expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c1', title: 'Bash', status: 'pending' }))
+      .toBe('⏳ 工具等待执行：Bash\n')
+    // The real start still shows up after pending, and repeated states dedupe.
+    expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress' }))
+      .toBe('🔧 工具执行中：Bash\n')
+    expect(format({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress' })).toBeNull()
+  })
+
   it('falls back to the tool kind when no title arrives', () => {
     const format = createAcpStepFormatter()
     expect(format({ sessionUpdate: 'tool_call', toolCallId: 'c2', kind: 'execute', status: 'in_progress' }))
