@@ -506,11 +506,27 @@ def probe_cdp(base: str, timeout: float = 2.0):
 
 def find_doubao_exe() -> Path | None:
     cands = []
+    env = (os.environ.get("DOUBAO_EXE_PATH") or "").strip()
+    if env:
+        cands.append(Path(env))
+    if os.name == "nt":
+        try:
+            import winreg
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\App Paths\Doubao.exe") as key:
+                        path = str(winreg.QueryValue(key, None) or "").strip().strip('"')
+                    if path:
+                        cands.append(Path(path))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local")
     cands.append(Path(local) / "Doubao" / "Application" / "app" / "Doubao.exe")
     cands.append(Path(local) / "DoubaoWork" / "Application" / "app" / "DoubaoWork.exe")
     for c in cands:
-        if c.exists():
+        if c.is_file():
             return c
     return None
 
@@ -523,7 +539,7 @@ def launch_doubao_cdp(port: int, user_data_dir: str | None = None, wait_seconds:
     """
     exe = find_doubao_exe()
     if exe is None:
-        raise IdentityError("未找到豆包客户端 Doubao.exe（%LOCALAPPDATA%\\Doubao\\Application\\app\\Doubao.exe）")
+        raise IdentityError("未找到豆包客户端 Doubao.exe（可用 DOUBAO_EXE_PATH 指定 exe 路径）")
     base = f"http://127.0.0.1:{port}"
     if probe_cdp(base, timeout=1.0):
         return base
