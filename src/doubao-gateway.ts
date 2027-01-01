@@ -27,6 +27,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { homeDir } from './doubao-profile.ts'
 import { DOUBAO_DEFAULT_MODEL_ID, DOUBAO_IMAGE_MODEL_ID, SKILL_CARRIER_MODEL_ID } from './doubao-catalog.ts'
+import { readFrames, StreamParseOverflowError, StreamSilenceError } from './doubao-stream.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 import type {
   ChatRequestOptions,
@@ -41,6 +43,16 @@ export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18791'
 export const GATEWAY_CONFIG_PATH = (): string => process.env.DOUBAO_GW_CONFIG ?? join(homeDir(), '.dsh', 'doubao-gw.json')
 
 import { rememberGatewayConversation } from './doubao-cli-handoff.ts'
+
+/** Env-tunable millisecond budget; `0` disables. Malformed values fall back. */
+function gatewayEnvMs(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  if (raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  // Above MAX_TIMER_DELAY_MS, Node clamps the setTimeout to 1 ms: an
+  // out-of-range value would abort immediately, not wait longer.
+  return Number.isFinite(n) && n >= 0 && n <= MAX_TIMER_DELAY_MS ? n : fallback
+}
 
 export interface GatewayConfig {
   url: string
@@ -249,6 +261,7 @@ function gatewayFailure(
   retryAfterSeconds?: number,
 ): DoubaoUpstreamError {
   let code = ''
+  let numericCode: number | undefined
   let kind = ''
   let message = ''
   try {
@@ -256,6 +269,11 @@ function gatewayFailure(
     if (parsed.error !== undefined) {
       if (typeof parsed.error.message === 'string') message = parsed.error.message
       if (typeof parsed.error.code === 'string') code = parsed.error.code
+      // CodeRabbit round 25: the producer (_SseWriter.error) fills `code` with
+      // `error.code or error.kind`, which can be a NUMERIC Doubao business code
+      // (e.g. 710020202) rather than a string kind. Preserve it so a terminal
+      // business rejection wrapped in an SSE error frame is not flattened.
+      if (typeof parsed.error.code === 'number') numericCode = parsed.error.code
       if (typeof parsed.error.upstream?.kind === 'string') kind = parsed.error.upstream.kind
     }
   } catch {
@@ -265,6 +283,30 @@ function gatewayFailure(
   const retry = retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
     ? { retryAfterMs: retryAfterSeconds * 1000 }
     : {}
+  // CodeRabbit round 25/26: classify the known terminal NUMERIC business codes so
+  // a business rejection carried in an SSE error frame (synthetic 502) is not
+  // flattened into a generic retryable upstream 5xx and resent by the dispatch
+  // layer. Setting only the code lets classifyDoubaoFailure derive the terminal
+  // kind from its code rules; 710020202 (invalid param) has no kind rule of its
+  // own and is caught by isInvalidParamFailure in the dispatch gate.
+  switch (numericCode) {
+    case 710020202:
+      return new ErrorCtor(message, 710020202, false, { httpStatus: status, kind: 'upstream' })
+    case 710022004:
+      // CodeRabbit round 26: 710022004 doubles as the slider-verify challenge and
+      // plain throttling. upstream.kind disambiguates (verify → rate_limited so
+      // the user is sent to clear the slider, else throttled to pause the
+      // account), mirroring the string-code cases below. Both stay non-retryable.
+      return kind === 'verify'
+        ? new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited', ...retry })
+        : new ErrorCtor(message, 710022004, false, { httpStatus: status, kind: 'throttled', ...retry })
+    case 710012001:
+    case 712017004:
+    case 710010702:
+      return new ErrorCtor(message, numericCode, false, { httpStatus: status })
+    default:
+      break
+  }
   switch (code) {
     case 'upstream_verify_required':
       return new ErrorCtor(message, 710022004, true, { httpStatus: status, kind: 'rate_limited', ...retry })
@@ -411,24 +453,49 @@ export async function gatewayStreamChat(
   const images: DoubaoImage[] = []
   const seenUrls = new Set<string>()
   let accepted = false
+  let turnIdsPublished = false
+  /**
+   * Publish the synthetic gateway ACK (used by the shim's turn stopper) only
+   * after a callback REPORTED an actual delivery (CodeRabbit round 18).
+   * Publishing it on the first undelivered delta made the shim clear a claimed
+   * turn id on retry while the abandoned turn was never stopped; an
+   * undelivered attempt now has no turn id to clear, and a retry after a
+   * timeout cannot orphan it. onAccepted still fires at the first event so
+   * buffered prose can flush.
+   */
+  const publishTurnIds = (): void => {
+    if (turnIdsPublished) return
+    turnIdsPublished = true
+    options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
+  }
+  /**
+   * Set when a callback REPORTED the delta was written to the end client
+   * (CodeRabbit rounds 14/15): the local buffers and the cached image URLs are
+   * NOT client-visible — images ship with the RESULT after a successful
+   * return, non-stream callers get no onText/onThinking at all, and an
+   * activity-only listener reports nothing. The partial-answer check in the
+   * transport catch counts THIS.
+   */
+  let deliveredViaCallbacks = false
+  /**
+   * CodeRabbit round 27: set when the gateway's `doubao_tool_activity` frame
+   * arrives — the turn already ran a REAL tool (a side effect). A later stream
+   * failure WITHOUT an error frame (connection reset, silence timeout) carries
+   * no truncated flag, so this is what stops the dispatch resend from
+   * re-running the tool.
+   */
+  let toolActivity = false
   const accept = (): void => {
     if (accepted) return
     accepted = true
-    options.callbacks?.onAccepted?.()
-    options.callbacks?.onTurnIds?.({ conversationId: 'doubao-gw', questionId: `doubao-gw-${randomUUID()}` })
+    if (options.callbacks?.onAccepted?.() === true) deliveredViaCallbacks = true
   }
-  const handleEvent = (raw: string): void => {
-    const dataLines: string[] = []
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trimEnd()
-      if (trimmed.startsWith('data:')) dataLines.push(trimmed.slice(5).trimStart())
-    }
-    if (dataLines.length === 0) return
-    const data = dataLines.join('\n').trim()
-    if (data === '' || data === '[DONE]') return
+  const handleEvent = (data: string): void => {
+    const trimmed = data.trim()
+    if (trimmed === '' || trimmed === '[DONE]') return
     let payload: unknown
     try {
-      payload = JSON.parse(data)
+      payload = JSON.parse(trimmed)
     } catch {
       return
     }
@@ -438,12 +505,29 @@ export async function gatewayStreamChat(
       choices?: unknown
       doubao_images?: unknown
       doubao_conversation_id?: unknown
+      doubao_tool_activity?: unknown
     }
     if (typeof record.doubao_conversation_id === 'string' && record.doubao_conversation_id !== '') {
       conversationId = record.doubao_conversation_id
     }
+    if (record.doubao_tool_activity === true) toolActivity = true
     if (record.error !== undefined) {
-      throw gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
+      const failure = gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
+      // CodeRabbit round 25: the gateway marks an error truncated when the turn
+      // already ran a tool (a real side effect) or delivered answer content
+      // before failing. A dispatch resend would re-execute the tool or repeat
+      // output, so carry the flag onto the error — the gateway dispatch retry
+      // honors !error.truncated.
+      const errRec = record.error as { truncated?: unknown }
+      if (errRec.truncated === true) {
+        throw new ErrorCtor(failure.message, failure.code, failure.rateLimited, {
+          ...(failure.kindHint === undefined ? {} : { kind: failure.kindHint }),
+          ...(failure.httpStatus === undefined ? {} : { httpStatus: failure.httpStatus }),
+          ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+          truncated: true,
+        })
+      }
+      throw failure
     }
     if (Array.isArray(record.doubao_images)) {
       let fresh = false
@@ -468,40 +552,84 @@ export async function gatewayStreamChat(
       if (typeof delta.reasoning_content === 'string' && delta.reasoning_content !== '') {
         accept()
         reasoning += delta.reasoning_content
-        options.callbacks?.onThinking?.(delta.reasoning_content)
+        if (options.callbacks?.onThinking?.(delta.reasoning_content) === true) {
+          deliveredViaCallbacks = true
+          publishTurnIds()
+        }
       }
       if (typeof delta.content === 'string' && delta.content !== '') {
         accept()
         content += delta.content
-        options.callbacks?.onText?.(delta.content, 'chunk')
+        if (options.callbacks?.onText?.(delta.content, 'chunk') === true) {
+          deliveredViaCallbacks = true
+          publishTurnIds()
+        }
       }
     }
   }
 
-  const decoder = new TextDecoder()
-  let buffer = ''
+  // Per-read idle budgets, the rule magpie-doubao-work-auth settled on: every
+  // chunk the gateway sends renews the deadline, so a long task that only
+  // occasionally emits is never cut off mid-run; a dead socket still surfaces
+  // instead of hanging the turn forever. Both are env-tunable; 0 disables.
+  const firstEventMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS', 240_000)
+  const idleMs = gatewayEnvMs('DSH_DOUBAO_GATEWAY_IDLE_MS', 1_800_000)
   try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let boundary = buffer.indexOf('\n\n')
-      while (boundary !== -1) {
-        const raw = buffer.slice(0, boundary)
-        buffer = buffer.slice(boundary + 2)
-        handleEvent(raw)
-        boundary = buffer.indexOf('\n\n')
-      }
+    for await (const frame of readFrames(reader, {
+      firstEventMs,
+      idleMs,
+      // Any socket activity — data frames OR `: keepalive` comments — renews
+      // the shim's request-lifecycle idle timer. The frame parser drops
+      // comments, so without this a heartbeat-only turn would still be
+      // aborted by the lifecycle budget even though the socket is alive.
+      onChunk: () => { options.callbacks?.onEvent?.('gateway-activity') },
+    })) {
+      // [DONE] terminates the OpenAI stream: stop reading and let the
+      // generator cleanup cancel the body. Trailing keepalive/garbage (or an
+      // overflow with no newline) must not turn a completed answer into an
+      // error (CodeRabbit PR #33).
+      if (frame.data.trim() === '[DONE]') break
+      handleEvent(frame.data)
     }
-    buffer += decoder.decode()
-    if (buffer.trim() !== '') handleEvent(buffer)
   } catch (error) {
+    // Once the client has seen output, EVERY later failure is a truncated
+    // answer — not only silence/overflow (CodeRabbit round 16). A generic
+    // socket reset (or an SSE error frame) after a delivered delta must not
+    // stay retryable/transport: the dispatch retry would resend the turn and
+    // repeat visible output. Drop transport/httpStatus and keep only the
+    // classification metadata. With nothing delivered, silence/overflow and
+    // transport resets remain retryable recoveries.
+    // CodeRabbit round 27: a recorded TOOL ACTIVITY (the gateway's
+    // doubao_tool_activity frame) is a real side effect, exactly like
+    // delivered output — a resend would re-run the tool. Every failure after
+    // it is truncated, not only ones carrying an error frame.
+    if ((deliveredViaCallbacks || toolActivity) && options.signal?.aborted !== true) {
+      const upstream = error instanceof Error && error.name === 'DoubaoUpstreamError'
+        ? error as DoubaoUpstreamError
+        : undefined
+      const message = upstream?.message ?? ((error as Error)?.message ?? String(error))
+      throw new ErrorCtor(message, upstream?.code, upstream?.rateLimited === true, {
+        ...(upstream?.kindHint === undefined ? {} : { kind: upstream.kindHint }),
+        ...(upstream?.retryAfterMs === undefined ? {} : { retryAfterMs: upstream.retryAfterMs }),
+        truncated: true,
+      })
+    }
+    if (error instanceof StreamSilenceError || error instanceof StreamParseOverflowError) {
+      // Partial-answer contract (CodeRabbit PR #33, major): a silence timeout
+      // or an overflow is a TRANSPORT failure, not a risk-control hit — the
+      // old conversion passed `retryable` into the `rateLimited` slot, cooling
+      // the account for minutes as if the slider had fired. Delivered via
+      // callbacks / tool activity is handled above; nothing delivered →
+      // retryable transport failure.
+      throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
+    }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
     if (options.signal?.aborted === true) throw error
-    throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, {
-      transport: true,
-      kind: 'network',
-    })
+    // CodeRabbit round 27: a bare stream-read failure after tool activity is
+    // truncated (side effect already ran), not a retryable transport error.
+    throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, toolActivity
+      ? { truncated: true }
+      : { transport: true, kind: 'network' })
   } finally {
     try {
       reader.releaseLock()

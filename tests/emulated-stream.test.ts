@@ -372,4 +372,73 @@ describe('emulated turns stream their prose', () => {
     }
     expect(contentSoFar()).toContain(prose.slice(0, 8))
   }, 20_000)
+
+  it('clears buffered prose held by tool emulation before a task-mode fallback', async () => {
+    // CodeRabbit round 18: the first direct attempt emits OLD before any ACK
+    // while tool emulation holds it in pendingText (onText returns false).
+    // A task-runtime error then plans the plain-chat fallback; switching the
+    // plan must call onRetry so the recovery ACK cannot flush the abandoned
+    // attempt's OLD text before the new answer.
+    let chatCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as RequestInfo | URL, init)
+      if (url.includes('/quota/summary/')) {
+        return new Response(JSON.stringify({ data: { window_limit_section: { usage_exhausted: false } } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/chat/completion')) {
+        chatCalls += 1
+        if (chatCalls === 1) {
+          return new Response(
+            answers('OLD')
+              + frame('STREAM_ERROR', { error_code: 710010702, error_msg: 'agent_err_real_answer' }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          )
+        }
+        return new Response(
+          frame('SSE_ACK', { ack_client_meta: { conversation_id: 'conv-fallback' }, query_list: [{ question_id: 'q-fallback' }] })
+            + answers('NEW')
+            + frame('SSE_REPLY_END', { end_type: 1 }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+      }
+      throw new Error(`unexpected fetch in test: ${url}`)
+    }))
+
+    shim = createDoubaoShim({ resolveCredentials: () => credentials, toolEmulation: () => true })
+    const base = await shim.baseUrl()
+    const res = await realFetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${shim.token()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: '5',
+        stream: true,
+        tools: [{
+          type: 'function',
+          function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: {} } },
+        }],
+        messages: [{ role: 'user', content: '检查一下仓库状态' }],
+      }),
+    })
+    expect(res.status).toBe(200)
+    const raw = await res.text()
+    const content = raw.split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).trim())
+      .filter((data) => data !== '' && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as Record<string, any>)
+      .map((chunk) => chunk.choices?.[0]?.delta?.content)
+      .filter((value): value is string => typeof value === 'string')
+      .join('')
+    expect(chatCalls).toBe(2)
+    // CodeRabbit round 28: assert EXACTLY. `toContain('NEW')` also accepts a
+    // fallback path that flushes the buffered text and then replays the final
+    // result (`NEWNEW`) — the duplicated answer would reach the client while
+    // every other assertion still passes.
+    expect(content).toBe('NEW')
+    expect(content).not.toContain('OLD')
+  })
 })

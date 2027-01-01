@@ -1091,7 +1091,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   }
 
 /** Translate one Doubao failure into the OpenAI error envelope pi-ai expects. */
-  function writeFailure(res: ServerResponse, error: unknown): void {
+  function writeFailure(res: ServerResponse, error: unknown, clientRetryable?: boolean): void {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
     if (res.writableEnded || res.destroyed) return
@@ -1115,7 +1115,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // stream is not. Only genuinely transient failures may carry a retryable
     // code, otherwise a slider challenge would burn the whole retry budget
     // before failing, and an internal bug would look like a timeout.
-    const retryable = isRetryableFailure(error)
+    //
+    // `clientRetryable` lets a non-idempotent caller (image generation) suppress
+    // the hint even when the failure carries `transport`: the task may already
+    // be submitted and billed, and a client resubmit would regenerate it.
+    const retryable = clientRetryable ?? isRetryableFailure(error)
     const retryAfterMs = error instanceof DoubaoUpstreamError ? error.retryAfterMs : undefined
     if (!res.headersSent) res.setHeader('x-should-retry', retryable ? 'true' : 'false')
     writeOpenAIError(res, status, errorCodeFor(kind, retryable), message, { retryable, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) })
@@ -1376,7 +1380,12 @@ function createTurnStopper(): {
         const status = failure.kindHint === 'timeout' ? 504 : 502
         writeOpenAIError(res, status, failure.kindHint === 'timeout' ? 'timeout' : 'upstream_error', failure.message)
       } else if (failure instanceof DoubaoUpstreamError || failure instanceof DoubaoRequestTimeoutError) {
-        writeFailure(res, failure)
+        // CodeRabbit round 24: image generation is non-idempotent and the
+        // plugin runs no internal retry for image turns. An upstream timeout
+        // here may mean the task was already submitted and billed, so the
+        // client must not be told to resubmit (x-should-retry stays false) —
+        // even when the failure carries `transport` from the gateway path.
+        writeFailure(res, failure, false)
       } else {
         writeOpenAIError(res, 502, 'upstream_error', failure instanceof Error ? failure.message : String(failure))
       }
@@ -1611,7 +1620,43 @@ function createTurnStopper(): {
     // failure): normal completion never aborts this signal.
     lifecycle.signal.addEventListener('abort', () => stopActiveTurn('abandoned'), { once: true })
 
+    /**
+     * Drop everything buffered for the current upstream attempt (CodeRabbit
+     * round 16). Used when switching accounts and when the transport retries an
+     * undelivered turn: any text that actually reached the client prevents that
+     * retry, so per-attempt accumulators can safely start over.
+     */
+    const resetAttemptBuffers = (): void => {
+      // CodeRabbit round 18: an attempt that received SSE_ACK owns a
+      // server-side turn even when its prose is still buffered (nothing
+      // reached the client yet, so a transport retry is allowed). Closing the
+      // response socket does NOT stop that generation — send break_stream_msg
+      // while its ids and credentials are still present, BEFORE reset()
+      // forgets them. stoppedTurnKey dedupes if abort/fallback later targets
+      // the same turn.
+      stopActiveTurn('retry')
+      notifyRaw = ''
+      chunkRaw = ''
+      liveRaw = ''
+      pendingText = ''
+      fenceStarted = false
+      quotaNoticeOpen = false
+      quotaNoticePending = ''
+      sawUpstreamOutput = false
+      sawVisibleReasoning = false
+      // The new attempt opens its own turn: stale acceptance/stop ids would
+      // suppress this attempt's acceptance flush and target the old turn.
+      turnAccepted = false
+      stopper.reset()
+    }
+
     const callbacks = {
+      // ANY upstream event renews the request lifecycle's idle timer: a
+      // silent tool execution (ACP) or a quiet stretch of a long task must
+      // not be mistaken for a stalled upstream and aborted mid-run.
+      onEvent: () => {
+        lifecycle.onActivity()
+      },
       // Private reasoning is forwarded as `reasoning_content`, the field
       // OpenAI-compatible clients read for it. It is NOT mixed into
       // `content`: a client that does not understand it simply ignores it,
@@ -1627,6 +1672,9 @@ function createTurnStopper(): {
         // with the fallback turn without the client seeing it twice.
         sendRole()
         sendChunk({ choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] })
+        // Report the write: the transports use this to tell "the client has
+        // seen this" from "the turn merely produced it" (CodeRabbit round 15).
+        return true
       },
       onText: (delta: string, source?: 'notify' | 'chunk') => {
         lifecycle.onActivity()
@@ -1640,6 +1688,11 @@ function createTurnStopper(): {
         const fresh = raw.startsWith(liveRaw) ? raw.slice(liveRaw.length) : ''
         liveRaw = raw
         acceptGuardedText(fresh)
+        // Report delivery ONLY once text actually reached the client
+        // (CodeRabbit round 16): the quota-notice guard, tool-fence tail and
+        // leading-whitespace drops keep visibleContentSent false, so a later
+        // timeout stays retryable instead of becoming a truncated answer.
+        return visibleContentSent
       },
       onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
         stopper.onTurnIds(ids, accounting.credentials)
@@ -1649,6 +1702,10 @@ function createTurnStopper(): {
           turnAccepted = true
           flushEmulatedText()
         }
+        // The ACK can be the event that flushes buffered prose to the client
+        // (CodeRabbit round 17): report the ACTUAL delivery state, not the
+        // return value of the earlier onText call that only buffered it.
+        return visibleContentSent
       },
       // The desktop bridge has no thread id, so it reports acceptance itself.
       // Without this an emulated desktop turn held its prose until the task
@@ -1658,6 +1715,15 @@ function createTurnStopper(): {
           turnAccepted = true
           flushEmulatedText()
         }
+        // The acceptance can flush buffered prose (CodeRabbit round 21):
+        // report the actual delivery state, not merely that the callback ran.
+        return visibleContentSent
+      },
+      // The transport discarded an undelivered retryable attempt and is
+      // resending the turn with this same callback object. Buffered text from
+      // the failed attempt must not leak into the retry (CodeRabbit round 16).
+      onRetry: () => {
+        resetAttemptBuffers()
       },
     }
     // Rebound when the turn moves to another account: see `freshTurnFor`.
@@ -1705,20 +1771,9 @@ function createTurnStopper(): {
           attemptPrompt = freshTurnFor(parsed, accounting.emulatedContractText)
           accounting.isContinuationTurn = false
           accounting.cachedPrefixMessages = 0
-          // The next account starts a new reply: drop the held prefix and all
+          // The next attempt starts a new reply: drop the held prefix and all
           // per-stream accumulation from the attempt that just failed.
-          notifyRaw = ''
-          chunkRaw = ''
-          liveRaw = ''
-          quotaNoticeOpen = false
-          quotaNoticePending = ''
-          sawUpstreamOutput = false
-          sawVisibleReasoning = false
-          // The new account opens its own thread: the old ACK and stopper state
-          // describe a turn that no longer exists, and leaving them set would
-          // suppress this account's own acceptance flush and stop request.
-          turnAccepted = false
-          stopper.reset()
+          resetAttemptBuffers()
           continue
         }
         // Nothing visible has gone out, so a relabel is still safe: an oversized
@@ -2282,6 +2337,16 @@ function createTurnStopper(): {
           onEvent: onActivity,
           onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }): void => {
             stopper.onTurnIds(ids, accountState.credentials)
+          },
+          // CodeRabbit round 29: the INNER transport (doubao-upstream dispatch)
+          // can resend an ACKed-but-undelivered attempt on its own, and without
+          // this callback the resend was invisible here — the new ACK overwrote
+          // the stopper's recorded ids while the old generation kept running
+          // server-side (burning quota). Stop the recorded turn before the
+          // inner resend goes out, mirroring the streaming path's reset.
+          onRetry: (): void => {
+            stopActiveTurn('inner-dispatch-retry')
+            stopper.reset()
           },
         }
         signal.addEventListener('abort', () => stopActiveTurn('abandoned-nonstream'), { once: true })

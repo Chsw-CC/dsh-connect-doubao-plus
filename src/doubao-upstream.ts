@@ -25,6 +25,7 @@ import { hostname, homedir, tmpdir } from 'node:os'
 import { homeDir } from './doubao-profile.ts'
 import { quotaNoticeBackoffMs, spentNotice } from './doubao-quota-notice.ts'
 import {
+  nextAttempt,
   pageEligible,
   planAttempts,
   primaryEgress,
@@ -37,6 +38,7 @@ import {
   readFrames,
   settleStream,
   StreamSilenceError,
+  StreamParseOverflowError,
   type StreamFrame,
 } from './doubao-stream.ts'
 import {
@@ -50,6 +52,7 @@ import {
   browserRelayEnabled,
 } from './doubao-browser-relay.ts'
 import { gatewayProbe, gatewayStreamChat } from './doubao-gateway.ts'
+import { MAX_TIMER_DELAY_MS } from './doubao-http-response.ts'
 import { managedEgress, transportMode } from './doubao-transport.ts'
 import { acpStreamChat } from './doubao-acp-chat.ts'
 import {
@@ -1382,13 +1385,29 @@ export interface StreamCallbacks {
    * {@link assembleReplyText} de-duplicates, so a listener that streams live
    * needs the difference: a cumulative chunk re-sends the notify opening, and
    * forwarding both would show the first sentence twice.
+   *
+   * RETURN CONTRACT (CodeRabbit rounds 15/16): return `true` once visible
+   * output from THIS turn has actually been written to the END CLIENT. The
+   * transports use it to tell "the client has seen this" from "this turn
+   * merely produced it" — buffered text (quota-notice guard, tool fence,
+   * leading whitespace), a non-stream caller's buffers and an activity-only
+   * listener (image requests pass onText as an activity ping) are NOT
+   * delivery. Callback EXISTENCE alone must not decide truncation/retry
+   * semantics.
    */
-  onText?: (delta: string, source?: 'notify' | 'chunk') => void
-  /** Private reasoning deltas (deep-think turns); never part of the answer. */
-  onThinking?: (delta: string) => void
+  onText?: (delta: string, source?: 'notify' | 'chunk') => boolean | void
+  /** Private reasoning deltas (deep-think turns); never part of the answer. Same return contract as onText. */
+  onThinking?: (delta: string) => boolean | void
   onEvent?: (event: string) => void
-  /** Turn identity from `SSE_ACK`; feeds the server-side stop request. */
-  onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => void
+  /**
+   * Turn identity from `SSE_ACK`; feeds the server-side stop request.
+   *
+   * RETURN CONTRACT (CodeRabbit round 17): return `true` when this acceptance
+   * ALSO wrote previously buffered text/reasoning to the end client (the shim
+   * flushes pre-ACK prose here). Callback existence or a local buffer alone is
+   * not delivery.
+   */
+  onTurnIds?: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => boolean | void
   /**
    * The upstream has accepted this turn and will produce output.
    *
@@ -1396,8 +1415,19 @@ export interface StreamCallbacks {
    * acceptance here instead. Without it the shim's emulated-turn guard held the
    * prose until the task finished, because `onTurnIds` — the only other "the
    * turn is accepted" event — never fired on that egress.
+   *
+   * RETURN CONTRACT (CodeRabbit round 21): return `true` when this acceptance
+   * also wrote previously buffered content to the end client (same contract as
+   * onTurnIds). Callback existence alone is not delivery.
    */
-  onAccepted?: () => void
+  onAccepted?: () => boolean | void
+  /**
+   * The transport discarded an undelivered retryable attempt and is starting
+   * over with the same callbacks. Callers must drop per-attempt buffered state
+   * (quota-notice guard, tool-fence tail, partial text accumulators); any text
+   * already reported as delivered prevents this retry in the first place.
+   */
+  onRetry?: () => void
 }
 
 /**
@@ -2486,29 +2516,179 @@ export async function streamChat(
   // CodeRabbit: ACP handles text chat only — the CLI does not implement the
   // imageGen skill and would return no images, so image generation stays on the
   // HTTP gateway path even when ACP is the default transport.
+  const trackDelivery = (callbacks: StreamCallbacks | undefined): {
+    callbacks: StreamCallbacks | undefined
+    delivered: () => boolean
+    reset: () => void
+  } => {
+    if (callbacks === undefined) {
+      return { callbacks: undefined, delivered: () => false, reset: () => {} }
+    }
+    let delivered = false
+    const tracked: StreamCallbacks = {
+      ...callbacks,
+      ...(callbacks.onText === undefined
+        ? {}
+        : {
+            onText: (delta: string, source?: 'notify' | 'chunk') => {
+              const written = callbacks.onText?.(delta, source)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+      ...(callbacks.onThinking === undefined
+        ? {}
+        : {
+            onThinking: (delta: string) => {
+              const written = callbacks.onThinking?.(delta)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+      // An acceptance callback can FLUSH buffered prose and report that write
+      // through its return value (CodeRabbit round 19). Track it too: the
+      // dispatch retry must not resend once any callback confirmed delivery,
+      // regardless of which callback did it or in what order.
+      ...(callbacks.onTurnIds === undefined
+        ? {}
+        : {
+            onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }) => {
+              const written = callbacks.onTurnIds?.(ids)
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+      ...(callbacks.onAccepted === undefined
+        ? {}
+        : {
+            onAccepted: () => {
+              const written = callbacks.onAccepted?.()
+              if (written === true) delivered = true
+              return written
+            },
+          }),
+    }
+    return { callbacks: tracked, delivered: () => delivered, reset: () => { delivered = false } }
+  }
+
   const mode = transportMode()
-  const isImageGen = options.skill === 'imageGen'
-  if (mode === 'acp' && !isImageGen) return acpStreamChat(prompt, options, DoubaoUpstreamError)
-  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) return gatewayStreamChat(prompt, options, DoubaoUpstreamError)
+  // CodeRabbit round 29: the IMAGE MODEL alone marks an image turn —
+  // withImagePrefix rewrites the prompt for `modelKey: DOUBAO_IMAGE_MODEL_ID`
+  // even without `skill: 'imageGen'`, and the gateway serves the same model as
+  // image generation. Image generation is non-idempotent, so the no-resend
+  // protection must key off BOTH signals, not just the skill.
+  const isImageGen = options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
+  if (mode === 'acp' && !isImageGen) {
+    // An ACP timeout BEFORE any output reached the client is recoverable too
+    // (CodeRabbit round 16): resend once. Only 504 network/timeout failures
+    // qualify — an RPC error after tool side effects (or a missing CLI) must
+    // not re-run the turn. The delivered flag (not just error.truncated) is the
+    // final guard against repeating visible output.
+    const track = trackDelivery(options.callbacks)
+    let acpAttempt = 0
+    for (;;) {
+      try {
+        return await acpStreamChat(
+          prompt,
+          track.callbacks === undefined ? options : { ...options, callbacks: track.callbacks },
+          DoubaoUpstreamError,
+        )
+      } catch (error) {
+        if (acpAttempt === 0
+          && !track.delivered()
+          && error instanceof DoubaoUpstreamError
+          && !error.truncated
+          && error.kindHint === 'network'
+          && error.httpStatus === 504
+          && isRetryableFailure(error)) {
+          acpAttempt += 1
+          track.reset()
+          options.callbacks?.onRetry?.()
+          continue
+        }
+        throw error
+      }
+    }
+  }
+  if (mode === 'gateway' || (mode === 'acp' && isImageGen)) {
+    // A gateway failure BEFORE anything reached the client is recoverable —
+    // resend once instead of surfacing it (path instruction: "a failure the
+    // plugin can retry should not reach the user"; CodeRabbit rounds 15/16).
+    // Track the callback-reported delivery as well as error.truncated: a
+    // failure after confirmed delivery must never resend. Call onRetry before
+    // the second attempt so the shim drops buffered text from the failed turn.
+    // Image generation is NOT idempotent: an activity-only onText never
+    // reports delivery, and a resend would regenerate the image and charge
+    // the account twice (CodeRabbit round 20). Keep its own circuit breaker
+    // in charge instead of dispatching a retry here.
+    // Respect a gateway Retry-After hint before the one resend, with a short
+    // upper bound: a longer hint fails fast instead of blocking the turn.
+    const GATEWAY_RETRY_MAX_WAIT_MS = 5_000
+    const track = trackDelivery(options.callbacks)
+    let gatewayAttempt = 0
+    for (;;) {
+      try {
+        return await gatewayStreamChat(
+          prompt,
+          track.callbacks === undefined ? options : { ...options, callbacks: track.callbacks },
+          DoubaoUpstreamError,
+        )
+      } catch (error) {
+        if (!isImageGen
+          && gatewayAttempt === 0
+          && options.signal?.aborted !== true
+          && !track.delivered()
+          && error instanceof DoubaoUpstreamError
+          && !error.truncated
+          && isTransientGatewayFailure(error)) {
+          const waitMs = error.retryAfterMs
+          if (waitMs !== undefined && waitMs > GATEWAY_RETRY_MAX_WAIT_MS) throw error
+          if (waitMs !== undefined && waitMs > 0) await delay(waitMs, options.signal)
+          gatewayAttempt += 1
+          track.reset()
+          options.callbacks?.onRetry?.()
+          continue
+        }
+        throw error
+      }
+    }
+  }
   let emittedText = false
   let acknowledged = false
   const wrapped: StreamCallbacks = {
     onText: (delta, source) => {
-      if (delta) emittedText = true
-      options.callbacks?.onText?.(delta, source)
+      // Delivery is the OUTER callback seeing the delta AND reporting it was
+      // written to the client: a non-stream caller has none (nothing became
+      // client-visible, so a fallback repeats nothing), and an activity-only
+      // listener reports nothing (CodeRabbit round 15).
+      const written = options.callbacks?.onText?.(delta, source)
+      if (delta && written === true) emittedText = true
+      return written
     },
     // Reasoning is visible output too. A fallback after it would repeat the
     // thought process even when no answer prose happened to arrive first.
     onThinking: (delta) => {
-      if (delta) emittedText = true
-      options.callbacks?.onThinking?.(delta)
+      const written = options.callbacks?.onThinking?.(delta)
+      if (delta && written === true) emittedText = true
+      return written
     },
     onEvent: (event) => options.callbacks?.onEvent?.(event),
     // Forwarded like onThinking: without it the ids die in this wrapper and
     // the shim can never address a stop at the active turn.
     onTurnIds: (ids) => {
       acknowledged = true
-      options.callbacks?.onTurnIds?.(ids)
+      // An acceptance can flush buffered prose (CodeRabbit round 17): follow
+      // the callback's reported write so a later failure is classified as
+      // truncated instead of retrying a turn the client already saw.
+      const written = options.callbacks?.onTurnIds?.(ids)
+      if (written === true) emittedText = true
+      return written
+    },
+    onAccepted: () => {
+      acknowledged = true
+      const written = options.callbacks?.onAccepted?.()
+      if (written === true) emittedText = true
+      return written
     },
   }
   /**
@@ -2521,7 +2701,7 @@ export async function streamChat(
    * still be rescued onto a channel it was never allowed to use. `doubao-route.ts`
    * now owns that decision and this function only executes its plan.
    */
-  const facts: RouteFacts = {
+  let facts: RouteFacts = {
     taskMode: taskModeEnabled(options),
     skill: options.skill,
     modelKey: options.modelKey,
@@ -2534,10 +2714,12 @@ export async function streamChat(
     // the plan and the credentials must describe ONE channel.
     desktopEnabled: options.desktopBridge ?? desktopBridgeEnabled(),
   }
+  // Once task-fallback runs, every later attempt stays plain (CodeRabbit round 21).
+  let taskModeDropped = false
 
   /** Run ONE planned attempt on its egress, keeping the reader/abort plumbing. */
   const attempt = (plan: PlannedAttempt): Promise<DoubaoChatResult> => {
-    const taskMode = plan.dropsTaskMode ? false : facts.taskMode
+    const taskMode = plan.dropsTaskMode || taskModeDropped ? false : facts.taskMode
     const forceRelay = plan.egress === 'page'
     const execute = (): Promise<DoubaoChatResult> =>
       streamOnce(prompt, {
@@ -2552,7 +2734,7 @@ export async function streamChat(
   }
 
   /** A failure another egress could plausibly fix, as the planner sees it. */
-  const failureOf = (error: unknown): RouteFailure => ({
+  const failureOf = (error: unknown, egress: PlannedAttempt['egress']): RouteFailure => ({
     // A risk challenge on the direct path counts here; on the page path it does
     // not, because the page IS the rescue and a second one would just repeat.
     riskChallenge: isRiskChallengeFailure(error)
@@ -2563,13 +2745,36 @@ export async function streamChat(
       && !browserRelayEnabled(),
     taskRuntimeMissing: error instanceof DoubaoUpstreamError
       && (error.code === CODE_TASK_RUNTIME_UNAVAILABLE || /agent_err_real_answer/.test(error.message)),
+    // A direct attempt can fail with a recoverable transport error (silence
+    // timeout / parse overflow / refused connection) before any delivery or
+    // acknowledgement. That is eligible for ONE same-channel retry instead of
+    // reaching the user as an error they would have to retry themselves
+    // (CodeRabbit round 19). A truncated error or acknowledged turn is never
+    // eligible: planAttempts itself also refuses after emittedText/ack.
+    // Image generation is NOT idempotent: a resend regenerates and charges
+    // the account twice (CodeRabbit round 21).
+    //
+    // CodeRabbit round 23: only a DIRECT attempt's transport failure qualifies.
+    // A page-rescue transport error must not schedule a direct network retry —
+    // the direct channel's circuit breaker (opened by the original risk
+    // failure) would reject it and the local cooldown error would overwrite
+    // the page failure the user actually needs to hear about.
+    transientNetwork: egress === 'direct'
+      && !isImageGen
+      && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
+      && error instanceof DoubaoUpstreamError
+      && !error.truncated
+      && error.transport === true
+      && isRetryableFailure(error),
     emittedText,
     acknowledged,
   })
 
   let lastError: unknown
   let plan: PlannedAttempt = { egress: primaryEgress(facts), dropsTaskMode: false, reason: 'primary' }
-  // Each plan may run only once. A rejected fallback is terminal.
+  // Every recovery path runs at most once, but a failed recovery does not
+  // consume the chance of a DIFFERENT still-eligible path (CodeRabbit round 21).
+  const tried = new Set<PlannedAttempt['reason']>(['primary'])
   for (;;) {
     options.signal?.throwIfAborted()
     try {
@@ -2584,12 +2789,22 @@ export async function streamChat(
     } catch (error) {
       options.signal?.throwIfAborted()
       lastError = error
-      if (plan.reason !== 'primary') break
-      const next = planAttempts(facts, failureOf(error))[0]
+      const next = nextAttempt(facts, failureOf(error, plan.egress), tried)
       if (next === undefined) break
+      tried.add(next.reason)
+      if (next.reason === 'task-fallback') {
+        // The plain-mode retry and any later recovery stay out of task mode.
+        taskModeDropped = true
+        facts = { ...facts, taskMode: false }
+      }
       if (next.reason === 'risk-rescue') {
         process.stderr.write('[risk] 710022004 on the direct path; retrying this turn through the official page\n')
       }
+      // CodeRabbit round 18: the next planned attempt starts with a clean
+      // shim buffer. An undelivered emulated attempt can have held prose in
+      // `pendingText`; without onRetry the recovery ACK flushes that abandoned
+      // attempt's text before the new answer.
+      options.callbacks?.onRetry?.()
       plan = next
     }
   }
@@ -3077,12 +3292,34 @@ export async function consumeStream(
    * Two budgets, both env-tunable, 0 disables the watchdog:
    *   FIRST_EVENT   nothing at all has arrived yet (thinking/prefill is silent)
    *   IDLE          frames arrived, then the stream went quiet
+   *
+   * CodeRabbit round 24: envDuration accepts any non-negative finite number,
+   * but Node clamps a timer delay above 2^31-1 to 1 ms — an out-of-range env
+   * value would make the direct stream time out almost immediately (and the
+   * network retry would fail the same way). Cap the two stream budgets here;
+   * envDuration stays uncapped because the risk-cooldown durations use it too.
    */
-  const firstEventMs = envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000)
-  const idleMs = envDuration('DSH_DOUBAO_IDLE_MS', 240_000)
+  const capBudget = (ms: number): number => Math.min(ms, MAX_TIMER_DELAY_MS)
+  const firstEventMs = capBudget(envDuration('DSH_DOUBAO_FIRST_EVENT_MS', 120_000))
+  const idleMs = capBudget(envDuration('DSH_DOUBAO_IDLE_MS', 240_000))
   const texts: string[] = []
   /** Text carried by STREAM_MSG_NOTIFY instead of by chunk deltas. */
   const notifyTexts: string[] = []
+  /**
+   * Callback delivery flags (CodeRabbit round 15): set when a callback
+   * REPORTED the delta was written to the end client. Local buffers are not
+   * delivery — a non-stream caller's buffers never became client-visible, and
+   * an activity-only listener (image requests) writes nothing.
+   */
+  let deliveredText = false
+  let deliveredReasoning = false
+  /**
+   * Set when SSE_ACK confirms the task (CodeRabbit round 24). An acknowledged
+   * task may already be billed, so a later timeout must NOT advertise
+   * retryability — a compliant client resubmitting would regenerate (and
+   * double-charge), especially for non-idempotent image generation.
+   */
+  let turnAcknowledged = false
   /** Generated images, in arrival order (may repeat a task while it streams). */
   const images: DoubaoImage[] = []
   /** Private reasoning (deep-think turns), kept out of the answer. */
@@ -3114,11 +3351,11 @@ export async function consumeStream(
         '\n\n⚠️ 思考陷入重复，已停止展示（本轮未中止，仍在生成回答）。\n'
         + '若回答也停在原地，可降低思考档位或换个模型重试。'
       reasoningParts.push(note)
-      if (callbacks?.onThinking) callbacks.onThinking(note)
+      if (callbacks?.onThinking?.(note) === true) deliveredReasoning = true
       return
     }
     reasoningParts.push(piece)
-    if (callbacks?.onThinking) callbacks.onThinking(piece)
+    if (callbacks?.onThinking?.(piece) === true) deliveredReasoning = true
   }
   /** Shared per-stream state across `10040` / `10000` / `CHUNK_DELTA` frames. */
   const blockState = createBlockCollectState()
@@ -3333,7 +3570,10 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       // its question id.
       questionId = ack.query_list?.[0]?.question_id ?? questionId
       messageId = ack.query_list?.[0]?.question_id ?? messageId
-      callbacks?.onTurnIds?.({ conversationId, questionId })
+      // CodeRabbit round 24: the server confirmed the task — a later timeout is
+      // no longer a safe-to-resend transport failure.
+      turnAcknowledged = true
+      if (callbacks?.onTurnIds?.({ conversationId, questionId }) === true) deliveredText = true
       return
     }
 
@@ -3390,8 +3630,12 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
           notifyTexts.push(piece)
           // Emitted live for real replies only. The task-runtime placeholder is
           // still retained locally for diagnostics, but must never mark this
-          // attempt as user-visible or reach the OpenAI stream.
-          if (taskAgentError === undefined && callbacks?.onText) callbacks.onText(piece, 'notify')
+          // attempt as user-visible or reach the OpenAI stream. The delivery
+          // flag follows the callback's REPORTED write, not the buffer
+          // (CodeRabbit PR #33 + round 15).
+          if (taskAgentError === undefined && callbacks?.onText?.(piece, 'notify') === true) {
+            deliveredText = true
+          }
         }
       }
       return
@@ -3408,7 +3652,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
       }
       for (const text of acc.answer) {
         if (!text) continue
-        if (callbacks?.onText) callbacks.onText(text, 'chunk')
+        if (callbacks?.onText?.(text, 'chunk') === true) deliveredText = true
         texts.push(text)
       }
       return
@@ -3428,8 +3672,28 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
   // The generator cancels and releases the reader in its own `finally`, so a
   // `break` here — including the one just below, which fires the moment the end
   // marker lands — still closes the socket and stops the upstream turn.
+  /**
+   * The task-runtime-unreachable failure. Shared by the post-loop check and
+   * the transport catch: a stream error must not mask an ALREADY-identified
+   * task runtime failure with a generic network error (CodeRabbit PR #33).
+   */
+  const taskRuntimeFailure = (detail: string): DoubaoUpstreamError => new DoubaoUpstreamError(
+    `Doubao accepted the task but its executing runtime was unreachable ` +
+    `(${detail}). The 「工作任务」 runtime is attached by the desktop ` +
+    `client; without it the agent has nowhere to run.`,
+    CODE_TASK_RUNTIME_UNAVAILABLE,
+  )
+
   try {
-    for await (const frame of readFrames(reader, { firstEventMs, idleMs })) {
+    for await (const frame of readFrames(reader, {
+      firstEventMs,
+      idleMs,
+      // Doubao's SSE heartbeats are parsed as frames but carry no answer
+      // text; without this hook a heartbeat-only stretch would never renew
+      // the shim's request-lifecycle idle timer even though the socket is
+      // alive (CodeRabbit review, 2026-12-28).
+      onChunk: () => { callbacks?.onEvent?.('doubao-activity') },
+    })) {
       handle(frame)
       if (ended) break
     }
@@ -3439,10 +3703,82 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // its `kind`. Translate at the boundary instead of teaching the transport
     // about Doubao's error vocabulary — otherwise a watchdog timeout reaches the
     // shim as an unclassified failure and the retry policy never sees it.
-    if (error instanceof StreamSilenceError) {
-      throw new DoubaoUpstreamError(error.message, undefined, error.retryable, { kind: 'network' })
+    //
+    // Partial-answer contract (CodeRabbit PR #33 + round 15): the client
+    // ACTUALLY SAW text or reasoning — the delivery flags follow the
+    // callbacks' REPORTED writes, not the local buffers. A non-stream caller's
+    // buffers (and the cached images, which ship with the RESULT) never
+    // became client-visible, so they must not block recovery; an
+    // activity-only listener (image requests) reports nothing either.
+    const partial = deliveredText || deliveredReasoning
+    if (error instanceof StreamParseOverflowError) {
+      // The third DoubaoUpstreamError arg is `rateLimited`, NOT retryability
+      // (CodeRabbit full-review rounds 10/11 + PR #33): passing `retryable`
+      // here cooled the account down as a risk-control hit while reporting
+      // the failure as non-retryable.
+      //
+      // Delivered answer → a TRUNCATED one: `transport: true` would make
+      // `isRetryableFailure` auto-retry a turn the client has already seen
+      // half of. Nothing delivered → retryable transport recovery — UNLESS a
+      // task-runtime error was already identified during this stream: that
+      // carries its own recovery semantics and must not be masked by a
+      // generic network error (CodeRabbit PR #33).
+      if (partial) {
+        throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
+      }
+      if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
+      // CodeRabbit round 24: an ACKNOWLEDGED task may already be billed, so a
+      // later timeout is not a safe-to-resend transport failure — drop the
+      // transport flag (isRetryableFailure then returns false, and the shim's
+      // x-should-retry stays false). Unacknowledged keeps the retryable
+      // transport recovery.
+      throw new DoubaoUpstreamError(error.message, undefined, false, turnAcknowledged
+        ? { kind: 'network' }
+        : { transport: true, kind: 'network' })
     }
-    throw error
+    if (error instanceof StreamSilenceError) {
+      // Same contract (CodeRabbit PR #33, major): a silence timeout is a
+      // TRANSPORT failure, not a risk-control hit. The old conversion passed
+      // `error.retryable` (true) into the `rateLimited` slot — a plain timeout
+      // cooled the account for minutes as if the slider had fired, while the
+      // missing transport flag made it non-retryable. Delivered → truncated;
+      // nothing delivered → retryable transport failure.
+      if (partial) {
+        throw new DoubaoUpstreamError(error.message, undefined, false, { truncated: true })
+      }
+      // A task-runtime failure already identified in a notify frame must not
+      // be masked by a later silent stall either (CodeRabbit round 20).
+      if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
+      // CodeRabbit round 24: acknowledged-task gating, same as the overflow
+      // branch above — a confirmed task's timeout is not retryable.
+      throw new DoubaoUpstreamError(error.message, undefined, false, turnAcknowledged
+        ? { kind: 'network' }
+        : { transport: true, kind: 'network' })
+    }
+    // CodeRabbit round 24: a raw stream-read failure (connection reset before
+    // SSE_ACK, a terminated socket, …) used to propagate unclassified, so
+    // `transientNetwork` — which only accepts DoubaoUpstreamError — never saw
+    // it and the direct path lost its auto-retry, while the gateway path
+    // converts the same failure to a transport error. Classify it here under
+    // the same partial-answer / acknowledgement contracts as the two budgets
+    // above. Already-classified DoubaoUpstreamError and abort errors pass
+    // through untouched (streamChat's throwIfAborted owns custom-reason
+    // cancellations first).
+    if (error instanceof DoubaoUpstreamError) throw error
+    // CodeRabbit round 30: a stream rejected with null/undefined
+    // (controller.error(null)) would throw a TypeError on the property access
+    // and MASK the read failure entirely — optional chaining keeps the
+    // AbortError check and lets every other rejection reach the network
+    // wrapping below.
+    if ((error as { name?: string } | null | undefined)?.name === 'AbortError') throw error
+    const readMessage = (error as Error)?.message ?? String(error)
+    if (partial) {
+      throw new DoubaoUpstreamError(readMessage, undefined, false, { truncated: true })
+    }
+    if (taskAgentError !== undefined) throw taskRuntimeFailure(taskAgentError)
+    throw new DoubaoUpstreamError(readMessage, undefined, false, turnAcknowledged
+      ? { kind: 'network' }
+      : { transport: true, kind: 'network' })
   }
 
   const chunkText = texts.join('')
@@ -3453,12 +3789,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // Checked BEFORE the empty-completion branch: the placeholder text is
     // non-empty, so ordering it after would report a generic failure and lose
     // the one fact that matters — the task runtime was never reached.
-    throw new DoubaoUpstreamError(
-      `Doubao accepted the task but its executing runtime was unreachable ` +
-      `(${taskAgentError}). The 「工作任务」 runtime is attached by the desktop ` +
-      `client; without it the agent has nowhere to run.`,
-      CODE_TASK_RUNTIME_UNAVAILABLE,
-    )
+    throw taskRuntimeFailure(taskAgentError)
   }
   // TERMINAL VERDICT.
   //
@@ -3747,9 +4078,44 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
  */
 export function isRetryableFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
+  // CodeRabbit round 31: a TRUNCATED error is never retryable — not for the
+  // plugin's dispatch, and not for the CLIENT (x-should-retry / retryable).
+  // The synthetic 502 of a gateway error frame would otherwise look like a
+  // transient upstream 5xx and let the shim advertise retryability for a task
+  // that may still be running server-side.
+  if (error.truncated) return false
+  // Business verdicts are terminal even when the gateway envelopes them in a
+  // 5xx (content moderation is a 502 there, all-accounts-cooling a 503). The
+  // HTTP status alone used to call those retryable and let the gateway
+  // dispatch resend a request the upstream had already refused for good
+  // (CodeRabbit round 19). Only network failures and ordinary upstream 5xx
+  // remain retryable.
+  const kind = classifyDoubaoFailure(error)
+  if (kind !== 'network' && kind !== 'upstream') return false
   if (error.transport) return true
   if (error.httpStatus !== undefined) return error.httpStatus >= 500
   return false
+}
+
+/**
+ * Whether the GATEWAY DISPATCH layer may resend a failure (CodeRabbit round
+ * 19). The gateway reports business rejections with HTTP 502/503 as well —
+ * `content_blocked` is a 502 and `all_accounts_cooling` a 503 in its error
+ * envelope — so `isRetryableFailure`'s HTTP-status check alone would resend a
+ * request the upstream refused for a permanent reason. Classify first: only
+ * network failures (transport / upstream_timeout / protocol error) and
+ * unclassified upstream 5xx qualify. Validation, moderation, quota, auth,
+ * verification and throttling decisions are terminal for this dispatch.
+ */
+function isTransientGatewayFailure(error: DoubaoUpstreamError): boolean {
+  // CodeRabbit round 23: a recognized parameter rejection (710020202) is a
+  // permanent business verdict. gatewayStreamChat wraps SSE error frames in a
+  // synthetic 502, which would otherwise make it look like a transient
+  // upstream 5xx and get resent — the synthetic status must not decide.
+  if (error.truncated || isInvalidParamFailure(error) || !isRetryableFailure(error)) return false
+  const kind = classifyDoubaoFailure(error)
+  if (kind === 'network') return true
+  return kind === 'upstream' && (error.httpStatus ?? 0) >= 500
 }
 
 /**

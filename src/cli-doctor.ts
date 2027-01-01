@@ -11,14 +11,14 @@
  * risk-control false positive, or another account overwriting the jar all
  * produce one. `--restore-login` is the human reading that decides otherwise.
  *
- * Four checks, each reported independently so one failure does not hide the
- * rest:
+ * Checks, each reported independently so one failure does not hide the rest:
  *
  *   1. credentials  the Doubao profile is found and the cookie jar decrypts
  *   2. account      the server accepts that session
- *   3. provider     the plugin assembles: shim binds a loopback port, the
+ *   3. pi-ai        the resolved peer version is inside the supported range
+ *   4. provider     the plugin assembles: shim binds a loopback port, the
  *                   adapter builds, the catalog and quota route respond
- *   4. quota        both consumption windows are readable
+ *   5. quota        both consumption windows are readable
  *
  * NOTHING here sends an inference request, so it is safe to run repeatedly.
  * Credentials are never printed: only counts, names and booleans.
@@ -54,7 +54,7 @@ import { tidyCliSessions } from './doubao-cli-tidy.ts'
 import { formatCliDailyReport } from './doubao-cli-info.ts'
 import { captureBrowserFingerprint, readBrowserFingerprint, writeBrowserFingerprint } from './doubao-auth-browser.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
-import { projectIdOf, projectNameOf } from './doubao-config.ts'
+import { projectIdOf, projectNameOf } from './doubao-config-values.ts'
 import { readStoredSettings } from './doubao-store.ts'
 import {
   DOUBAO_MODELS,
@@ -65,6 +65,12 @@ import {
 import { doubaoQuotaView, DOUBAO_QUOTA_PATH } from './doubao-status.ts'
 import { discoverAllCachedModels, liveModels, refreshDiscovery } from './doubao-discovery.ts'
 import { gatewayConfig, gatewayEnabled, gatewayListModels, gatewayProbe } from './doubao-gateway.ts'
+import {
+  PI_AI_VERSION_RANGE,
+  isSupportedPiAiVersion,
+  resolvedPiAiVersion,
+  unsupportedPiAiVersionMessage,
+} from './pi-ai-version.ts'
 
 export type CheckStatus = 'ok' | 'fail' | 'skip'
 
@@ -79,6 +85,28 @@ export interface DoctorReport {
   ok: boolean
   plugin: string
   checks: DoctorCheck[]
+}
+
+/** The doctor's `pi-ai` check for a resolved (or unreadable) peer version. */
+export function piAiVersionCheck(version: string | undefined): DoctorCheck {
+  if (version === undefined) {
+    return {
+      name: 'pi-ai',
+      status: 'fail',
+      detail: `resolved @earendil-works/pi-ai, but its version could not be read; expected ${PI_AI_VERSION_RANGE}`,
+    }
+  }
+  return isSupportedPiAiVersion(version)
+    ? {
+        name: 'pi-ai',
+        status: 'ok',
+        detail: `resolved @earendil-works/pi-ai@${version} (supported range ${PI_AI_VERSION_RANGE})`,
+      }
+    : {
+        name: 'pi-ai',
+        status: 'fail',
+        detail: unsupportedPiAiVersionMessage(version),
+      }
 }
 
 /**
@@ -98,13 +126,37 @@ function missingPeer(name: string): boolean {
   }
 }
 
+interface PiAiDoctorState {
+  missing: boolean
+  version: string | undefined
+  supported: boolean
+}
+
+/**
+ * Add the pi-ai check to a report before it branches into direct/gateway mode.
+ * A missing peer is the normal state outside the Harness host; keep it as a
+ * skip (no pi-ai check) rather than turning an unsupported standalone run into
+ * a failure.
+ */
+function appendPiAiCheck(checks: DoctorCheck[]): PiAiDoctorState {
+  if (missingPeer('@earendil-works/pi-ai')) {
+    return { missing: true, version: undefined, supported: false }
+  }
+  const version = resolvedPiAiVersion()
+  checks.push(piAiVersionCheck(version))
+  return {
+    missing: false,
+    version,
+    supported: version !== undefined && isSupportedPiAiVersion(version),
+  }
+}
+
 /**
  * Gateway-mode doctor: the plugin's reverse-proxy egress is now doubao-gw, so the
  * account/session/fingerprint checks of the direct path are replaced by gateway
  * reachability, API-key validity, model menu and read-only quota.
  */
-async function runGatewayDoctor(): Promise<DoctorReport> {
-  const checks: DoctorCheck[] = []
+async function runGatewayDoctor(checks: DoctorCheck[]): Promise<DoctorReport> {
   const cfg = gatewayConfig()
   const probe = await gatewayProbe()
   checks.push({
@@ -136,8 +188,9 @@ async function runGatewayDoctor(): Promise<DoctorReport> {
 
 /** Run every check. Never throws: a failed check is data, not a crash. */
 export async function runDoctor(): Promise<DoctorReport> {
-  if (gatewayEnabled()) return runGatewayDoctor()
   const checks: DoctorCheck[] = []
+  const piAi = appendPiAiCheck(checks)
+  if (gatewayEnabled()) return runGatewayDoctor(checks)
 
   // ---- 1. credentials -------------------------------------------------
   // The session comes from the browser sign-in, so a missing Doubao profile is
@@ -221,7 +274,10 @@ export async function runDoctor(): Promise<DoctorReport> {
   // host — running `node lib/cli-doctor.js` from the installed profile died with
   // `ERR_MODULE_NOT_FOUND: @earendil-works/pi-ai` before ONE check could run,
   // which is exactly where a user goes when something is wrong.
-  const needsPiAi = missingPeer('@earendil-works/pi-ai') ||
+  const piAiMissing = piAi.missing
+  const piAiVersion = piAi.version
+  const piAiSupported = piAi.supported
+  const needsPiAi = piAiMissing ||
     missingPeer('@deepseek-ai/dsh-llm-pi-ai') ||
     missingPeer('@deepseek-ai/dsh-llm')
   if (needsPiAi) {
@@ -231,6 +287,14 @@ export async function runDoctor(): Promise<DoctorReport> {
       detail: 'peer dependencies (@earendil-works/pi-ai, @deepseek-ai/dsh-llm-pi-ai) are not resolvable here, so the adapter cannot be built in this process. '
         + 'That is expected when running this file OUTSIDE the Harness host (a plugin is not shipped its peer dependencies); '
         + 'inside the host the same check runs normally. Everything above and below this line still works.',
+    })
+  } else if (!piAiSupported) {
+    checks.push({
+      name: 'provider',
+      status: 'skip',
+      detail: piAiVersion === undefined
+        ? 'skipped: the resolved @earendil-works/pi-ai version could not be determined.'
+        : `skipped: resolved @earendil-works/pi-ai@${piAiVersion} is outside the supported range; fix the pi-ai installation first.`,
     })
   } else {
     try {

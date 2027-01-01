@@ -2,6 +2,192 @@
 
 Plus 与上游独立编号。这里记录 Plus 每次发布的变化和同步内容，原项目的发布历史见[上游更新记录](<./CHANGELOG.md>)。
 
+## 1.25.0 — 未发布
+
+- **CodeRabbit PR #33 旧线程补修**：网关 SSE 流在收到 [DONE] 后立即停止读取并取消响应体，已完成回答不会被 [DONE] 之后的垃圾/超限尾部改成失败；新增回归测试。
+- **CodeRabbit 全量审查（v1.20.0..main）第 1–4 轮修复**，停止条件为连续两轮全量 0 发现：
+  - **[major] 流预算切换时机**：`readFrames` 原先在首个「已解析帧」才从首字节预算切到空闲预算；SSE 注释不产生帧，纯心跳开头的流会被 4 分钟首字节预算误杀。现改为收到首个原始字节即切换，并新增注释首块回归测试。
+  - **[minor] 环境变量预算越界**：`gatewayEnvMs` / `doubaoStreamIdleMs` / `turnBudget` 拒绝超过 2^31-1 ms 的值（Node 会将其钳为 1 ms 导致立即中止），回退默认值；`0` 仍表示禁用。新增越界回归测试。
+  - **[major→实证排除] `engines.dsh` 预发布匹配**：DSH 兼容性检查（`dsh-app-boot`）使用 `semver.satisfies(version, range, { includePrerelease: true })`，`0.3.0-rc.5` / `0.4.0-rc.1` 均通过、`0.5.0*` 拒绝；清单测试升级为真实 semver 匹配断言（新增 `semver` 开发依赖），不再只查范围文本。
+  - **[major] SSE 解析缓冲无上限**：无换行 torrent 可无限增长 `lineParts` / `frame.data`，且 `onChunk` 会持续续期看门狗。现对未完成行与未完成帧的数据行设 16 MiB 字节 + 65,536 段双重上限（空 `data:` 行按 1 字节/行计入），超限抛 `StreamParseOverflowError`，两个消费端转为可重试网络错误；新增 2 项回归测试。
+  - **[minor] ACP 步骤未计入 `reasoning`**：工具/计划步骤原先只经 `onThinking` 发出，返回结果的 `reasoningText` / `thinking` 与用量统计不含步骤，非流式调用方完全丢失步骤。现步骤同步写入 `reasoning` 累加器。
+  - **[major] 宿主看门狗与心跳不一致**：宿主 `dsh-llm-pi-ai` 的 `idleWatchdog` 只在 provider 流产出块时续期（`pulse()` 从未被调用，已对 app.asar 实证），SSE 注释心跳到不了宿主——纯心跳长任务会在 30 分钟被宿主中止，尽管插件自身活动感知看门狗会保持其存活。宿主侧 `streamIdleTimeoutMs` 改为固定 24h 最后兜底（死 socket 仍由插件 30 分钟生命周期计时器捕获），env 旋钮只调插件自身的活动感知预算。
+- **CodeRabbit 全量审查（v1.20.0..main）第 5–11 轮 + PR 审查修复**（停止条件不变：连续两轮全量 0 发现）：
+  - **[major] 解析溢出误判为限流冷却**：`StreamParseOverflowError` → `DoubaoUpstreamError` 转换处把 `error.retryable` 传给了第三个构造参数，而该参数是 `rateLimited` 而非可重试性——解析溢出会按风控命中冷却账号，同时把失败上报为不可重试。现拆分两条路径：溢出 → `transport: true`（`isRetryableFailure` 据此判可重试），静默超时保持原转换。
+  - **[minor] 网络分块粒度不再改变判定**：`addLinePart` 片段数超限时合并已有片段而非抛错（修复逐字节分块送达的合法 70 KiB 行被误判溢出）；片段行预算另加 16 字节余量，使线路前缀（`data: ` / `\r`）不会让上限附近的同一内容「单块成功、拆分失败」——值级 `frameDataBytes` 上限仍是权威边界。新增逐字节分块与上限边界回归测试。
+  - **[minor] 步骤行独立成行、且不再冒充「有回答」**：TS 侧 `reasoning` 只累加真实思考块，有序 `reasoningAll`（思考 + 步骤）供给 `reasoningText`；仅步骤且以 `max_tokens` 结束或无回答的轮次重新判为截断/空回复（第 6 轮）。步骤行在前文不以换行结尾时补 `\n`，且 `onThinking` 与缓冲区收到同一文本（第 10 轮）。Python 网关同步：新增 `steps` part 类型，流式/非流式两条循环都将其作为 `reasoning_content` 增量转发但不计入空回复检查；无尾换行的思考后步骤补换行（第 10 轮 + PR #33）。
+  - **[major] pi-ai 版本断言的拒绝路径有测试**：提取纯核心 `assertPiAiVersion` 与清单遍历 `findPiAiVersionIn`，「无法解析」「版本不支持」两个拒绝分支与基于夹具的清单发现均有用例覆盖（第 6 轮）。
+  - **测试强化**：mid-turn 集成测试等待 🔧/✅/📋 三种步骤全部到达后才释放答案，并断言文本仍为空（第 7 轮）；步骤断言改为全文比对（精确换行位置 + 去重），`reasoningText` 必须等于实时流拼接（第 11 轮）；Python 网关新增步骤补换行与 `steps` 类型不计入空回复的用例。
+  - **[minor] 部分回答上的溢出/超时不再自动重试**（第 12 轮）：直连与网关在已向客户端送出回答、推理或图片后遇到解析溢出（网关同时覆盖超时），改为 `truncated: true` 且不带 transport 标记——`isRetryableFailure` 不再对客户端已见一半的回答自动重试（重试会开新线程并重复可见内容）；尚未收到任何内容时仍是可重试传输错误。新增 5 项 TS 契约测试（含仅推理的部分回答）。
+  - **[minor] 步骤换行状态不再被正文覆盖**（第 12 轮）：Python 网关 `prev_ends_nl` 仅在 reasoning/steps 通道更新——正文块属于 `content` 通道、不进入 `reasoning_content`，此前正文的尾换行会让其后的步骤行失去补换行，思考与步骤被拼到同一行。新增回归测试。
+- **CodeRabbit PR 深度审查（head 36cd9de）5 项修复**：
+  - **[major] 静默超时不再触发账号限流冷却**：直连路径把 `StreamSilenceError.retryable`（true）传进 `rateLimited` 构造参数——普通超时被当作滑块风控命中（账号冷却数分钟），且缺少 transport 标记反而不可重试。现改为：未交付内容 → 可重试传输错误；已交付内容 → 不可重试 truncated。ACP 路径 `toUpstreamError` 的同款误用（`acp_timeout` → rateLimited=true，被分类为 rate_limited 并记录冷却）一并修正。
+  - **[minor] 完成帧不再随溢出一起丢弃**：`push()` 在后续行超限时会丢弃本批全部帧——探针实证「答案帧与溢出 torrent 同块送达」会让完整回答看起来像可重试失败。现溢出被暂存，`readFrames` 交付完成帧后再抛出；在终止帧处停止的消费者（SSE_REPLY_END）完全看不到它。新增 3 项回归测试（含终止帧在前 → 成功、垃圾数据在前 → truncated 两项端到端探针）。
+  - **[minor] 任务占位文本不再计为部分回答**：`agent_err_real_answer` 占位文本进入 `notifyTexts` 但从不经 `onText` 交付——部分回答判定改为统计真实交付数（`deliveredNotify`）；尚未交付内容且已识别任务运行时错误时，溢出暴露 `CODE_TASK_RUNTIME_UNAVAILABLE` 的恢复路径而非通用网络错误。
+  - **[minor] ACP 中途超时在已交付内容后不再自动重试**：`content`/`reasoningAll` 已交付后 `client.prompt` 超时，`toUpstreamError` 保留 504，而 `isRetryableFailure` 先检查 `httpStatus >= 500`，shim 会对已见一半的轮次自动重试（开新线程、重复可见内容）。现改为 truncated 且不带 httpStatus；未交付时保留 504 可重试恢复。新增独立测试文件（模块加载前钉住环境变量缩小 RPC 超时）。
+  - **[minor] 网关 ACP 流式改为增量消费**：此前 `stream=true` 请求用 `list()` 收完整个回合才启动 SSE，工具/计划步骤在生成结束后才到达客户端（探针实证阻断实时交付承诺）。现窥探首个 part（会话设置边界，保留 `auto` 回退），其余按 CLI 产出增量送达；流循环 finally 关闭 parts 源，被放弃的 ACP 流经生成器 finally 取消 CLI 轮次；生成器 `completed` 标志在终止 yield 之前置位，「end」之后关闭不会误触取消。
+- **CodeRabbit CLI 第 14 轮修复（4 项）**：
+  - **[major] ACP 流式回退边界推迟到首个可交付片段**：`meta` 在 `client.prompt()` 启动前就产出，只窥探 meta 仅能捕获会话准备错误——CLI 在交付任何内容前失败时 `auto` 模式不再回退 HTTP（旧 `list()` 能捕获同一次失败）。现越过 meta 再窥探首个可交付片段，此前的 `AcpError` 仍走既有回退路径；首次交付后转为增量送达。
+  - **[major] 「已交付」按实际回调判定而非本地缓冲区**：非流式 shim 路径不提供 onText/onThinking（结果对象是唯一交付，失败轮次不会发生交付），本地缓冲区非空不代表客户端已见内容。ACP 超时与网关溢出/超时的部分回答判定改为只统计回调实际推送的内容；网关缓存的图片 URL 不再计为已交付（图片随成功返回后的结果交付）。新增非流式可重试性回归测试（TS 2 项 + 网关 1 项）。
+  - **[minor] 同块探针测试真正同块**：结束帧与超限尾部此前分别 enqueue，消费者可在读取尾部前于结束帧退出，测试无法防止修复回退。现拼接为单一数据块传入。
+- **CodeRabbit CLI 第 15 轮修复（5 项：3 修复 + 2 实证排除）**：
+  - **[major] 回调返回值显式报告「已写入客户端」**：回调存在 ≠ 内容已交付——图片请求的 `onText` 是活动心跳（`onActivity`），不写正文；非流式调用方只拿到结果对象。`onText`/`onThinking` 返回契约扩为 `boolean | void`（`true` = 已写入最终客户端）：shim 流式回调返回 `true`，活动心跳不返回。ACP / 网关 / 直连三条传输的部分回答判定、包装回调的 `emittedText`（回退规划）全部改按交付上报判定；缓存图片不再计为已交付（图片随成功返回后的结果交付）。
+  - **[major] 网关分派层对未交付的可恢复失败重试一次**：任何内容交付前发生的静默超时/溢出，分派层重发一次——`truncated` 即交付信号，客户端已见输出后重发会重复可见内容，故此类错误仍直接传播。避免可恢复失败直达用户（路径指令：「A failure the plugin can retry should not reach the user」）。新增「首次连接被重置、第二次成功」分派重试测试。
+  - **[major→实证排除] `piAiVersionCheck` 无默认参数**：参数为 `version: string | undefined`，测试显式传 `undefined` 正确进入「无法读取版本」分支；`resolvedPiAiVersion` 的 mock 属于另一个 runDoctor 用例（其断言的正是「不支持版本」分支）。
+  - **[major→实证排除] 静态导入不会在 apply() 前失败**：pi-ai@0.82.1 的导出面已在 1.24.0 对 tarball 实证（两种导入形式均可解析）；版本断言位于 `createDoubaoAdapter`（装配期），`index.ts` 的 try 隔离适配器创建/注册失败——设置页、路由与签到照常运行（详见 1.24.0 记录与隔离测试文档）。
+- **CodeRabbit CLI 第 16 轮修复（4 项）**：
+  - **[major] 网关 ACP 响应源显式可关闭**：流式路径不再用普通生成器包装 `first_parts` + acp_gen（外层生成器未启动时 close() 不会运行 finally，可能跳过内部取消/注销/释放锁）。新增 _AcpResponseStream：close() 无论是否开始迭代都关闭内部 stream_acp_parts()，把取消 CLI 轮次、注销 update/activity 监听器、释放会话锁的清理贯穿到底；sw.start() 失败同样先关闭响应源。Python 新增两项回归测试：首个步骤已交付且 client.prompt() 阻塞时关闭响应源（断言 client.cancel(sid)、两个监听器注销、同一会话锁可再取得）与未开始迭代即关闭。
+  - **[major] 未交付的网关静默首字节超时现在由分派层重试**：确认 chat() 直接走 streamChat()；首次请求只发响应头不发任何正文、触发首字节超时，第二次成功——客户端只收到成功结果，且服务端记录两次请求。ACP 未交付的 504 超时也纳入同一分派重试（仅 504 网络/超时，不重跑工具副作用）；新增 StreamCallbacks.onRetry 供分派层通知调用方清空失败尝试的缓冲状态；新增 `tests/acp-dispatch-retry.test.ts` 覆盖首次静默、第二次成功的 ACP 回合。
+  - **[major] shim 仅在文本实际发送后才报告交付**：onText 不再无条件返回 `true`，改为返回 `visibleContentSent`——配额提示暂存前缀、工具仿真围栏/待判定尾部、纯空白被 `emitContent()` 丢弃时均为 `false`，后续超时保持可重试；shim 实现 onRetry 复用统一的重置逻辑清空各尝试累积状态（账号切换同样复用）。新增端到端回归测试：首次仅收到被暂存的额度提示前缀后连接重置，重试成功且客户端只见第二次结果。
+  - **[major] 重试前检查回调确认的实际交付，且交付后任何异常统一截断**：streamChat 在 ACP/网关分派层用 `trackDelivery` 包装回调，重试条件同时要求 !track.delivered()；gatewayStreamChat 对已交付后的所有异常（包括普通流读取重置与 SSE error 帧，不再仅静默超时/溢出）统一去掉 transport/httpStatus 并置 `truncated`: true；ACP 已交付后的任何失败同样如此。新增「确认交付后在 reasoning 增量之后断连」回归测试：只发一次请求、isRetryableFailure 为 false。
+
+- **CodeRabbit CLI 第 31 轮修复（8 项：7 修复 + 1 实证排除；PR 渠道同 head 交叉审查 0 发现，CLI 发现均为边缘深化）**：
+  - **[major] 隔离重试失败时保留检疫记录与原映射**：round 30 的 `prepare()` 在检查结果前就删除检疫记录并遗忘映射——第二次隔离失败虽抛错，但第三次请求已无检疫记录，可直接新建会话与未隔离旧回合并行。现先检查 `outcome`：失败保留两项状态并继续拒绝；成功后才清除检疫、遗忘映射、新建会话。
+  - **[major] 文件写入与会话中止纳入同一生命周期**：`abort_session()` 拒绝 pending prompt RPC 但不等正在执行的写入——`fs/write_text_file` 在读取线程上运行，宽限期结束后清理代码遗忘映射并释放锁，新回合可与旧写入并发修改文件。现写入全程持有 `_side_effect_barrier`，`abort_session` 先限时（5s）取得屏障再清理：在途写入必然结束后才报告隔离成功；等待超时返回 -1（进入检疫流程）。
+  - **[major] 副作用监听器在 prompt 启动前注册**：round 30 的注册时机晚于两次 `next(acp_gen)` 预读——第二次预读已启动 prompt 工作线程，其间的文件写入丢失。现注册移到 `acp_gen` 创建后、任何预读前；回退 HTTP 路径、非流式完成、流式 finally、外层 UpstreamFailure 处理器四个出口全部注销（holder `done` 标志 + 惰性自移除兜底）。会话 ID 从 meta part（CLI sid）回填，通知按会话归属过滤：仅本会话或无法归属（无 sessionId）的写入计入——他会话写入不再污染本回合的 truncated 标记。
+  - **[major] 网关把文件写入副作用以活动帧告知插件**：写入置位 `tool_step_emitted` 只影响错误帧的 truncated 标记——「写入后静默直至插件预算超时」场景无错误帧，插件收到裸传输错误仍会重发。现监听器在 SSE 已启动时即时发出 `doubao_tool_activity` 帧；预读窗口内的写入（SSE 未启动）在流开始后补发 catch-up 帧。插件侧记录该信号（round 27），静默超时按副作用转为 truncated，重发被阻止。新增「工具活动帧后静默」测试断言恰好一次请求。
+  - **[major] `isRetryableFailure` 显式拒绝 truncated**：网关错误帧的合成 502 使 truncated 错误仍被分类为可重试上游 5xx——shim 据此给客户端标 `x-should-retry: true`，客户端重提交可能仍在运行的任务。现 truncated 一票否决：插件分派与客户端重试指引都不会重发。新增 `GW_ACP_TIMEOUT` 等测试已覆盖。
+  - **[minor] 副作用监听器注册纳入清理作用域**：round 29 的注册位于 `prepare()` 之后、prompt 的 try/finally 之前——prepare 期间到达的取消（取消检查抛出）或 `stageAcpImages` 失败会泄漏全部订阅到共享客户端。现取消检查与图片暂存包裹进与 prompt 相同的清理作用域：早期退出同样执行监听器移除、idle 计时器清理与 abort 监听器注销。
+  - **[minor] doctor 版本测试让网关探测成功**：共享模块 mock 固定 `gatewayProbe → ok:false`，`report.ok === false` 与版本检查无关——「不支持的版本被报告为成功」的回归仍会通过。现该用例改用健康探测，隔离版本检查为报告失败的唯一原因。
+  - **[minor Question→实证排除] 分派重试前必调用 onRetry 清空缓冲**：与 round 29 同源核查——三处分派循环重试前都调用 `onRetry`，shim wrapped 回调重置缓冲；pinned 测试断言客户端只收到第二轮文本。
+- **CodeRabbit CLI 第 30 轮修复（8 项：5 修复 + 2 实证排除 + 1 加固）**：
+  - **[major] abort 失败后隔离检疫，同一 key 不在未隔离会话上启动新回合**：round 29 让 `abort_session()` 在门控不可得时返回 -1 不做清理，但调用方（stream_acp_parts 的取消清理）忽略返回值继续遗忘映射并释放锁——旧会话未隔离、其 fs/write_text_file 仍可执行，同 key 新回合可与旧回合的写入并行操作同一工作目录。现调用方按返回值分支：abort 失败且 worker 仍存活 → 将 key 检疫（记录未隔离 sid、**不**遗忘映射），下一回合 `prepare()` 先重试隔离（此时门控大概率已释放）、成功后遗忘映射新建会话；重试仍失败则报 `acp_unavailable` 而非在未隔离会话上开工。abort 成功或 worker 已退出 → 维持原遗忘逻辑。
+  - **[major Question] 网关侧 fs 写入纳入副作用跟踪**：与 TS 侧 round 29 同构——Python 网关的 `AcpClient` 直接执行 `fs/write_text_file`，无 steps/工具活动信号，「推理片段 → 文件写入 → 无工具更新 → CLI 退出」的 `acp_exit` 错误帧不带 truncated，分派重发会二次写入。现 Python `AcpClient` 新增 `on_side_effect` 通道（写入成功即通知），网关 ACP 回合注册监听器置位 `tool_step_emitted`，其后的任何错误帧均标 truncated，分派不重发；流式 finally 在成功与失败路径都注销监听器（防泄漏到后续回合）。
+  - **[minor] 成功回合也注销副作用监听器**：round 29 的 `offSideEffect()` 只在 `!completed` 分支执行——共享客户端上连续成功回合不断积累闭包，后续文件写入遍历全部历史监听器。现注销移到两条路径共用的清理段；失败路径仍保持「排空结束后才注销」的顺序。
+  - **[minor] 读取异常 name 访问加可选链**：`controller.error(null/undefined)` 拒绝流时，`error.name` 属性访问抛 TypeError 掩盖真实读取失败并跳过网络错误包装与 truncated 标记。现可选链读取，null/undefined 拒绝值正常进入后续分类。
+  - **[minor] 统一完整行与分片行的 CRLF 计量**：完整行先剥 `\r` 再检查（M+15 内容通过），分片行的 `addLinePart()` 先计入 `\r`（同输入以 M+17 报错）——同一条行因网络分片不同而结果不同。现完整行在剥 `\r` 前测量，两路径一致计入 `\r`；补 CRLF 边界测试。
+  - **[minor] 源码检查复用经过反例测试的检测器**：round 29 的源码断言用的是第二份正则副本——若实际检查再漏掉 default+namespace 导入而当前源码恰好干净，全部断言仍通过。现源码检查改为直接断言 `rejectsPeerImport(source)` 为 false，反例与实际检查共用同一检测逻辑。
+  - **[major Question→实证排除] 分派重试前必调用 onRetry 清空缓冲**：三处分派循环（路由 planAttempts 循环、网关 gatewayAttempt、ACP acpAttempt）在开始下一次尝试前都调用 `options.callbacks?.onRetry?.()`，shim 的 wrapped 回调含 `onRetry: resetAttemptBuffers`——chunkRaw/pendingText 残留不会参与新回复组装。现有 pinned 测试（缓冲配额前缀重试）已断言客户端只收到第二轮文本（round 28 加固为精确相等）。
+  - **[major Question→实证排除] readFrames 超时路径取消底层 reader**：`readFrames` 的 `finally` 在每个出口（含 `StreamSilenceError` 传播）先 `await reader.cancel()` 再 `releaseLock()`——超时错误到达分派层前旧连接已取消，重试不会遗留仍在运行的旧请求；限时竞态中未决的 read 调用随 cancel 完成收尾。行为不变，文档化验证。
+- **CodeRabbit CLI 第 29 轮修复（10 项：7 修复 + 1 由纯函数化消解 + 2 第三次实证排除；审查渠道按限额轮换：CLI 限流 4 次期间用 PR 渠道完成交叉审查并 0 发现）**：
+  - **[major] `abort_session()` 门控获取失败时不再无门控清理**：`GATE > SEND` 只约束一次发送——多个排队请求可串行占用门控超过单次等待，限时获取失败后原实现仍无门控地标记中止并拒绝 pending，而目标请求的发送仍在途：调用方已收到 `acp_cancelled`，旧 prompt 随后仍送达 CLI 并可能执行工具，原子中止保证失效。现门控获取改为循环重试（中止随任一持有者释放即取得门控）；仍未取得则记录日志并返回 -1，**不做任何清理、不按成功返回**。新增「门控持续被占→abort 返回 -1 且零清理」测试。
+  - **[minor] 发送预算预留门控余量**：`DOUBAO_ACP_SEND_TIMEOUT_SECONDS = threading.TIMEOUT_MAX` 能通过校验，但 GATE 随之升至 TIMEOUT_MAX + 1，`Lock.acquire(timeout=...)` 全部抛 OverflowError。现预算解析为纯函数 `resolve_acp_budgets()`：发送预算无法与门控余量同时满足上限时回退默认值，GATE 封顶 TIMEOUT_MAX。
+  - **[minor] 预算测试改为纯函数直测，不再重载模块**：`importlib.reload(acp_mod)` 会重建 `AcpError`，测试文件与 `acp_chat.py` 持有的仍是旧类绑定——真实 `AcpClient.request()` 抛出的新类异常不再通过 `_run_prompt()` 的 `isinstance` 检查，错误码被改写为通用 `acp_error`；且重载式恢复夹在 `patch.dict` 内，模块最终残留缩短后的预算。现删除重载测试，`_env_seconds` 支持注入 env 映射、预算解析为纯函数直测——模块状态零污染，恢复问题随之消失。
+  - **[major] 客户端执行的 `fs/write_text_file` 纳入副作用跟踪**：CLI 经 fs 请求让插件直接写文件，该写入不携带 `sessionUpdate` 工具事件——「读取、追加写入、无工具通知、prompt 超时、确认取消」序列下，确认取消的超时仍保留可重试 504，分派重发会二次追加。现 `AcpClient` 新增 `onSideEffect` 通道（写入成功即通知，sessionId 可选）；ACP 回合注册副作用监听器（归属本会话或无法归属时计入 `sawToolActivity`），并保持注册直到排空结束——超时边界落地的写入仍被记录。过高标记只会阻止一次重试，漏标才会重放副作用，取保守方向。
+  - **[major] 非流式回调补 `onRetry` 停止旧回合**：内层传输分派可自行重发「已 ACK 但未交付」的尝试，非流式 `turnCallbacks` 无 `onRetry`——重发对本层不可见，新 ACK 覆盖 stopper 记录的旧回合 ID，旧生成在服务端继续运行消耗额度。现非流式回调补 `onRetry`（停止已记录回合 + 重置 stopper），与流式路径的重置语义一致。
+  - **[minor] 静态导入检查补两种漏检形式并自证**：`import Schema, * as schema from '@peer/...'`（默认+命名空间组合）与副作用 `import './doubao-config.ts'`（无 `from`）都能绕过检查。现绑定分支补默认+命名空间，配置模块检查合并 from 与副作用两种形态；并以源码字符串断言自证七种禁止形式全部被拒、合法 node: 导入放行——正则回归无法再静默放松检查。
+  - **[major Question→第三次实证排除] task-fallback 后网络重试保持普通聊天**：`network-retry` 虽带 `dropsTaskMode: false`，但调用方在 task-fallback 后置粘性 `taskModeDropped` 并同步改写 `facts.taskMode = false`——第三次重试请求仍解析为普通聊天，不会重新进入已确认不可用的任务运行时（round 21 机制，round 26/27 已两次核实）。
+  - **[major Question→第三次实证排除] shim 写出分支返回契约完整**：与 round 28 相同的核查——`onThinking` 写出后返回 true；`onText`/`onTurnIds`/`onAccepted` 返回实际交付状态（含 ACK/acceptance 触发的缓冲刷新分支），仅缓冲内容时保持 false/void。
+- **CodeRabbit CLI 第 28 轮修复（9 项全部处理 + 2 项预存 e2e 回归修复）**：
+  - **[major] 网关侧 ACP 超时错误标记 truncated，重试不进入未确认会话**：网关侧 RPC 超时 → 本地 worker 退出、finally 取消 CLI 轮次，但 worker 退出不确认 CLI 已处理取消（CLI 可能仍在生成甚至执行工具）。此前 acp_timeout 经 round 26 分类为 network（可重试），分派重试会复用仍在运行的会话。现网关错误出口把 `acp_timeout`/`acp_idle_timeout` 一律附加 `truncated: true`——插件分派按 `!error.truncated` 直接上报失败而不重发。同时回答 round 28 的工具副作用 Question：无论工具是否已执行，超时后取消未确认即不可重试。
+  - **[major] 排空期间保留仅记录副作用的监听器**：round 25 为防迟到文本污染交付状态，在取消+排空前移除了全部输出监听器——但超时边界正在执行的工具其 `tool_call` 事件在移除后才到达，`sawToolActivity` 不再置位，确认取消的 504 保持可重试，分派重发会再次执行工具。现排空期间挂一个只记录 `sessionUpdate` 含 tool 的监听器（丢弃文本、不碰交付状态），排空结束即移除。假代理新增 `FAKE_ACP_LATE_KIND=tool`（迟到工具事件），新增测试断言确认取消的超时因迟到工具事件而 truncated。
+  - **[major] 生产者错误帧携带 `upstream.kind`**：`_SseWriter.error` 只发 `code`，verify 分类的 710022004 丢失 kind，插件数字分支把验证挑战也归为 throttled（暂停账号）而非 rate_limited（引导用户过滑块）。现错误帧统一携带 `upstream: {kind}`；新增生产者级 Python 测试（断言实际 SSE 载荷含 upstream.kind 与 truncated 标记）+ 消费者级 TS 测试（verify 710022004 → rate_limited、rateLimited=true、不可重试）。
+  - **[major] 门控预算强制大于发送预算**：操作者把 `DOUBAO_ACP_GATE_TIMEOUT_SECONDS` 配为低于发送预算（如 0.1 < 15）时，`abort_session()` 的限时门控获取会在发送仍在途时超时，其锁内清理报 `acp_cancelled` 而被阻塞的发送随后恢复、旧 prompt 仍送达 CLI——原子中止保证失效。现加载时强制 `GATE = max(GATE, SEND + 1)`：门控超时只可能发生在发送已超时释放门控之后，清理不再与活跃写线程竞争。新增模块重载 clamp 测试。
+  - **[minor] 非流式分支同时消费 `plan_steps`**：round 27 让计划事件产出独立 part kind，但非流式（list 路径）只接受 `steps`——同轮含计划+正文时，流式显示计划、非流式的 reasoning_content 丢失计划。现两个分支都接受两种类型，均不计入空回复判定。
+  - **[trivial] 测试精确断言替代 contains**：emulated-stream 的模拟回退测试 `toContain('NEW')` 也接受「先流式输出再在完成帧重放 result.text」（NEWNEW）的错误路径——改为解析 delta.content 精确 `=== 'NEW'`；网关缓冲配额通知测试同样改为解析 SSE 增量精确 `=== 'Recovered'`。
+  - **[major Question→实证排除] shim 写出分支返回契约完整**：逐一核查四个回调——`onThinking` 写出后 `return true`；`onText` 返回 `visibleContentSent`（配额守卫/围栏尾部/空白丢弃保持 false）；`onTurnIds`/`onAccepted` 在 ACK/acceptance 触发 `flushEmulatedText()`（经 `emitContent` 真实写出时置位 `visibleContentSent`）后返回实际交付状态。接受通知触发的缓冲刷新分支正是审查者担心的路径，已被 round 17 的「ACK flush 后超时按 truncated」测试钉住。
+  - **[预存回归] e2e 流契约修复（test_e2e 首次纳入测试轮换）**：`doubao_conversation_id` 元数据帧此前被插在 finish 与 usage 帧之间，违反测试钉住的 OpenAI 流式约定（usage 必须紧跟 finish 之后）——该回归由早前轮次引入但 test_e2e 从未在 `npm run check` 关联的测试命令中运行而漏检。现元数据帧移到 finish 之前；test_05 的 finish_reason 推导加固 `choices` 空数组守卫；test_e2e 纳入测试命令（93 项 Python 测试）。
+- **CodeRabbit CLI 第 27 轮修复（8 项：6 修复 + 2 实证排除）**：
+  - **[minor] Python 步骤格式化器：首次 tool_call 省略 status 默认 pending**：round 26 只修了 TS 侧（`createAcpStepFormatter`），Python 镜像 `create_step_formatter` 仍读不存在的历史状态返回 None，合法的等待步骤在网关路径丢失。现同步区分 `tool_call`（省略 → pending）与 `tool_call_update`（省略 → 保持上一状态），并更新 Python 测试断言等待步骤输出、`tool_call_update` 无历史时不输出。
+  - **[minor] 计划更新不再算工具副作用**：`create_step_formatter` 同时把 plan 转为展示步骤，网关原以展示用的 `steps` part 判定副作用——仅收到计划、尚未执行任何工具就超时的回合也被标 truncated，阻断非流式调用原本安全的重试。现工具事件产出 `steps`、计划事件产出独立的 `plan_steps` part：网关两者都转发为 reasoning 展示，但只有 `steps` 置位副作用标记；计划轮失败保持可重试。新增 Python 测试断言 part kind 区分。
+  - **[major] 排空确认绑定到本轮 prompt 的 RPC ID**：等待者只按 sessionId 关联——同一会话上旧 prompt A 超时未确认后，新 prompt B 也超时并注册排空等待者，A 的迟到响应会按会话唤醒 B 的等待者，B 的排空被误确认（其重试可能覆盖仍在运行的 B）。现客户端记录每会话**当前** prompt 的 RPC ID（`currentPromptId`），迟到响应只有属于当前 prompt 时才唤醒排空；prompt 正常完成同样解除绑定，`stop()` 清理。新增两层测试：配置 RPC 的迟到响应不确认排空；旧 prompt 的迟到响应不唤醒新 prompt 的排空。
+  - **[major] 只登记超时的 `session/prompt` 为排空等待对象**：原条件登记所有带 sessionId 的 RPC——迟到的配置响应（如 `session/set_config_option` effort 超时）会错误确认本轮 prompt 已排空，后续重试可能与未结束的 prompt 重叠。现仅 `method === 'session/prompt'` 的超时才登记（并绑定当前 prompt ID）。假代理新增 `FAKE_ACP_HOLD_METHODS`/`test/release releaseMethod` 机制，测试精确控制每个 RPC 响应的到达时机。
+  - **[major] 工具副作用后流断开（无错误帧）不再重发**：round 25 的 truncated 标记只在错误帧抵达时生效——工具已执行但连接在错误帧之前重置（或静默超时）时，插件收到裸传输错误，非流式调用无交付回调，分派重发会再次执行工具。现网关在工具步骤行后即时发送专门的 `doubao_tool_activity` 帧；插件记录该信号，错误出口把工具活动视同已交付——后续任何失败（含裸读取错误）均标 truncated，分派不重发。新增「工具活动帧后 socket 死亡」测试断言恰好一次请求。
+  - **[major Question→实证排除] pi-ai-version 运行时不导入 semver**：`src/pi-ai-version.ts` 仅静态导入 `node:fs`/`node:path`/`node:url`——版本范围判定用正则解析 major/minor、peer 定位用 `import.meta.resolve` + manifest 向上遍历，全程零第三方依赖。`semver` 只出现在 devDependencies（若有也仅测试用），生产包只装生产依赖时版本检查照常加载。前提不成立。
+  - **[major Question→实证排除] task-fallback 后的网络重试保持普通聊天**：与第 26 轮发现 4 同源。task-fallback 运行后调用方置粘性 `taskModeDropped = true` 并同步改写 `facts.taskMode = false`；后续传输错误的 `failureOf`/`nextAttempt` 都用改写后的 facts，`network-retry`（dropsTaskMode: false）在 `attempt` 中仍解析为 taskMode: false。双重保证不会重新进入已确认不可用的任务运行时。
+- **CodeRabbit CLI 第 26 轮修复（9 项：7 修复 + 1 实证排除 + 1 已知限制）**：
+  - **[major] 网关 truncated 标记只认工具副作用，不认正文**：round 25 用 `tool_step_emitted || emitted_content > 0` 标记 truncated，但「网关已发送正文」≠「最终客户端已见正文」——非流式调用只把正文存入插件缓冲区。正文交付与否由插件侧 `track.delivered()` 判定（流式调用经 onText 上报）；网关再按正文标记 truncated 会错误阻止未交付回合的安全重试。现网关只按 `tool_step_emitted`（真实副作用）标记。
+  - **[minor] 增量消费期间的 AcpError 保留业务分类**：首个片段之后从 `_run_prompt` 冒出的 `acp_idle_timeout`/`acp_timeout` 等已分类错误，原经通用异常分支统一压成 `kind="server"` 并丢弃 `AcpError.code`。现通用分支之前单独转换 AcpError：超时类映射为 network、其余 server，并保留其业务码。
+  - **[minor] 首次 tool_call 省略 status 默认 pending**：ACP v1 允许首个 `tool_call` 省略 `status`（默认 pending）。原逻辑对无历史的首次调用读 `lastState`（undefined）返回 null，合法的等待步骤不显示。现区分 `tool_call`（省略 status → pending）与 `tool_call_update`（省略 status → 保持上一状态）。更新步骤格式测试。
+  - **[major Question→实证排除] 任务回退后网络重试不重新启用任务模式**：task-fallback 运行后，调用方用粘性 `taskModeDropped` 标志（`attempt` 中 `plan.dropsTaskMode || taskModeDropped ? false : facts.taskMode`）与同步更新的 `facts.taskMode` 线程化——后续 network-retry（`dropsTaskMode: false`）仍解析为 taskMode:false，已确认不可用的任务运行时不会被重新启用。round 21 的该机制已覆盖此路径。
+  - **[major] 数字 710022004 区分验证挑战与普通限流**：710022004 兼作滑块验证挑战与普通限流。round 25 的数字码分支不区分，验证挑战会被归为 throttled（暂停账号）而非 rate_limited（引导用户过滑块）。现按 `upstream.kind` 区分：verify → rate_limited，其余 → throttled，与字符串码分支一致；两者均不可重试。
+  - **[major] 取消未确认时超时不再可重试**：round 25 的排空等待代理迟到的 `cancelled` 响应，但 `waitForLateSettle` 超时与完成都正常返回，分派重试无法区分「取消已确认」与「等待超时」——CLI 在 1000ms 排空窗口后才发出旧回合尾随更新时，复用同一会话的重试仍会吸入。现 `waitForLateSettle` 返回是否确认；排空未确认（超时）时，超时错误标记 truncated，阻止复用未确认会话的重试。新增「取消响应延迟 1500ms（超排空窗口）→ 超时不可重试」测试。
+  - **[minor] 中止测试加完成期限**：原 GW_RETRY_ABORT 测试即使重试等待完全忽略 abort 信号也会通过——等满 5s 后第二次 fetch 因信号已中止被 Node 在发送前拒绝，仍得到 AbortError + 一次请求。现 abort 后竞态 1s 完成期限（明显短于剩余等待），等待未在中止后立即结束则测试失败。
+  - **[minor] 注册隔离测试断言模型发现未注册**：两个隔离测试（适配器构建失败、目录注册失败回滚）原未断言 `registerModelDiscovery` 未被调用——移除 round 25 的门控守卫测试仍通过。现补该断言。
+  - **[major→已知限制] 连接在错误帧前重置时的工具重发**：round 25 的 truncated 标记仅在错误帧抵达时生效；若工具已执行（副作用）但连接在错误帧之前重置，插件收到的是可重试传输错误，分派重发会再次执行工具。完整保证需网关幂等键（按请求去重）或网关显式确认「无副作用」——二者均超出插件级改动。鉴于插件↔网关走 localhost（重置极罕见）、且触发窗口狭窄（工具步骤与错误帧之间），round 25 的 truncated 标记已覆盖常见失败路径，此项记为已知限制。
+- **CodeRabbit CLI 第 25 轮修复（10 项全部处理）**：
+  - **[major] ACP `stop()` 先终止进程再关闭 stdin**：原顺序先 `stdin.close()` 再 `kill()`——写线程阻塞在 `stdin.write()` 时持有管道写锁，缓冲管道 close() 会刷新并等待该锁（CPython `_io/textio`），调用线程随之再次阻塞，永远到不了 `kill()` 与 `_request_gate` 的 finally，发送超时仍不能结束请求。现先 `kill()`（进程死亡关闭管道读端，阻塞写随即抛错退出），再 `close()`。
+  - **[major] ACP 排空前先移除本轮输出监听器**：原 finally 先取消+排空、后 `offUpdate()`——排空期间 `AcpClient.dispatch` 仍调用全部监听器，迟到旧轮文本会进入本轮输出回调并把 `clientSawOutput` 置真，使超时被标为 truncated、阻断本应允许的恢复。现先 `offUpdate()/offActivity()` 再取消+排空（会话锁仍由 withLock 持有至排空结束），排空只丢弃尾随更新、不改变失败回合的交付状态。
+  - **[major] 网关数字业务码在解析边界分类**：生产者 `_SseWriter.error` 以 `error.code or error.kind` 填充 `code`，可能是数字业务码（如 710020202）；`gatewayFailure` 原只识别字符串 code，数字码被扁平为可重试的通用 502 upstream，分派层重发本应终止的请求。现保留并分类已知终止数字码（710020202 参数拒绝、710022004 限流、710012001 会话失效、712017004 项目约束、710010702 任务运行时），由 `classifyDoubaoFailure` 的码规则或 `isInvalidParamFailure` 判定终止。新增数字码 SSE 错误帧不重发测试。
+  - **[minor] 模型发现仅在适配器注册成功后发布**：provider 注册失败回滚后（`adapterRelease === undefined`），外层 catch 仅记录日志、初始化继续，后续 `registerModelDiscovery` 仍无条件执行——宿主模型选择器会列出没有适配器背后的豆包模型，用户选中后得到不透明 provider 错误。现以 `adapterRelease !== undefined` 门控；设置页、路由、签到不受影响。
+  - **[trivial] 静态依赖断言覆盖更多导入形式**：round 23 的正则漏掉 `import Foo, { bar }`（默认+命名）、`export * from`、副作用导入 `import '@peer/...'`。现绑定形式补全默认+命名与无 `as` 命名空间，并单独匹配副作用导入。
+  - **[trivial] 生图测试断言救援通道未触及**：原只断言 fetch 一次、retries 零——若回归把超时的生图轮次路由进页面救援，`relay.chat` 会被调用（图片生成两次）而两项断言仍通过。现补 `expect(relay.chat).not.toHaveBeenCalled()`。
+  - **[trivial] 账号故障转移「恰好一次」断言加稳定等待**：等待循环在第一条 stop 记录即退出，晚到的第二次 `break_stream_msg` 不会被计入。现断言前加 150ms 稳定窗口。
+  - **[minor] 「不重试」测试断言请求恰好一次**：四处直连溢出/部分回答测试只断言 truncated/isRetryableFailure，重试回归会在第二次尝试产生相同错误而仍通过（客户端却收到重复增量）。`stubFetch` 现返回 mock，四处补 `toHaveBeenCalledTimes(1)`。
+  - **[major] ACP 排空改为等待取消完成信号**：round 24 的固定静默窗口（150ms/1s）是启发式——CLI 在取消后超过窗口才发出的被取消回合最终更新仍会渗入复用同一会话的重试轮（新监听器仅按 sessionId 过滤）。ACP v1 的 cancel 是通知、超时后 prompt 响应被丢弃，看似无完成信号；现让客户端记录超时 prompt 的会话归属，待代理迟到发出该 prompt 的 `cancelled` 响应时唤醒排空等待者。被取消回合的尾随更新先于该响应到达，排空持锁期间它们抵达即被丢弃（本轮监听器已移除、锁定会话无其他监听器），重试订阅前不会泄漏。`stop()` 清理等待者防泄漏。新增「取消后 250ms（超静默窗口）才发出的迟到更新不会进入重试结果」测试——固定窗口排空会在 150ms 退出并泄漏，完成信号排空则等到响应。
+  - **[major] 网关把工具副作用传播给插件，避免重发**：网关使用 ACP 后端时，工具/计划步骤只转为 reasoning_content；非流式调用无交付回调，工具执行后连接中断会被分派层当作可重试传输错误重发，导致工具再次执行（真实副作用）。现网关跟踪本轮是否已发出工具步骤或正文，错误帧附加 `truncated: true`；插件 `gatewayFailure` 读取该标记并置 `DoubaoUpstreamError.truncated`，分派重试的 `!error.truncated` 条件据此阻止重发。新增「工具步骤后失败不重发」非流式测试。
+- **CodeRabbit CLI 第 24 轮修复（8 项：6 修复 + 2 实证排除）**：
+  - **[major] ACP 发送超时终止共享进程，杜绝滞留写线程复活旧请求**：第 23 轮的有界发送超时后仅删除 `pending` 并抛错，被弃写线程仍在守护线程中——CLI 恢复读取后旧请求会被送达并执行工具（响应因无 pending 被丢弃，但副作用已发生），且本地 prompt 工作线程已退出、清理不会进入会话中止分支。现发送超时即调用 `stop()` 终止共享 CLI（stdin 关闭 + kill，滞留写线程随之 EPIPE 退出），下一次 `prepare()` 重启全新进程、陈旧持久化会话回退为新会话；同一 CLI 上所有会话都卡在僵死进程上，故非误伤。错误状态 502（非 504），ACP 分派重试亦不会重发该轮。新增「停读限时失败并终止进程」断言。
+  - **[minor] 超时环境值拒绝非有限与超上限值**：`DOUBAO_ACP_GATE_TIMEOUT_SECONDS=inf`/`1e100` 能通过朴素正数检查，但 `Lock.acquire(timeout=...)` 超过 `threading.TIMEOUT_MAX` 会抛 `OverflowError` 而非回退默认。现 `_env_seconds` 同时要求 `math.isfinite` 且 `<= threading.TIMEOUT_MAX`，越界回退默认值。新增边界测试。
+  - **[major] ACP 取消后排空迟到更新，防止重试串轮**：ACP v1 允许 CLI 在 `session/cancel` 通知后仍发出被取消回合的最终更新；分派重试复用同一会话、新监听器仅按 sessionId 过滤，迟到旧轮更新会渗入新回合内容。现 `acpStreamChat` 的 finally 在取消后、释放会话锁前排空该会话更新流（静默窗口 + 硬上限双重 bounded），旧轮更新在重试订阅前即被接收并丢弃。假代理新增 `FAKE_ACP_LATE_UPDATE` 模式（取消后延迟发出 distinctive 旧轮更新），集成测试断言重试结果不含迟到内容。
+  - **[minor] 直连流预算应用定时器上限**：`consumeStream` 用 `envDuration` 读取首事件/空闲预算，后者接受任意非负有限值；超过 2^31-1 的值被 Node 钳为 1ms，直连请求会几乎立即超时（网络重试同样失败）。现对这两个流预算应用 `MAX_TIMER_DELAY_MS` 上限；`envDuration` 保持不封顶（风控冷却时长也用它）。
+  - **[minor] 直连流原始读取错误纳入自动恢复**：`reader.read()` 在 SSE_ACK 前因连接重置失败时原样抛出原始错误，`transientNetwork` 只接受 `DoubaoUpstreamError`，故网络重试不触发、用户直接收到不可重试错误（网关路径会把同类错误转为 transport 并重试）。现按部分回答/确认契约分类：已交付 → truncated；已识别任务错误 → taskRuntimeFailure；否则转为网络错误且仅在任务未确认时带 transport。新增「ACK 前连接重置转为可重试传输错误并重试一次」测试。
+  - **[major] SSE_ACK 确认后的失败不再标记可重试**：服务端确认任务后任务可能已计费；插件内部因 `acknowledged` 不重发，但超时/溢出错误始终带 `transport: true`，shim 据此写 `x-should-retry: true`，遵守该标头的客户端会重复提交（生图重复扣费）。现直连两个传输出口按 `turnAcknowledged` 门控 transport（已确认 → 仅 `kind: 'network'`，不可重试）；生图路径非幂等且无内部重试，`imagesCompletion` 错误出口对上游/超时错误一律 `retryable: false`。原「ACK 后溢出仍可重试」测试拆分为「未确认可重试」与「已确认不可重试」两例。
+  - **[major→实证排除] 非流式 ACP 工具超时不重发**：`tests/acp-dispatch-retry.test.ts` 的 `does not resend a timed-out turn after a tool already ran` 正是该场景——非流式回调（仅 onRetry）、`FAKE_ACP_TOOL` 先执行工具再静默、500ms 超时，断言 prompt 仅一次、工具仅执行一次、onRetry 零次、`truncated: true`、不可重试。第 17 轮 `sawToolActivity` 截断语义已覆盖，本轮复核无回归。
+  - **[major→实证排除] 网关响应体超时先于 30 分钟 idleMs**：插件与本地网关（127.0.0.1）通信，网关系上游 Doubao SSE 的同步代理；Doubao 长任务期间携带周期心跳（插件空闲看门狗正依赖这些心跳续期），故正常长任务下网关响应体不会静默 300s。插件未安装自定义 dispatcher，宿主是否经 `setGlobalDispatcher` 调整属宿主侧配置；结合本地网关 + 上游心跳转发，300s bodyTimeout 场景在正常操作中不可达。网关侧 keepalive 需重构同步流生成器（PeekStream/iter_bytes），对该低概率场景风险 disproportionate，故维持现状并记录决策。
+- **CodeRabbit CLI 第 23 轮修复（9 项：6 修复 + 3 实证排除）**：
+  - **[major] ACP 请求门控与管道发送有界化**：第 21 轮引入的 `_request_gate` 覆盖同步 `_send()`——CLI 停止读取 stdin 时管道写阻塞会无限期占住门控，`abort_session()` 与其他会话的请求全部停摆，取消清理无法到达 `stop()`、会话锁无法释放。现新增 `_send_bounded()`（守护线程内执行写、join 限时）：超时即释放门控并以 `acp_unavailable` 干净失败，被弃写线程不持锁；`request()`/`abort_session()` 的门控获取同样限时（`DOUBAO_ACP_SEND_TIMEOUT_SECONDS` 默认 15s、`DOUBAO_ACP_GATE_TIMEOUT_SECONDS` 默认 30s，均可 env 调整），中止检查→登记→发送的顺序保证保留（门控持有不超过发送界限）。新增「CLI 停读时限时失败并释放门控」回归测试。
+  - **[minor] `transientNetwork` 仅限实际失败的直连尝试**：页面救援发生传输错误后，规划器仍可能安排直连 `network-retry`——该重试命中首次风控错误已打开的熔断器，本地冷却错误覆盖页面故障。现 `failureOf` 接收当前尝试的 `egress`，仅 `direct` 才计入可重试传输错误；直连网络重试后再执行页面救援的正常路径保留。
+  - **[minor] 网关分派重试排除已识别参数拒绝**：`gatewayStreamChat` 用固定 502 解析 SSE 错误帧，`upstream_invalid_param`/`invalid_messages` 等业务拒绝（710020202）因此看似瞬态上游 5xx 而被重发。现 `isTransientGatewayFailure` 先排除 `isInvalidParamFailure`，合成状态码不再决定业务错误可否重试。
+  - **[minor] 静态依赖断言支持跨行 import**：正则要求 `import`/`export` 与 `from '@deepseek-ai/…'` 同行，多行写法的宿主 peer 导入会绕过检查。现绑定形式显式匹配（花括号内允许换行、命名空间、默认标识符），保持聚焦跨行匹配、不扩展到传递依赖。
+  - **[minor] `nextAttempt` 回归测试同时启用两条恢复路径**：原用例只有 `riskChallenge`，`network-retry` 根本不在候选计划中，退化的 `nextAttempt`（不过滤 `tried` 直接返回首项）仍会通过。现同时设置 `transientNetwork` 与 `riskChallenge`，断言候选顺序为 network-retry → risk-rescue，跳过已试项后必须返回 risk-rescue。
+  - **[minor] 静默超时测试每次 fetch 独立流并断言次数**：多次尝试复用同一个 `never` 流且不断言 fetch 次数——第一次尝试锁定/取消流后，第二次 `new Response(never)` 的 TypeError 可能让测试因夹具错误而非真实静默超时通过。现每次 fetch 创建新流，并断言 fetch 恰好 2 次、onRetry 恰好 1 次。
+  - **[major→实证排除] ACP 工具副作用后未交付失败不会重发（两项 Question 同源）**：`isRetryableFailure` 要求 `transport` 或 `httpStatus >= 500`（`kind: 'network'` 单独不可重试），ACP 分派重试还要求 `httpStatus === 504`；`sawToolActivity` 改写捕获所有 transport/≥500 错误转为 truncated。`acp_cli_missing`/`acp_unavailable`（502 或无状态）要么被改写、要么不可重试且非 504——任何工具执行后的失败都不会进入重发。`tests/acp-dispatch-retry.test.ts` 已断言工具仅执行一次。
+  - **[major→实证排除] `import.meta.resolve` 在受支持宿主中可靠可用**：`engines.node` 为 `^22.19.0 || >=24.0.0`，同步 `import.meta.resolve` 自 Node 20.6 起稳定可用，且与适配器静态导入同一解析方式（含 profile 级 hoisting）。「无法确定版本」路径只在 peer genuinely 缺失/损坏时触发——此时拒绝注册并给出明确指引是安全默认；改为「警告并放行」会重新引入该守卫要防的不透明上下文形状错误。决策：维持抛错。
+- **CodeRabbit CLI 第 22 轮修复（3 项：2 修复 + 1 已有覆盖验证）**：
+  - **[minor] SSE 完整行统一执行长度上限**：此前只有 `addLinePart()`（跨 chunk 的分片行路径）检查行字节上限，一条完整落在单个 chunk 内的超长 `event:`/`id:` 行会完全绕过检查并存入 `frame`——同一输入因网络分块不同而结果不同（整块通过、分片溢出）。现每条完整行在字段解析前按同一上限（cap + 前缀余量）检查，超限照旧暂存、先交付已完成帧再报告溢出。新增「整块超大 event: 行必须溢出」回归测试。
+  - **[major→已有覆盖验证] ACP 工具副作用后未交付 504 不会重发**：分派循环的重试条件要求 `!error.truncated && httpStatus === 504`，而 `acpStreamChat` 的 `sawToolActivity` 分支（第 17 轮）已把工具活动后的 5xx/传输失败转为 `truncated: true` 且去掉 httpStatus——工具已执行（如写文件）但无可见输出后超时的场景不会重发。`tests/acp-dispatch-retry.test.ts` 的 `does not resend a timed-out turn after a tool already ran` 用 `FAKE_ACP_TOOL_COUNT_FILE` 断言工具仅执行一次、prompt 一次、onRetry 零次、不可重试。本轮复核无回归，无需额外修改。
+  - **[minor] 重试等待中止测试改为确认进入等待后再取消**：此前中止只在「服务端已记录请求」后触发，客户端可能尚未处理首次错误响应——中止若先杀掉首次 fetch，即使重试等待完全忽略 `options.signal` 测试仍会得到 AbortError + 一次请求而通过。现夹具在 503 上线后置同步点标志，测试等标志出现再加 300ms 余量（客户端同步解析错误并进入 5s 等待，余量约为处理时间的百倍）后才 abort；若删除等待阶段的取消处理，等待会跑满并发出第二次请求，两项断言均稳定失败。
+- **CodeRabbit CLI 第 21 轮修复（5 项：4 修复 + 1 已有覆盖验证）**：
+  - **[minor] ACP 请求的中止检查、登记与发送对 `abort_session()` 原子化**：`request()` 原先在两个独立临界区里做「中止检查 → pending 登记」，并发中止可以漏掉已通过检查但未登记的请求——请求随后仍被发送，共享 CLI 存活时无人停止它。现新增 `_request_gate`（与 `self.lock` 分离：stdin 写可能阻塞，读线程仍需 `self.lock` 弹出 pending 并继续排空管道），`request()` 与 `abort_session()` 持同一把门：中止要么先完成（请求被拒 `acp_cancelled`），要么等登记与发送完成后再中止已登记请求——「已登记未发送」的窗口同样关闭。新增 PausedTimer 并发回归测试：中止阻塞在门外，恢复后请求被拒且只发一次。
+  - **[major] 直连生图请求不再进入自动重发**：`transientNetwork` 未排除 `skill === 'imageGen'`——首字节超时不能证明服务端没有开始生图，重发用新的 `unique_key` 会再次生成并消耗额度（网关分派层第 20 轮已因同样原因排除）。现 `failureOf` 与 `planAttempts` 双处排除生图（`imageGen` skill 与 `image-gen` modelKey），普通文本请求的传输错误恢复保留。新增路由规划回归测试。
+  - **[major→已有覆盖验证] ACP 工具执行后未交付 504 不会重发**：第 16/17 轮已实现分派循环的 `!truncated` 守卫与 `sawToolActivity` 截断语义（工具活动后的 5xx/传输失败去掉 httpStatus/transport 并标 truncated），`tests/acp-dispatch-retry.test.ts` 断言工具仅执行一次、prompt 一次、onRetry 零次。本轮复核无回归，无需额外修改。
+  - **[major] 接受事件也可报告交付（`onAccepted` 返回契约）**：工具仿真开启时 `onText` 可只暂存正文并返回 `false`，而 `onAccepted`/ACK 会把暂存正文刷给客户端——此前 `onAccepted` 不返回交付状态，三条传输的交付跟踪与直连包装层都漏记这次写入，随后的未截断 504 可能重发已展示文本。现 `onAccepted` 返回契约扩为 `boolean | void`：shim 返回 `visibleContentSent`，ACP/网关分派层与直连包装层按上报置交付标记。新增「onAccepted 报告刷新后超时 → truncated 不可重试」回归测试。
+  - **[major] 网络重试不再阻断其他恢复路径**：直连循环此前把「已执行 network-retry」当作所有恢复路径的终止条件——第二次失败发生在 ACK 与交付之前时，尚未尝试的页面救援/任务降级不再运行，用户被迫手动重试。现按 `reason` 记录已试路径（`tried` 集合 + `nextAttempt`），同通道重试最多一次，但不消耗其他尚未执行的恢复路径；`task-fallback` 执行后后续尝试固定退出任务模式。新增 `nextAttempt` 路由规划测试。
+
+- **CodeRabbit CLI 第 20 轮修复（7 项：6 修复 + 1 已有覆盖验证）**：
+  - **[major] 网关会话映射持久化串行化**：`AcpChatSession._persist()` / `forget()` 此前只持有各自 per-key 锁，却共改 `self.sessions` 并写同一文件；不同 `cwd|model` 并发时旧快照可覆盖新会话映射。新增 `_sessions_lock` 覆盖映射读取/修改、序列化与文件替换；准备阶段读取映射同样在锁内。新增并发 persist/forget 不重叠与最终快照断言测试。
+  - **[major] 已中止会话的 server→client RPC 一并拦截**：`AcpClient._dispatch()` 此前仅对通知检查 `_aborted_sessions`，带 `id` 的 `session/request_permission` / `fs/write_text_file` 仍会进入 `_serve_request()` 并执行。现在在任何 method 请求分派前检查会话中止状态，已中止会话直接返回 JSON-RPC 错误 `-32000 session aborted`，其他会话正常处理；新增测试断言权限/写文件不执行且会话 B 仍可用。
+  - **[minor] 网关重试尊重 `retryAfterMs` 并有上限**：分派层重发前若错误带 `retryAfterMs`，用可被 `options.signal` 中断的 `delay` 等待；超过 5 秒上限直接抛错，不阻塞也不忽略提示。新增短等待重试、超长提示 fail-fast、abort 中断等待 3 项回归测试。
+  - **[minor] 静默超时保留已识别的任务运行时错误**：直连路径 `StreamSilenceError` 分支此前缺少 `taskAgentError` 检查，`agent_err_real_answer` 占位通知后静默会被误报为可重试 `transport/network`。现在与解析溢出分支一致，无交付且已识别任务错误时抛出 `CODE_TASK_RUNTIME_UNAVAILABLE`（710010702）；新增回归测试。
+  - **[major] 生图请求不再走网关闭环重发**：`streamChat` 网关分派层对 `isImageGen` 也会重试，而生图 `onText` 只是活动心跳、不返回交付标记，重发会重新生成图片并重复消耗额度。现在网关分派重试显式排除生图请求，保留生图自身的熔断逻辑；新增一次性 503 上游超时仅发一次请求的回归测试。
+  - **[major→已有覆盖验证] ACP 工具执行后未交付 504 不会重发**：第 17/19 轮已实现 `sawToolActivity` 截断语义与 `tests/acp-dispatch-retry.test.ts` 工具计数断言（prompt 一次、工具执行一次、`onRetry` 零次、不可重试），本轮复核无回归。
+  - **[major→类型用法修正] 测试文件动态导入类的类型断言**：`tests/acp-timeout-partial.test.ts` 4 处 `as DoubaoUpstreamError` 改为 `as InstanceType<typeof DoubaoUpstreamError>`；核实 `npm run typecheck` 当前仅包含 `src` 与 `src/client`（`tsconfig*.json` 的 include 不含 `tests`），因此此前 `npm run check` 未报错，但修正后若未来纳入测试类型检查也不会失败。
+- **CodeRabbit CLI 第 19 轮修复（5 项：4 修复 + 1 已有覆盖验证）**：
+  - **[minor] 网关分派重试排除永久业务拒绝**：`isRetryableFailure` 先按业务分类，审核拒绝（网关 SSE error 曾被统一包成 502、`kindHint: content_blocked`）、账号冷却、验证要求、认证/额度等永久判定不再因 HTTP 5xx 被判可重试；网关分派层改用 `isTransientGatewayFailure`，只允许 network 类型传输失败/超时/协议错误及未分类的上游 5xx 重发一次。新增网关 `content_blocked` SSE 拒绝只发一次请求的回归测试。
+  - **[major] 交付跟踪覆盖 `onTurnIds` 返回值**：`trackDelivery` 除 `onText`/`onThinking` 外也包装 `onTurnIds`，回调返回 `true`（例如 ACK 刷出暂存正文）即记为已交付，后续失败不会被分派层重发。核查 ACP 回调顺序：`accept()` 在首个 `onText` 之前调用 `onTurnIds`，且首个片段前不存在可被 ACK 刷出的缓冲正文，因此「先 onText(false) → 再 onTurnIds(true) → 504」在 ACP 当前路径不可达；加固后任何未来顺序同样安全。
+  - **[major] 直连未交付静默超时自动恢复一次**：`planAttempts` 新增 `network-retry` 计划（仅 primary 为 direct、未 `emittedText` 且未 `acknowledged`、错误为可重试的 transport 网络错误）；直连循环在切换计划前调用 `onRetry` 清空 shim 暂存状态，同一通道重发一次，第二次失败直接上抛。新增「首次首事件超时静默无输出、第二次成功」端到端测试（两次 fetch、仅成功结果送达、onRetry 一次）及路由规划测试。
+  - **[major→已有覆盖验证] ACP 工具执行后超时不可重试**：`acpStreamChat` 的 `sawToolActivity` 分支已在第 17 轮实现（工具活动后无客户端交付的超时/传输失败去掉 httpStatus/transport 并标 `truncated: true`）；`tests/acp-dispatch-retry.test.ts` 的 `does not resend a timed-out turn after a tool already ran` 用 `FAKE_ACP_TOOL_COUNT_FILE` 断言工具仅执行一次、prompt 一次、onRetry 零次、`isRetryableFailure` 为 false。本轮复核无回归，无需额外修改。
+  - **[minor] 假 ACP 代理改为按 prompt 隔离状态**：`tests/fixtures/fake-acp-agent.mjs` 不再共用全局 `cancelled`/`releaseWaiter`/`pendingPromptId`；每个 `session/prompt` 拥有独立取消标志、等待者与响应标志，`session/cancel` 只结束对应会话的等待并立即响应，旧回合安全定时器只影响自身，输出前检查自身状态；`test/release` 支持按 `sessionId`/`promptId` 指定等待者，默认释放最新等待者。新增集成回归测试：取消并复用同一进程后，旧回合不会清掉新回合等待者或泄漏旧答案。
+- **CodeRabbit CLI 第 18 轮修复（5 项）**：
+  - **[major] 取消 ACP 会话只中止对应会话，不再停掉共享 CLI**：`AcpClient.abort_session(session_id)` 标记该会话中止、只拒绝其 pending RPC 并丢弃其迟到通知；`_run_prompt` 宽限期后优先只放弃本会话映射，仅在 worker 仍存活且同一 `cwd|model` 没有其它活跃会话时才兜底 `client.stop()`。新增并发测试：会话 B 正常完成 `B-OK`，忽略取消的会话 A 被单独中止且其锁可重新取得。
+  - **[major] 无宿主 peer 时独立 doctor 启动不再因静态导入失败**：静态链 `cli-doctor.ts → doubao-store.ts / doubao-status.ts → doubao-config.ts` 曾静态导入宿主提供的 `@deepseek-ai/schemastery`。现将纯常量与 reader 拆到零导入的 `doubao-config-values.ts`，`doubao-config.ts` 仅保留 schema；`cli-doctor.ts` / `cli-probe.ts` 不再静态依赖宿主 peer，仅复制 `lib/` 与 `package.json` 到空目录即可运行 `node cli-doctor.js --json`。新增静态依赖图回归测试。
+  - **[major] ACK 后文本尚未交付时，重试/切账号前先停止旧服务端 turn**：`resetAttemptBuffers()` 清空 ids 前先调用 `stopActiveTurn('retry')` 发送 `break_stream_msg`；网关合成 ACK 的 `onTurnIds` 推迟到回调实际报告交付（`onText`/`onThinking` 返回 `true`）之后，避免未交付的尝试先登记旧 turn。新增额度提示暂存后切换账号的端到端测试，断言停止请求带账号 A 的会话与旧 turn ids。
+  - **[minor] ACP 超时测试夹具不再混入工具活动**：部分回答截断用例改用只发 thought/content 后保持的 `FAKE_ACP_HOLD_ANSWER` 夹具（无工具步骤），并断言确实收到过推理增量；工具活动后的不可重试行为由独立工具计数用例覆盖。
+  - **[major] 直连切换回退计划前调用 `onRetry`**：未交付尝试被工具仿真暂存在 `pendingText` 的正文，在任务模式回退的恢复 ACK 到达时会被一并刷出。现于切换 plan 前通知调用方清空缓冲；新增端到端测试，回退后客户端只含 `NEW`、不含 `OLD`。
+- **CodeRabbit CLI 第 17 轮修复（4 项）**：
+  - **[major] 网关 ACP 取消后等待旧轮次真正退出再释放会话锁**：`AcpClient.cancel` 只发送 `session/cancel` 通知，`_run_prompt` 的 finally 注销监听器、发取消后立即返回，worker 线程（阻塞在 `client.prompt`）仍在运行，而 `stream_acp_parts` 随即释放 `cwd|model` 锁——下一请求可与旧轮次交叠并收到旧轮次的迟到更新。现 finally 在释放锁前 `join` worker：取消后旧 CLI 产出迟到更新时无人接收；若超过宽限期（`CANCEL_GRACE_SECONDS`）仍未退出则调用 `AcpClient.stop()` 拒绝全部 pending RPC、终止子进程并等 worker 退出（下一次 `prepare()` 重启 CLI 并从持久化映射 `session/load`）。Python 新增两项回归测试：旧轮次在取消后延迟发更新且第二个请求必须等其退出、仅收到新轮次内容；CLI 忽略取消时 `stop()` 被调用且锁在 worker 退出后才可获取。
+  - **[major] 直连交付状态贯通 `onTurnIds`**：工具仿真模式中 ACK 到达前的正文被暂存（`onText` 返回 `false`），ACK 的 `onTurnIds` 才把缓存正文刷给客户端并置 `visibleContentSent`，但 `onTurnIds` 不返回交付状态，直连包装层 `deliveredText`/`emittedText` 仍为 false——随后静默超时会返回可重试 transport 错误（虽然路由保护以 `acknowledged` 阻止了当前实际重发，但交付记录不一致）。`StreamCallbacks.onTurnIds` 返回契约扩为 `boolean | void`：shim 的 `onTurnIds` 返回 `visibleContentSent`，直连包装层与 SSE_ACK 处理在回调返回 `true` 时置 `deliveredText`/`emittedText`。新增直连回归测试：ACK 前正文暂存（返回 false）→ ACK 刷新（返回 true）→ 流静默，断言返回 truncated 且不可重试、仅一次 fetch。
+  - **[major] ACP 工具活动后超时不再重试（防止重复执行工具副作用）**：非流式调用方没有交付回调，`track.delivered()` 恒为 false；CLI 在答案之前先上报工具步骤，超时后 `toUpstreamError` 仍返回可重试 504，分派层重发会再次执行同一工具。`acpStreamChat` 新增 `sawToolActivity`（任何 `kind` 含 `tool` 的更新置位），超时/传输失败且无客户端交付时保留分类但去掉 httpStatus/transport 并标 `truncated: true`，不再可重试。假 ACP 代理新增 `FAKE_ACP_TOOL_COUNT_FILE`（每次到达工具步骤追加一行）与 `FAKE_ACP_HOLD_ANSWER`（仅填本地缓冲、不执行工具）。新增 `chat()` 级测试断言工具只执行一次、prompt 仅一次、无重试；并拆分非流式超时测试：仅本地缓冲（无工具）仍可重试，工具活动后不可重试。
+  - **[minor] 网关首事件超时测试不再被服务端兜底断连掩盖**：`GW_SILENT_FIRST` 服务端 800ms 后主动 `res.destroy()`，若客户端 120ms 首事件超时失效，服务端断连也会产生可重试错误让测试通过。现记录 800ms 兜底是否触发，`onRetry` 与最终断言均要求该标记仍为 false。
+
+## 1.24.0 — 2026-12-28
+
+- **CodeRabbit 三轮审查修复**（自审 → 审查 → 修改 → 再审查，直至无新问题）：
+  - **[major] `DSH_DOUBAO_REQUEST_IDLE_MS=0` 现在真正禁用空闲中止**：此前 `onActivity()` 仍会装一个 0 ms 计时器导致请求立即中止；同时宿主 `dsh-llm-pi-ai` 校验 `streamIdleTimeoutMs` 必须为正有限值，传 0 会在 provider 注册时抛错——新增 `hostStreamIdleTimeoutMs()` 将禁用映射为宿主可接受的 24h 上限。新增 `tests/request-idle-budget.test.ts`。
+  - **[major→已验证排除] pi-ai@0.82.1 静态导入兼容性**：实测该版本 tarball 的导出面（`dist/index.js` 经 `export * from "./models.js"` 重导出 `createProvider`；`./api/*` 通配导出覆盖 `openai-completions.lazy`），两种导入形式均可解析，版本断言能在隔离 try/catch 内执行；结论记录在隔离测试文档中，无需改生产代码。
+  - **[minor] 步骤格式化器**：`tool_call_update` 省略 `status` 时保留调用已有状态（不再把终态重置为「执行中」）；`pending` 作为独立状态（⏳ 等待执行）与 `in_progress` 区分；TS 与 Python 网关镜像同步。
+  - **[minor] 活动通知补全**：`readFrames` 新增 `onChunk`（任何原始数据块，含被帧解析器丢弃的 SSE 注释），网关与直连路径接入 `onEvent`——「网关心跳刷新生命周期计时器」的承诺由文档修正为事实。
+  - 测试强化：计划上限断言恰好 8 行（TS + Python）、mid-turn 集成测试用 `test/release` 信号证明步骤在答案之前送达、状态保留/`pending` 区分用例。
+
+## 1.23.0 — 2026-12-28
+
+- **合并 PR #31（IYun001）：pi-ai 版本不支持时快速失败**。当 Node 实际解析到的 `@earendil-works/pi-ai` 副本不在支持范围（`>=0.85.0 <0.88.0 || >=1.1.0 <2.0.0`，常见于同一 profile 内其他插件把旧版提升到根目录）时，`createDoubaoAdapter` 装配期即抛出带解析版本、支持范围与修复步骤的错误，取代首条带 system prompt 的消息才出现的 `Cannot read properties of undefined (reading 'length')`  opaque 失败；`dsh-connect-doubao-plus-doctor` 新增 `pi-ai` 检查（gateway 模式同样生效），provider 检查在不支持时跳过并说明原因。
+- **provider 注册失败与插件其余部分隔离**：适配器创建/注册失败只禁用 provider，设置卡、HTTP 路由与签到定时器照常运行以便诊断修复；部分落地的注册（adapter 已注册、directory 注册失败）会回滚。新增 `tests/pi-ai-version.test.ts`、`tests/provider-registration-isolation.test.ts` 与 doctor 检查测试；合并树 98 文件 / 872 测试通过。
+
+## 1.22.0 — 2026-12-28
+
+- **参考 magpie-doubao-work-auth 同步每一步骤**：ACP 传输下豆包 CLI 的 `tool_call` / `tool_call_update` / `plan` 更新现在会格式化为简洁的步骤行（`🔧 工具执行中：Bash`、`✅ 工具完成：…`、`📋 计划更新（N 项）`），经 `reasoning_content` 实时进入 DSH 的思考面板——长任务不再「黑箱运行」；步骤行同时为各级空闲看门狗续期。格式化器按状态去重、跨更新记住工具名，Python 网关的 ACP 通道同步实现（`create_step_formatter`）。新增 TS 单测 6 项、fake-agent 集成测试 1 项、Python 单测 3 项。
+- **修复长会话中断（根因）**：`doubao-http-response.ts` 的请求生命周期空闲计时器原为 5 分钟，且只有正文/思考增量续期——ACP 长时间执行工具（>5 分钟无输出）时它先于栈内所有看门狗触发，把运行中的轮次掐断；该常量同时供给 pi-ai 适配器的 `streamIdleTimeoutMs`，DSH 侧也会在同一静默期放弃。现默认提至 30 分钟（与 ACP 轮次预算一致），支持 `DSH_DOUBAO_REQUEST_IDLE_MS` 覆盖（`0` 禁用），适配器改为按调用时解析环境变量。
+- **shim 任意上游事件续期**：流式回调新增 `onEvent`，任何上游事件（ACP 工具/计划步骤、网关注释）都会刷新生命周期空闲计时器，静默的工具执行不再被误判为上游卡死。
+- **网关客户端按读取续期的空闲预算**：`doubao-gateway.ts` 的 SSE 读取循环原无任何超时（死 socket 会永久挂起轮次），现复用 `readFrames` 的按读取预算——网关每发一块即续期，长任务不被切断，死 socket 会报错而非挂死；`DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS`（默认 240s）/ `DSH_DOUBAO_GATEWAY_IDLE_MS`（默认 30 分钟）可调，`0` 禁用。
+
+## 1.21.0 — 2026-12-27
+
+- **适配 DeepSeek Harness 0.4.0**：按 0.4.0-rc.1 的升级指南逐项核对插件实际使用的宿主面（`PiAiAdapter`、`resolveRetryPolicy`、`schemastery`、`pi-ai` 1.11.0、Client 注入与 `cordis.patch.yml`）；使用 0.4.0-rc.1 依赖建立隔离环境验证，宿主与客户端 `tsc --noEmit` 均为 0 错误，运行时测试无 API 失败。
+- `package.json` 新增明确的 `engines.dsh: ">=0.1.7-rc.1 <0.5.0-0"`（覆盖当前 0.3.0-rc.5 与 0.4.0-rc.1 / 0.4.0，含预发布后缀），避免 DSH 因缺少声明而逐条比对 peerDependencies；同步新增清单回归测试。
+- 0.4.0 升级指南中 `cordis` 关联服务键 `.`→`:`、`ctx.on()` 布尔第三参数、pi-ai 1.11 内置模型目录变更均不涉及本插件（`cordis.patch.yml` 无关联服务键、`ctx.on` 仅两参数调用、模型目录由插件自身动态发现）。
+
 ## 1.20.0 — 2026-12-27
 
 - **合并 PR #29 并修复网关 API key 自愈**：`ensureGateway()` 不再把 `admin.json` 的管理令牌写进 `apiKey`；改用管理接口签发 `sk-doubao-…` 本地 key，并保留已有可用 key（幂等）。审查修复进一步区分认证拒绝（401/403）与临时探测失败（超时/网络/5xx），按 `gatewayConfig()` 的实际密钥优先级检查 `DOUBAO_GW_API_KEY` / `apiKey` / `key` / `DOUBAO_GW_KEY_FILE`，并发修复合并、写回前重读文件、以 `0600` 权限落盘，且仅本机地址在自动路径上发送管理令牌。新增 4 项回归测试。

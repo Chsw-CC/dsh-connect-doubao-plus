@@ -106,6 +106,51 @@ class PeekStream:
             pass
 
 
+class _AcpResponseStream:
+    """Iterator over peeked ACP parts plus the live generator, with reliable close.
+
+    CodeRabbit round 16: closing the response source MUST always propagate to
+    stream_acp_parts(), whose finally cancels the CLI turn, unregisters its
+    update/activity listeners and releases the per-session lock. A generator
+    wrapper only runs its finally after the first next(); this object's
+    close() closes the inner generator unconditionally, even if the response
+    is abandoned before iteration starts.
+    """
+
+    def __init__(self, first_parts, acp_gen):
+        self._prefix = list(first_parts)
+        self._index = 0
+        self._gen = acp_gen
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index < len(self._prefix):
+            part = self._prefix[self._index]
+            self._index += 1
+            return part
+        gen = self._gen
+        if gen is None:
+            raise StopIteration
+        try:
+            return next(gen)
+        except StopIteration:
+            self._gen = None
+            raise
+
+    def close(self):
+        gen = self._gen
+        self._gen = None
+        self._prefix = []
+        self._index = 0
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
+
 def _kind_to_http(kind: str) -> tuple[int, str]:
     return {
         "auth": (502, "upstream_auth_failed"),
@@ -800,18 +845,83 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 mode = "http"
             cli_exe = find_cli(tr_cfg.get("cli_path") or None)
             acp_eligible = (mode in ("acp", "auto") and cli_exe is not None and st.acp is not None and skill is None and not attachments)
+            # CodeRabbit round 30/31: per-turn side-effect tracking, defined for
+            # EVERY turn (the streaming error paths read it on the HTTP path
+            # too). `done` starts True (inactive) and goes False only while an
+            # ACP turn is live.
+            acp_side = {"sid": "", "emitted": False, "frame": False, "done": True, "sw": None}
+            off_side_effect = None
             ps = dec = None
             if acp_eligible:
                 cwd = work_dir_of(self.headers, tr_cfg.get("work_dir") or os.getcwd())
                 turn_text = build_full_prompt(body["messages"], self.headers.get("x-doubao-turn-text"))
+                acp_idle = int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000
+                acp_hard = int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000
+                # CodeRabbit round 30/31: the fs-write side-effect listener is
+                # registered BEFORE the prompt starts (the peeks below already
+                # run it), so a write at the very start of the turn is recorded.
+                # round 31: the write is attributed to THIS turn — another
+                # session's write must not poison this turn's truncated marker
+                # (which would block a safe retry), and an unattributed write is
+                # recorded conservatively (over-marking only blocks a retry;
+                # missing one would repeat the write). `sid` is filled from the
+                # meta part (the CLI session id); `sw`/`frame` drive the
+                # dedicated doubao_tool_activity frame for the silence-timeout
+                # scenario (no error frame ever arrives); `done` + lazy
+                # self-removal bound the listener's lifetime on every exit.
+                acp_side["done"] = False
+
+                def _on_acp_side_effect(sid_from_write):
+                    if acp_side["done"]:
+                        off_side_effect()
+                        return
+                    if sid_from_write is not None and acp_side["sid"] and sid_from_write != acp_side["sid"]:
+                        return
+                    acp_side["emitted"] = True
+                    writer = acp_side["sw"]
+                    if writer is not None and writer.started and not acp_side["frame"]:
+                        acp_side["frame"] = True
+                        writer.tool_activity()
+
+                off_side_effect = st.acp.on_side_effect(_on_acp_side_effect)
+                acp_gen = None
+                first_parts: list = []
                 try:
-                    parts = list(stream_acp_parts(
-                        st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
-                        idle_ms=int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000,
-                        hard_ms=int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000,
-                        logger=log,
-                    ))
+                    if stream:
+                        # Consume incrementally (CodeRabbit PR #33): the whole
+                        # turn used to be buffered with list() BEFORE the SSE
+                        # response started, so tool/plan steps only reached the
+                        # client after generation finished. Peek past the setup
+                        # boundary (meta) AND the first deliverable part: an
+                        # AcpError before the first delivery still falls back to
+                        # HTTP under `auto` (the old list() caught it; peeking
+                        # meta alone did not — CodeRabbit round 14, meta is
+                        # produced BEFORE client.prompt() starts). From the
+                        # first delivery on, the streaming loop delivers live;
+                        # later failures surface as stream errors.
+                        acp_gen = stream_acp_parts(
+                            st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
+                            idle_ms=acp_idle, hard_ms=acp_hard,
+                            logger=log,
+                        )
+                        first = next(acp_gen, None)
+                        if first is not None:
+                            first_parts = [first]
+                            if first[0] == "meta":
+                                nxt = next(acp_gen, None)
+                                if nxt is not None:
+                                    first_parts.append(nxt)
+                    else:
+                        first_parts = list(stream_acp_parts(
+                            st.acp_chat, cwd=cwd, preset=preset, prompt_text=turn_text, effort=effort_level,
+                            idle_ms=acp_idle, hard_ms=acp_hard,
+                            logger=log,
+                        ))
                 except AcpError as exc:
+                    # The turn fell back to HTTP (or failed outright): this
+                    # listener's turn is over either way (round 30/31).
+                    acp_side["done"] = True
+                    off_side_effect()
                     if mode == "auto":
                         log(f"[transport] ACP failed ({exc.code}: {exc}); falling back to HTTP reverse proxy")
                     else:
@@ -819,9 +929,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             "acp_cli_missing" if exc.code == "acp_cli_missing" else "upstream_error")
                         raise RequestError(str(exc), exc.status, code)
                 else:
-                    ps = iter(parts)
+                    if acp_gen is not None:
+                        ps = _AcpResponseStream(first_parts, acp_gen)
+                    else:
+                        ps = iter(first_parts)
                     transport_used = "acp"
-                    log(f"[transport] ACP cwd={cwd} model={preset.model_item_key} effort={effort_level} parts={len(parts)}")
+                    # The peeked parts include the meta boundary (round 14):
+                    # fill the turn's session id from it so side-effect
+                    # notifications can be attributed.
+                    for p in first_parts:
+                        if p[0] == "meta":
+                            acp_side["sid"] = str((p[1] or {}).get("conversation_id") or "")
+                    log(f"[transport] ACP cwd={cwd} model={preset.model_item_key} effort={effort_level} buffering={'off' if acp_gen is not None else 'full'}")
 
             if ps is None:
                 # ---- account selection + rotation on auth/verify/rate_limit ----
@@ -859,6 +978,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # ---------------- non-streaming ----------------
             if not stream:
                 text_parts, reasoning_parts = [], []
+                ordered_reasoning: list = []
                 conversation_id = ""
                 usage = None
                 first_token_ms = None
@@ -875,6 +995,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if first_token_ms is None:
                             first_token_ms = int((time.time() - t0) * 1000)
                         reasoning_parts.append(part[1])
+                        ordered_reasoning.append(part[1])
+                    elif kind in ("steps", "plan_steps"):
+                        # Display-only step lines (tool/plan progress): kept in
+                        # the ordered display buffer but NOT counted toward the
+                        # empty-reply check — steps alone are not an answer
+                        # (CodeRabbit PR #33, mirrors the TS round-6 fix).
+                        # CodeRabbit round 28: plan updates now arrive as their
+                        # own `plan_steps` part kind — the non-stream path must
+                        # consume them too, or a turn with a plan + answer would
+                        # show the plan on stream but drop it non-stream.
+                        ordered_reasoning.append(part[1])
                     elif kind == "usage":
                         usage = part[1]
                     elif kind == "finish":
@@ -894,13 +1025,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     raise UpstreamFailure(StreamError("Doubao closed the stream before the reply finished", kind="protocol"), 200)
                 text = "".join(text_parts).lstrip()
                 reasoning = "".join(reasoning_parts)
+                reasoning_display = "".join(ordered_reasoning)
                 unique_images = list(dict.fromkeys(images))
                 if not text.strip() and not reasoning.strip() and not unique_images:
                     raise UpstreamFailure(StreamError("Doubao returned an empty completion", kind="server"), 200)
                 finish_reason = "length" if "length" in str(finish_raw).lower() else "stop"
                 message = {"role": "assistant", "content": text}
-                if reasoning:
-                    message["reasoning_content"] = reasoning
+                if reasoning_display:
+                    message["reasoning_content"] = reasoning_display
                 if unique_images and not text.strip() and skill is None:
                     message["content"] = "\n".join(f"![image]({u})" for u in unique_images)
                 resp = {
@@ -917,13 +1049,31 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if account is not None:
                     st.pool.mark_success(account.id)
                 record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
+                # CodeRabbit round 30/31: the non-stream ACP turn is done —
+                # retire the side-effect listener like the streaming finally
+                # does (this branch has no finally of its own). HTTP turns
+                # never registered one.
+                acp_side["done"] = True
+                if off_side_effect is not None:
+                    off_side_effect()
                 self.send_json(200, resp)
                 return
 
             # ---------------- streaming ----------------
             sw = _SseWriter(self, "chatcmpl-" + os.urandom(12).hex(), body["model"], int(time.time()))
             stream_writer = sw
-            sw.start()
+            try:
+                sw.start()
+            except Exception:
+                # Headers never reached the client: release the ACP turn/lock
+                # before the outer error path reports the failed response.
+                close = getattr(ps, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                raise
             role_sent = False
             first_token_ms = None
             usage = None
@@ -934,6 +1084,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
             emitted_images: list = []
             conversation_id = ""
             tool_chunk_guard = False  # never emit an empty tool_calls array
+            # CodeRabbit round 25: a tool/plan step is a real side effect. If the
+            # turn fails after one, a plugin dispatch resend would run the tool
+            # again — so an error after a step is marked truncated (terminal).
+            tool_step_emitted = False
+            # CodeRabbit round 30/31: the fs-write listener was registered
+            # BEFORE the prompt started (before the peeks); bind this section's
+            # writer to it and, when a write already fired during the peek
+            # window (before any frame could be sent), emit the catch-up
+            # doubao_tool_activity frame now that the SSE has started — the
+            # plugin's silence timeout then honors the side effect.
+            if transport_used == "acp":
+                acp_side["sw"] = sw
+                if acp_side["emitted"] and not acp_side["frame"]:
+                    acp_side["frame"] = True
+                    sw.tool_activity()
 
             def send_delta(delta: dict):
                 nonlocal role_sent
@@ -954,6 +1119,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if first_token_ms is None:
                             first_token_ms = int((time.time() - t0) * 1000)
                         emitted_reasoning += len(part[1])
+                        send_delta({"reasoning_content": part[1]})
+                    elif kind == "steps":
+                        # Display-only step lines: forwarded like reasoning
+                        # content but NOT counted toward the empty-reply check
+                        # (steps alone are not an answer — CodeRabbit PR #33,
+                        # mirrors the TS round-6 fix).
+                        if first_token_ms is None:
+                            first_token_ms = int((time.time() - t0) * 1000)
+                        tool_step_emitted = True
+                        send_delta({"reasoning_content": part[1]})
+                        # CodeRabbit round 27: a real TOOL side effect happened.
+                        # Emit a dedicated frame so the plugin records it even
+                        # when the stream later dies WITHOUT an error frame
+                        # (connection reset / silence timeout) — the error-frame
+                        # truncated flag alone only covers failures that carry
+                        # one.
+                        sw.tool_activity()
+                    elif kind == "plan_steps":
+                        # CodeRabbit round 27: a PLAN update is display-only
+                        # progress, NOT a side effect — forwarded like steps but
+                        # never setting tool_step_emitted, so a plan-only turn
+                        # that fails stays safely retryable.
+                        if first_token_ms is None:
+                            first_token_ms = int((time.time() - t0) * 1000)
                         send_delta({"reasoning_content": part[1]})
                     elif kind == "usage":
                         usage = part[1]
@@ -984,21 +1173,73 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if account is not None:
                     st.pool.mark_failure(account.id, f.error.kind, str(f.error))
                 record("error", code, error_code=_kind_to_http(f.error.kind)[1], error_message=str(f.error), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
-                sw.error(f.error, status=code if code != 200 else 502)
+                # CodeRabbit round 25/26: a TOOL STEP before the failure is a
+                # real side effect — a resend would re-execute it — so mark it
+                # truncated. Answer CONTENT is deliberately NOT a signal here:
+                # the gateway sending content does not mean the end client saw
+                # it (a non-stream caller only buffers it), and content delivery
+                # is judged plugin-side (track.delivered()). Marking on content
+                # would wrongly block the safe recovery of an undelivered turn.
+                sw.error(f.error, status=code if code != 200 else 502,
+                         truncated=tool_step_emitted or acp_side["emitted"])
                 return
             except Exception as exc:
-                sw.error(StreamError(str(exc), kind="server"), status=502)
+                # CodeRabbit round 26: classify an AcpError (acp_idle_timeout,
+                # acp_timeout, auth/param rejections from the CLI) with its own
+                # code/kind instead of flattening it into a generic server error.
+                # CodeRabbit round 28: a gateway-side ACP TIMEOUT means the CLI
+                # turn was cancelled but the cancellation is NOT confirmed — the
+                # CLI may still be running the old turn (possibly executing a
+                # tool) after the generator exits. A retry reusing the session
+                # could overlap it, so the error is marked truncated: the
+                # plugin's dispatch honors !error.truncated and surfaces the
+                # failure instead of resending. Tool steps keep their own
+                # truncated signal (below) for non-timeout failures.
+                acp = exc if isinstance(exc, AcpError) else None
+                if acp is not None:
+                    timed_out = acp.code in ("acp_timeout", "acp_idle_timeout")
+                    kind = "network" if timed_out else "server"
+                    sw.error(StreamError(str(acp), kind=kind, code=acp.code), status=502,
+                             truncated=tool_step_emitted or acp_side["emitted"] or timed_out)
+                else:
+                    sw.error(StreamError(str(exc), kind="server"), status=502,
+                             truncated=tool_step_emitted or acp_side["emitted"])
                 record("error", 502, error_code="stream_error", error_message=str(exc), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
                 return
+            finally:
+                # Close the parts source so an abandoned ACP stream cancels
+                # the CLI turn (the generator's own finally does the cancel);
+                # no-op for exhausted or buffered iterators.
+                close = getattr(ps, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                # CodeRabbit round 30: unregister the fs-write side-effect
+                # listener on EVERY exit of the streaming section (success and
+                # failure) — a leaked listener on the shared client would mark
+                # every LATER turn's writes into a foreign turn's flag.
+                acp_side["done"] = True
+                if off_side_effect is not None:
+                    try:
+                        off_side_effect()
+                    except Exception:
+                        pass
 
             finish_reason = "length" if "length" in str(finish_raw).lower() else "stop"
             # Record BEFORE the terminal [DONE] so a client that immediately reads /admin/api/usage sees the row.
             if account is not None:
                 st.pool.mark_success(account.id)
             record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
-            sw.finish(finish_reason)
+            # CodeRabbit round 28 (e2e test_04 regression): the metadata frame
+            # must NOT sit between the finish chunk and the usage chunk — the
+            # OpenAI streaming contract the e2e test pins keeps usage LAST. Emit
+            # the conversation id before the finish chunk instead; the plugin's
+            # parser only records the variable, order is irrelevant to it.
             if conversation_id:
                 sw.conversation_id(conversation_id)
+            sw.finish(finish_reason)
             if include_usage and usage:
                 sw.usage(usage)
             sw.done()
@@ -1009,6 +1250,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not getattr(self, "_response_started", False):
                 self.send_json(exc.status, err_body(str(exc), "invalid_request_error", exc.code, exc.param), extra)
         except UpstreamFailure as fail:
+            # CodeRabbit round 31: retire the ACP side-effect listener on this
+            # outer error path too (e.g. a non-stream empty-completion failure
+            # raised past its own section). A no-op for the HTTP path.
+            acp_side["done"] = True
+            if off_side_effect is not None:
+                try:
+                    off_side_effect()
+                except Exception:
+                    pass
             status, code = failure_http(fail)
             if account is not None:
                 st.pool.mark_failure(account.id, fail.error.kind, str(fail.error))
@@ -1318,13 +1568,43 @@ class _SseWriter:
     def images(self, urls: list):
         self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_images": list(urls)})
 
+    def tool_activity(self):
+        """CodeRabbit round 27: tell the plugin a REAL tool side effect happened.
+
+        Emitted right after the tool step's reasoning line. A later stream
+        failure WITHOUT an error frame (connection reset, silence timeout)
+        reaches the plugin as a bare transport error; this frame lets the
+        plugin mark that failure truncated too, so an already-executed tool is
+        never re-run by a dispatch resend.
+        """
+        self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_tool_activity": True})
+
     def conversation_id(self, cid: str):
         'Expose the server-side conversation id so the plugin can hand the session to doubao --resume.'
         self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_conversation_id": str(cid)})
 
-    def error(self, error: StreamError, status: int = 502):
+    def error(self, error: StreamError, status: int = 502, truncated: bool = False):
         code, _ = _kind_to_http(error.kind)
-        self.frame({"error": {"message": str(error), "type": "upstream_error", "code": error.code or error.kind}})
+        # CodeRabbit round 28: carry the StreamError's kind through as
+        # `upstream.kind`. The producer used to send only `code`, so a
+        # verify-classified 710022004 lost its kind and the plugin's numeric
+        # branch classified it `throttled` (pause the account) instead of
+        # `rate_limited` (send the user to the slider).
+        payload = {
+            "message": str(error),
+            "type": "upstream_error",
+            "code": error.code or error.kind,
+            "upstream": {"kind": error.kind},
+        }
+        # CodeRabbit round 25: the turn already ran a tool (a real side effect)
+        # or delivered answer content before failing. A resend by the plugin's
+        # dispatch would re-execute the tool or repeat output, so mark the error
+        # truncated (terminal) instead of leaving it a retryable transport
+        # failure. The plugin reads this flag and sets DoubaoUpstreamError
+        # .truncated, which the gateway dispatch retry honors (!error.truncated).
+        if truncated:
+            payload["truncated"] = True
+        self.frame({"error": payload})
         self.done()
 
     def done(self):

@@ -21,13 +21,17 @@ import {
 } from '../src/doubao-gateway.ts'
 import {
   DoubaoUpstreamError,
+  chat,
   classifyDoubaoFailure,
   ensureProject,
+  isInvalidParamFailure,
+  isRetryableFailure,
   isRiskChallengeFailure,
   probeAccount,
   stopGeneration,
   streamChat,
 } from '../src/doubao-upstream.ts'
+import { MAX_STREAM_PARSE_BYTES } from '../src/doubao-stream.ts'
 import { invalidateDiscovery, refreshDiscovery } from '../src/doubao-discovery.ts'
 import { fetchQuota, invalidateQuotaCache } from '../src/doubao-quota.ts'
 import { createDoubaoShim, type DoubaoShim } from '../src/doubao-shim.ts'
@@ -48,11 +52,24 @@ let gatewayUrl = ''
 let requests: Recorded[] = []
 let home = ''
 let shim: DoubaoShim | undefined
+// CodeRabbit round 17: the GW_SILENT_FIRST server watchdog drops the socket at
+// 800ms. If the client first-event timeout were not effective, that drop alone
+// would produce a retryable error and let the test pass. The client assertions
+// require this flag to still be false.
+let silentFirstFallbackFired = false
+// CodeRabbit round 22: the GW_RETRY_ABORT fixture sets this once the 503 is on
+// the wire. The client then processes the error synchronously (no I/O) and
+// enters the retryAfterMs wait — the test aborts only after this flag plus a
+// margin, so the abort deterministically lands INSIDE the wait instead of
+// killing the first fetch (which would pass even with the signal handling
+// removed from the wait).
+let retryAbortResponseFlushed = false
 const savedEnv: Record<string, string | undefined> = {}
 const ENV_KEYS = [
   'DOUBAO_GW_CONFIG', 'DOUBAO_GW_URL', 'DOUBAO_GW_API_KEY', 'DOUBAO_GW_KEY_FILE',
   'DSH_DOUBAO_UPSTREAM', 'DSH_DOUBAO_GATEWAY', 'HOME', 'USERPROFILE',
   'DSH_DOUBAO_RISK_STATE_PATH', 'DSH_DOUBAO_BROWSER_RELAY', 'DSH_DOUBAO_DESKTOP_BRIDGE',
+  'DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS', 'DSH_DOUBAO_GATEWAY_IDLE_MS',
 ]
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -183,6 +200,178 @@ beforeAll(async () => {
           sse(res, ['[DONE]'])
           return
         }
+        if (prompt.includes('OVERFLOW_AFTER_TEXT') || prompt.includes('OVERFLOW_NO_TEXT')) {
+          // A legitimate delta (only for AFTER_TEXT), then a huge INCOMPLETE
+          // `data:` line — no trailing newline, so the parser overflows while
+          // accumulating it (CodeRabbit full-review round 12).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          if (prompt.includes('OVERFLOW_AFTER_TEXT')) {
+            res.write(`data: ${JSON.stringify(chunk({ content: 'partial ' }))}\n\n`)
+          }
+          res.write(`data: ${'x'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+          res.end()
+          return
+        }
+        if (prompt.includes('GW_RETRY_ONCE')) {
+          // CodeRabbit round 15: the FIRST attempt dies before any output
+          // (retryable transport, undelivered); the dispatch layer must resend
+          // and the client must see only the successful result.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ONCE now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.destroy()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_SILENT_FIRST now') {
+          // CodeRabbit round 16: the FIRST attempt sends headers and not a
+          // single byte of body (first-event timeout, undelivered); the retry
+          // succeeds and the client receives only that result.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.flushHeaders()
+            setTimeout(() => { silentFirstFallbackFired = true; res.destroy() }, 800).unref()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_DELIVER_THEN_RESET now') {
+          // CodeRabbit round 16: a delta reaches the client FIRST, then the
+          // socket is reset. The failure must be a truncated answer (no retry),
+          // never a retryable transport error.
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: 'visible-thought ' }))}\n\n`)
+          setTimeout(() => res.destroy(), 30).unref()
+          return
+        }
+        if (prompt === 'GW_DONE_THEN_GARBAGE now') {
+          // CodeRabbit PR #33: the answer and [DONE] are complete; a huge
+          // un-terminated data line AFTER [DONE] must not fail the turn.
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ content: 'Complete' }))}\n\ndata: [DONE]\n\ndata: ${'y'.repeat(MAX_STREAM_PARSE_BYTES + 4096)}`)
+          res.end()
+          return
+        }
+        if (prompt === 'GW_BUFFERED_NOTICE now') {
+          // CodeRabbit round 16: the first attempt streams only a quota-notice
+          // prefix, which the shim buffers (NOT delivered), then the socket
+          // resets. The retry must recover transparently.
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_BUFFERED_NOTICE now').length
+          if (attempts <= 1) {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+            res.write(`data: ${JSON.stringify(chunk({ content: '本月额度已用完' }))}\n\n`)
+            setTimeout(() => res.destroy(), 30).unref()
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt.includes('GW_CONTENT_BLOCKED')) {
+          // CodeRabbit round 19: a business rejection carried inside an SSE
+          // error event. handleEvent turns any error event into a 502 envelope;
+          // dispatch must NOT resend something moderation already refused.
+          sse(res, [{ error: { message: 'blocked by moderation', code: 'content_blocked' } }])
+          return
+        }
+        if (prompt.includes('GW_NUMERIC_PARAM_FAIL')) {
+          // CodeRabbit round 25: a NUMERIC business code (710020202 invalid
+          // param) in an SSE error frame. The producer (_SseWriter.error) sends
+          // `error.code or error.kind`, which can be numeric; gatewayFailure
+          // must classify it as terminal so the dispatch does NOT resend.
+          sse(res, [{ error: { message: 'invalid param', code: 710020202 } }])
+          return
+        }
+        if (prompt.includes('GW_NUMERIC_VERIFY')) {
+          // CodeRabbit round 28: the producer (_SseWriter.error) carries the
+          // StreamError's kind as `upstream.kind`. A verify-classified 710022004
+          // must classify rate_limited (send the user to the slider), not
+          // throttled (pause the account) — the old payload lost the kind and
+          // the numeric branch fell to throttled for BOTH.
+          sse(res, [{ error: { message: 'verify required', code: 710022004, upstream: { kind: 'verify' } } }])
+          return
+        }
+        if (prompt.includes('GW_ACP_TIMEOUT')) {
+          // CodeRabbit round 28: the gateway's ACP backend timed out. The
+          // cancellation is NOT confirmed (the CLI may still be running the old
+          // turn), so the producer marks the error frame truncated regardless of
+          // whether a tool ran. The dispatch must surface the failure, not
+          // resend into the possibly-still-running session — exactly one
+          // request.
+          sse(res, [{ error: { message: 'ACP 超时', code: 'acp_timeout', upstream: { kind: 'network' }, truncated: true } }])
+          return
+        }
+        if (prompt.includes('GW_TOOL_THEN_FAIL')) {
+          // CodeRabbit round 25: a tool/plan step (a real side effect) is
+          // emitted, then the turn fails. The gateway marks the error truncated
+          // so the plugin dispatch does NOT resend — a resend would re-run the
+          // tool. The error class (upstream_timeout → 502 upstream) would
+          // otherwise be a retryable transient failure.
+          sse(res, [
+            chunk({ reasoning_content: '[tool] Bash' }),
+            { error: { message: 'connection reset after tool', code: 'upstream_timeout', truncated: true } },
+          ])
+          return
+        }
+        if (prompt.includes('GW_TOOL_THEN_RESET')) {
+          // CodeRabbit round 27: the tool step is followed by the dedicated
+          // doubao_tool_activity frame, then the socket dies WITHOUT any error
+          // frame — the truncated flag on an error frame alone cannot cover
+          // this. The plugin must record the side-effect signal from the frame
+          // and mark the resulting bare transport failure truncated, so the
+          // dispatch does not resend (which would re-run the tool).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: '[tool] Bash' }))}\n\n`)
+          res.write(`data: ${JSON.stringify({ doubao_tool_activity: true })}\n\n`)
+          setTimeout(() => res.destroy(), 20).unref()
+          return
+        }
+        if (prompt.includes('GW_TOOL_ACTIVITY_SILENT')) {
+          // CodeRabbit round 31: a real tool side effect happens (the gateway
+          // emits the dedicated frame right after the step) and then the stream
+          // goes SILENT — no error frame ever arrives. The plugin's idle budget
+          // expires; the transport catch must honor the recorded side effect
+          // and mark the failure truncated so the dispatch does not resend
+          // (which would run the tool a second time).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: '[tool] Bash' }))}\n\n`)
+          res.write(`data: ${JSON.stringify({ doubao_tool_activity: true })}\n\n`)
+          return
+        }
+        if (prompt === 'GW_RETRY_AFTER now') {
+          const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now').length
+          if (attempts <= 1) {
+            sendJson(res, 503, {
+              error: { message: 'busy', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+            }, { 'retry-after': '0.12' })
+            return
+          }
+          sse(res, [chunk({ content: 'Recovered' }), chunk({}, 'stop'), '[DONE]'])
+          return
+        }
+        if (prompt === 'GW_RETRY_AFTER_TOO_LONG now') {
+          sendJson(res, 503, {
+            error: { message: 'busy long', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          }, { 'retry-after': '10' })
+          return
+        }
+        if (prompt === 'GW_RETRY_ABORT now') {
+          sendJson(res, 503, {
+            error: { message: 'busy abort', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          }, { 'retry-after': '5' })
+          // CodeRabbit round 22 sync point: the 503 is now on the wire.
+          retryAbortResponseFlushed = true
+          return
+        }
+        if (prompt === 'IMAGE_GEN_TRANSIENT_FAIL now') {
+          sendJson(res, 503, {
+            error: { message: 'image timeout', type: 'upstream_error', code: 'upstream_timeout', upstream: { kind: 'timeout' } },
+          })
+          return
+        }
         if (prompt.includes('IMAGE_GEN')) {
           sse(res, [
             { id: 'c', object: 'chat.completion.chunk', created: 1, model: 'gw', choices: [], doubao_images: ['https://img.test/a.png'] },
@@ -231,6 +420,7 @@ beforeEach(() => {
   process.env.DSH_DOUBAO_BROWSER_RELAY = '0'
   process.env.DSH_DOUBAO_DESKTOP_BRIDGE = '0'
   requests = []
+  retryAbortResponseFlushed = false
   invalidateGatewayConfig()
   invalidateDiscovery()
   invalidateQuotaCache()
@@ -296,9 +486,11 @@ describe('gatewayStreamChat', () => {
       callbacks: {
         onText: (delta, source) => {
           seenText.push(`${source ?? 'none'}:${delta}`)
+          return true
         },
         onThinking: (delta) => {
           seenThinking.push(delta)
+          return true
         },
         onTurnIds: (ids) => {
           seenIds.push(ids)
@@ -326,6 +518,27 @@ describe('gatewayStreamChat', () => {
     expect(call?.body?.messages).toEqual([{ role: 'user', content: 'hello-gw' }])
     expect(call?.headers['x-doubao-deep-think']).toBe('0')
     expect(call?.headers['x-doubao-skill']).toBeUndefined()
+  })
+
+  it('publishes synthetic turn ids only after a callback reports delivery', async () => {
+    // CodeRabbit round 18: role/delta arrival alone must not publish the
+    // gateway ACK used by the shim turn stopper. A buffered-only attempt
+    // reports onText false; when it later times out and is retried, onRetry
+    // resets the shim and there must be no stale turn id claimed and cleared.
+    const seenIds: Array<{ conversationId?: string; questionId?: string }> = []
+    let accepted = 0
+    const result = await gatewayStreamChat('hello-gw', {
+      modelKey: 'wk-key-1',
+      callbacks: {
+        onText: () => false,
+        onThinking: () => false,
+        onTurnIds: (ids) => { seenIds.push(ids) },
+        onAccepted: () => { accepted += 1 },
+      },
+    }, DoubaoUpstreamError)
+    expect(result.text).toBe('Hello')
+    expect(accepted).toBe(1)
+    expect(seenIds).toEqual([])
   })
 
   it('forwards skill + carrier model and collects doubao_images', async () => {
@@ -366,6 +579,62 @@ describe('gatewayStreamChat', () => {
     await expect(gatewayStreamChat('ERR_EMPTY now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ name: 'DoubaoUpstreamError' })
     await expect(gatewayStreamChat('ERR_PARAM now', {}, DoubaoUpstreamError)).rejects.toMatchObject({ code: 710020202 })
   })
+
+  it('marks an overflow after a partial answer as truncated, not retryable', async () => {
+    // CodeRabbit full-review round 12 + PR #33 round 14: the STREAMING shim
+    // passes onText, so the delta really reached the client — an overflow
+    // after it is a truncated answer, and `transport: true` would let
+    // isRetryableFailure auto-retry a half-seen turn.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {
+        callbacks: { onText: () => true },
+      }, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(true)
+    expect(isRetryableFailure(err)).toBe(false)
+  })
+
+  it('keeps an overflow retryable when no callback made the text visible', async () => {
+    // CodeRabbit round 14: a non-stream caller gets no onText — the partial
+    // text was never client-visible (and cached images ship with the RESULT,
+    // not mid-turn), so the retryable transport recovery stands.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_AFTER_TEXT now', {}, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(false)
+    expect(isRetryableFailure(err)).toBe(true)
+  })
+
+  it('stops reading at [DONE] so trailing garbage cannot fail a completed answer', async () => {
+    // CodeRabbit PR #33 thread: the answer and [DONE] completed; a huge
+    // unterminated line AFTER [DONE] must not turn the turn into a failure.
+    const result = await gatewayStreamChat('GW_DONE_THEN_GARBAGE now', {}, DoubaoUpstreamError)
+    expect(result.text).toBe('Complete')
+  })
+
+  it('keeps an overflow before any answer a retryable transport failure', async () => {
+    // Nothing was delivered: the retryable transport recovery stands.
+    let caught: unknown
+    try {
+      await gatewayStreamChat('OVERFLOW_NO_TEXT now', {}, DoubaoUpstreamError)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const err = caught as DoubaoUpstreamError
+    expect(err.truncated).toBe(false)
+    expect(isRetryableFailure(err)).toBe(true)
+  })
 })
 
 describe('doubao-upstream delegation in gateway mode', () => {
@@ -382,6 +651,325 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(probe.ok).toBe(true)
     expect(requests.some((r) => r.url === '/healthz')).toBe(true)
     expect(requests.some((r) => r.url === '/v1/models')).toBe(true)
+  })
+
+  it('resends a gateway failure that happened before any delivery', async () => {
+    // CodeRabbit round 15: an undelivered retryable transport error must not
+    // reach the user — the dispatch layer resends once, and the client sees
+    // only the successful result. Two attempts recorded, one result returned.
+    const result = await streamChat('GW_RETRY_ONCE now', {}, DoubaoUpstreamError)
+    expect(result.text).toBe('Recovered')
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ONCE now')
+    expect(attempts).toHaveLength(2)
+  })
+
+  it('resends a gateway silent first-event timeout and delivers only the successful attempt', async () => {
+    // CodeRabbit round 16: chat() is streamChat(), so the dispatch retry covers
+    // it. First gateway request sends headers and no bytes (first-event
+    // timeout); the second succeeds; the client sees only the success.
+    process.env.DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS = '120'
+    silentFirstFallbackFired = false
+    const chunks: string[] = []
+    let retries = 0
+    const result = await chat('GW_SILENT_FIRST now', {
+      callbacks: {
+        onText: (delta) => { chunks.push(delta); return true },
+        onRetry: () => {
+          retries += 1
+          // The retry must be caused by the 120ms client-side first-event
+          // timeout, not by the server's 800ms fallback destroy.
+          expect(silentFirstFallbackFired).toBe(false)
+        },
+      },
+    })
+    expect(result.text).toBe('Recovered')
+    expect(chunks.join('')).toBe('Recovered')
+    expect(retries).toBe(1)
+    expect(silentFirstFallbackFired).toBe(false)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_SILENT_FIRST now')
+    expect(attempts).toHaveLength(2)
+  })
+
+  it('waits for a short retryAfterMs before the single gateway resend', async () => {
+    // CodeRabbit round 20: gateway transient failures carry Retry-After as
+    // retryAfterMs; the dispatch retry must respect the hint.
+    const started = Date.now()
+    let retries = 0
+    const result = await streamChat('GW_RETRY_AFTER now', {
+      callbacks: { onRetry: () => { retries += 1 } },
+    })
+    expect(result.text).toBe('Recovered')
+    expect(Date.now() - started).toBeGreaterThanOrEqual(90)
+    expect(retries).toBe(1)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now')).toHaveLength(2)
+  })
+
+  it('does not resend when retryAfterMs exceeds the bounded wait', async () => {
+    // CodeRabbit round 20: a long Retry-After must fail fast instead of
+    // blocking the turn (or ignoring the hint and retrying immediately).
+    let retries = 0
+    const caught = await streamChat('GW_RETRY_AFTER_TOO_LONG now', {
+      callbacks: { onRetry: () => { retries += 1 } },
+    }).catch((error: unknown) => error)
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.retryAfterMs).toBe(10000)
+    expect(retries).toBe(0)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER_TOO_LONG now')).toHaveLength(1)
+  })
+
+  it('aborts a gateway retry wait when the caller signal fires', async () => {
+    // CodeRabbit round 20 + round 22: the retryAfterMs wait must observe
+    // options.signal. The abort must land while the client is INSIDE the wait,
+    // not while it is still processing the first error — otherwise the abort
+    // would merely kill the first fetch and the test would pass even with the
+    // signal handling removed from the wait. The fixture flags when the 503
+    // hit the wire; the client then parses it synchronously (no I/O) and
+    // enters the 5s wait, so a 300ms margin after the flush lands the abort
+    // deterministically inside the wait. With the signal handling removed, the
+    // wait runs to completion and a second request is sent — both assertions
+    // below then fail.
+    const controller = new AbortController()
+    const caught = streamChat('GW_RETRY_ABORT now', {
+      signal: controller.signal,
+    }).catch((error: unknown) => error)
+    // Sync point: wait until the server has flushed the 503 (the client is
+    // about to process it), then give it a deterministic margin to enter the
+    // retry wait before aborting.
+    for (let i = 0; i < 600 && !retryAbortResponseFlushed; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    controller.abort()
+    // CodeRabbit round 26: the abort must terminate the wait IMMEDIATELY, not
+    // after the full Retry-After (5s). Without signal handling in the wait,
+    // `caught` still resolves with AbortError + one request once the 5s wait
+    // elapses — Node rejects the already-aborted signal before the second fetch
+    // sends — so the assertions below would pass anyway. Race a 1s deadline
+    // (clearly shorter than the ~5s remaining wait): if the wait has not ended
+    // by then, the abort did not interrupt it, and the test fails.
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => reject(new Error('retry wait did not terminate within 1s of abort')), 1_000)
+      deadlineTimer.unref?.()
+    })
+    let result: unknown
+    try {
+      result = await Promise.race([caught, deadline])
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
+    }
+    expect((result as Error).name).toBe('AbortError')
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_ABORT now')).toHaveLength(1)
+  })
+
+  it('does not resend an image generation request after a transient gateway failure', async () => {
+    // CodeRabbit round 20: image generation is non-idempotent; a resend would
+    // regenerate the image and consume quota twice. The error remains
+    // retryable for the caller, but dispatch must not resend it.
+    const caught = await streamChat('IMAGE_GEN_TRANSIENT_FAIL now', {
+      skill: 'imageGen',
+    }).catch((error: unknown) => error)
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(isRetryableFailure(failure)).toBe(true)
+    expect(requests.filter((r) => r.body?.messages?.[0]?.content === 'IMAGE_GEN_TRANSIENT_FAIL now')).toHaveLength(1)
+  })
+
+  it('does not resend a gateway content rejection carried in a 502 error envelope', async () => {
+    // CodeRabbit round 19: content moderation arrives through gatewayFailure
+    // with httpStatus 502 and kindHint content_blocked. isRetryableFailure
+    // used to see only the status and the dispatch retry sent the refused
+    // prompt a second time. Business verdicts are terminal; one request only.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_CONTENT_BLOCKED now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.kindHint).toBe('content_blocked')
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_CONTENT_BLOCKED now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a numeric invalid-param business rejection', async () => {
+    // CodeRabbit round 25: the SSE error frame carries the NUMERIC business code
+    // 710020202. The producer (_SseWriter.error) sends `error.code or error.kind`,
+    // which can be numeric; without numeric-code classification it would flatten
+    // into a generic retryable 502 upstream error and the dispatch would resend a
+    // terminal parameter rejection.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_NUMERIC_PARAM_FAIL now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.code).toBe(710020202)
+    expect(isInvalidParamFailure(failure)).toBe(true)
+    // The dispatch gate (isTransientGatewayFailure) excludes an invalid-param
+    // rejection even though its synthetic 502 would otherwise look retryable,
+    // so the terminal rejection is sent exactly once.
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_NUMERIC_PARAM_FAIL now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('classifies a verify 710022004 error frame as rate_limited, not throttled', async () => {
+    // CodeRabbit round 28: the producer (_SseWriter.error) carries the
+    // StreamError's kind as `upstream.kind`. Without it the numeric branch
+    // classified BOTH verify and plain rate-limit 710022004 as throttled — a
+    // slider challenge would pause the account instead of telling the user to
+    // clear the verification.
+    let caught: unknown
+    try {
+      await chat('GW_NUMERIC_VERIFY now', {})
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.code).toBe(710022004)
+    expect(classifyDoubaoFailure(failure)).toBe('rate_limited')
+    expect(failure.rateLimited).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('does not resend a gateway turn whose ACP backend timed out', async () => {
+    // CodeRabbit round 28: the gateway's ACP backend timed out — the CLI turn
+    // was cancelled but the cancellation is NOT confirmed, so the producer marks
+    // the error frame truncated. The dispatch must NOT resend into the
+    // possibly-still-running session (which could also re-run a tool executing
+    // at the timeout boundary).
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_ACP_TIMEOUT now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_ACP_TIMEOUT now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn that went silent after tool activity', async () => {
+    // CodeRabbit round 31: a tool side effect happens, then the stream goes
+    // SILENT with no error frame. The transport catch must honor the recorded
+    // doubao_tool_activity signal and mark the silence timeout truncated — a
+    // resend would run the tool a second time. A non-stream caller (no
+    // onText/onThinking) never reports delivery, so only the side-effect
+    // signal blocks the resend here.
+    process.env.DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS = '150'
+    process.env.DSH_DOUBAO_GATEWAY_IDLE_MS = '150'
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_ACTIVITY_SILENT now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_ACTIVITY_SILENT now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn that failed after a tool step', async () => {
+    // CodeRabbit round 25: the gateway emitted a tool/plan step (a real side
+    // effect) and then the turn failed. The error class (upstream_timeout → 502
+    // upstream) would otherwise be a retryable transient failure and the
+    // dispatch would resend — re-executing the tool. The gateway marks it
+    // truncated, so the dispatch honors !error.truncated and sends once. A
+    // non-stream caller (no onText/onThinking) means the partial-answer check
+    // alone would NOT block the resend, so this pins the gateway-side signal.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_THEN_FAIL now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_THEN_FAIL now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn whose stream died after tool activity', async () => {
+    // CodeRabbit round 27: the tool step is followed by the dedicated
+    // doubao_tool_activity frame, then the socket dies WITHOUT any error frame.
+    // A non-stream caller (no onText/onThinking) never reports delivery, so
+    // without the side-effect signal this bare transport failure would be
+    // resent — re-running the tool. The plugin records the frame's signal and
+    // marks the failure truncated.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_THEN_RESET now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_THEN_RESET now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway failure after confirmed delivery', async () => {
+    // CodeRabbit round 16: a plain stream reset after a delivered reasoning
+    // delta used to stay `transport: true`; the dispatch retry then sent the
+    // turn twice and repeated visible output. Delivery must make every later
+    // failure a non-retryable truncation.
+    const thoughts: string[] = []
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_DELIVER_THEN_RESET now', {
+        callbacks: {
+          onThinking: (delta) => { thoughts.push(delta); return true },
+          onRetry: () => { retries += 1 },
+        },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+    expect(thoughts.join('')).toBe('visible-thought ')
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_DELIVER_THEN_RESET now')
+    expect(attempts).toHaveLength(1)
   })
 
   it('model discovery converts gateway /v1/models into DiscoveredEntry-preserving models', async () => {
@@ -476,5 +1064,38 @@ describe('shim end-to-end in gateway mode', () => {
     expect(lastPrompt).toContain('first-turn-marker')
     expect(lastPrompt).toContain('second-turn-marker')
     expect(calls.at(-1)?.headers['x-doubao-deep-think']).toBe('1')
+  })
+
+  it('retries a buffered quota-notice prefix that never reached the client', async () => {
+    // CodeRabbit round 16: the shim reports onText false while the leading
+    // prefix is still held by the quota-notice guard. A mid-stream reset then
+    // stays retryable, onRetry clears the held prefix, and the second attempt
+    // is the only text the client sees.
+    shim = createDoubaoShim()
+    const base = await shim.baseUrl()
+    const token = shim.token()
+    const streaming = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ model: '3', stream: true, messages: [{ role: 'user', content: 'GW_BUFFERED_NOTICE now' }] }),
+    })
+    expect(streaming.status).toBe(200)
+    const body = await streaming.text()
+    // CodeRabbit round 28: parse the SSE deltas and assert EXACTLY what the
+    // client received. `toContain('Recovered')` also accepts a recovery path
+    // that streams the text and then replays `result.text` in the completion
+    // frame (`RecoveredRecovered`) while every other assertion still passes.
+    const streamedContent = body.split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).trim())
+      .filter((data) => data !== '' && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as Record<string, any>)
+      .map((frame) => frame.choices?.[0]?.delta?.content)
+      .filter((value): value is string => typeof value === 'string')
+      .join('')
+    expect(streamedContent).toBe('Recovered')
+    expect(body).not.toContain('本月额度已用完')
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_BUFFERED_NOTICE now')
+    expect(attempts).toHaveLength(2)
   })
 })

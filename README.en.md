@@ -100,6 +100,8 @@ dsh plugin --profile desktop add "<path>/dsh-connect-doubao-plus.tgz"
 
 If you see “还没有浏览器登录态…”, open Doubao in Settings, select “重新登录” and scan the QR code.
 
+`@earendil-works/pi-ai` is supplied by the DSH host. At startup the plugin checks the copy Node actually resolves. If another plugin in the same profile has hoisted an unsupported version (for example `0.82.x`) to the profile root, only provider assembly is disabled: the settings card, diagnostic routes and auto check-in still load. The error log names the resolved version, the supported range and the recovery step, and `dsh-connect-doubao-plus-doctor` also reports a failed `pi-ai` check. To recover, install a supported version (for example `@earendil-works/pi-ai@1.11.0`) at the DSH profile root and restart DSH. See [Supported host range](#supported-host-range).
+
 **Long conversations** use the compaction policy configured in DSH. No bili proxy is required. For direct chat, Plus checks the saved transcript prefix before continuing a Doubao thread. If compaction or editing changes that prefix, Plus starts a new thread with the current messages. If the prompt exceeds the byte budget, Plus trims the oldest history first.
 
 ## How far verification goes
@@ -249,6 +251,8 @@ dsh plugin --profile desktop add "path\dsh-connect-doubao-plus"
 All official `@deepseek-ai/*` dependencies are declared as **`peerDependencies`**
 (never bundled, always the host's copy) — which is both a hard requirement of the
 plugin marketplace and what keeps runtime types consistent.
+
+At startup the plugin checks the `@earendil-works/pi-ai` version it actually resolves with `import.meta.resolve`. If the resolved copy is outside the range above — commonly because another plugin in the same profile hoisted an older version to the profile root — `createDoubaoAdapter` throws during assembly with the version and supported range. That error only disables the provider; the settings card, diagnostic routes and auto check-in still load, and `doctor` reports a failed `pi-ai` check. This replaces the later `Cannot read properties of undefined (reading 'length')` failure on the first message carrying a system prompt. To recover, install a supported version (for example `@earendil-works/pi-ai@1.11.0`) at the DSH profile root, restart DSH, and confirm the `pi-ai` check is ok with `dsh-connect-doubao-plus-doctor`.
 
 ---
 

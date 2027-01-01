@@ -128,6 +128,72 @@ describe('acpStreamChat against a fake agent', () => {
     expect(ACP_TURN_IDLE_MS).toBeGreaterThanOrEqual(30 * 60 * 1000)
   })
 
+  it('surfaces tool and plan steps as reasoning lines mid-turn', async () => {
+    // Reference: magpie-doubao-work-auth shows every step. The CLI's tool
+    // updates must reach the client as reasoning-panel lines (and renew the
+    // idle watchdogs), while the answer text itself stays untouched.
+    const client = makeClient({ FAKE_ACP_TOOL: '1' })
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const thinkChunks: string[] = []
+    const textChunks: string[] = []
+    const events: string[] = []
+    // The fake agent holds the answer until `test/release`, so the test can
+    // prove the steps arrive DURING the turn: if an implementation buffered
+    // steps to the end, `stepsSeen` would never resolve before the answer and
+    // the text assertion below would fail.
+    // Wait for ALL THREE step kinds (tool start 🔧, tool done ✅, plan 📋)
+    // before releasing the answer: an implementation that buffers the done /
+    // plan steps until after the answer must fail here, not slip through the
+    // end-of-turn assertions (CodeRabbit full-review round 7).
+    const seenSteps = { start: false, done: false, plan: false }
+    let markStepsSeen: (() => void) | undefined
+    const stepsSeen = new Promise<void>((resolve) => { markStepsSeen = resolve })
+    const maybeResolveSteps = (): void => {
+      if (seenSteps.start && seenSteps.done && seenSteps.plan) markStepsSeen?.()
+    }
+    const turn = acpStreamChat(
+      'run it',
+      {
+        modelKey: '9',
+        workDir: here,
+        client,
+        session,
+        callbacks: {
+          onThinking: (delta) => {
+            thinkChunks.push(delta)
+            if (delta.includes('🔧')) seenSteps.start = true
+            if (delta.includes('✅')) seenSteps.done = true
+            if (delta.includes('📋')) seenSteps.plan = true
+            maybeResolveSteps()
+          },
+          onText: (delta) => { textChunks.push(delta) },
+          onEvent: (event) => { events.push(event) },
+        },
+      },
+      DoubaoUpstreamError,
+    )
+    await stepsSeen
+    // All three step kinds are visible while the answer is still held back.
+    expect(textChunks).toHaveLength(0)
+    client.notify('test/release', {})
+    const result = await turn
+    const steps = thinkChunks.join('')
+    // Full-text assertion: exact step lines in order, the newline padded
+    // after the thought chunk (no trailing newline), and the repeated
+    // in_progress update deduped (CodeRabbit full-review rounds 7/10/11).
+    expect(steps).toBe(
+      'thinking… \n🔧 工具执行中：Bash\n✅ 工具完成：Bash\n'
+      + '📋 计划更新（2 项）：\n- [x] 检查仓库\n- [ ] 运行测试\n',
+    )
+    expect(events).toContain('[acp] tool_call')
+    // The answer itself is untouched by the step lines.
+    expect(result.text).toBe('Hello from the fake agent.')
+    // The returned result reports EXACTLY what streamed live: same padded
+    // step lines, same thought text (CodeRabbit full-review rounds 4/11).
+    expect(result.reasoningText).toBe(steps)
+  })
+
   it('does not abort a silent in-flight turn on the client idle watchdog', async () => {
     // A 100ms idle window expires many times during a 700ms silent generation.
     // The client's idle watchdog must reclaim only UNUSED subprocesses, never
@@ -163,4 +229,50 @@ describe('AcpClient lifecycle against a fake agent', () => {
     client.stop()
     expect(client.running).toBe(false)
   })
+
+  it('keeps a cancelled prompt from disturbing the next prompt after the same process is reused', async () => {
+    // CodeRabbit round 19: the fake agent used to keep ONE global
+    // releaseWaiter / cancelled / pendingPromptId. A cancelled held prompt's
+    // safety timer could clear the NEXT prompt's waiter and then stream its
+    // old answer. Each prompt now owns its cancellation flag and waiter.
+    const client = makeClient({ FAKE_ACP_HOLD_ANSWER: '1', FAKE_ACP_HOLD_MS: '600' })
+    liveClients.push(client)
+    await client.ensureStarted()
+    const { sessionId } = await client.newSession(here)
+    const texts: string[] = []
+    client.onUpdate((params) => {
+      const update = (params.update as Record<string, unknown> | undefined) ?? {}
+      if (update.sessionUpdate !== 'agent_message_chunk') return
+      const content = (update.content as Record<string, unknown> | undefined) ?? {}
+      if (typeof content.text === 'string') texts.push(content.text)
+    })
+    const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+    const waitFor = async (check: () => boolean, why: string): Promise<void> => {
+      for (let i = 0; i < 100; i += 1) {
+        if (check()) return
+        await sleep(10)
+      }
+      throw new Error(`timed out waiting for ${why}`)
+    }
+    const first = client.prompt(sessionId, 'first', 0)
+    await waitFor(() => texts.length >= 1, 'the first prompt to emit its held chunk')
+    client.cancel(sessionId)
+    await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' })
+    // The cancelled prompt's old safety timer fires about 250ms AFTER the
+    // second prompt starts waiting; in the old fixture that timer cleared the
+    // second waiter and streamed the cancelled answer as extra text.
+    await sleep(350)
+    const beforeSecond = texts.length
+    const second = client.prompt(sessionId, 'second', 0)
+    await waitFor(() => texts.length > beforeSecond, 'the second prompt to emit its held chunk')
+    await sleep(320)
+    expect(texts.slice(beforeSecond)).toEqual(['partial '])
+    client.notify('test/release', { sessionId })
+    const result = await Promise.race([
+      second,
+      sleep(150).then(() => { throw new Error('test/release did not wake the second prompt') }),
+    ])
+    expect(result).toMatchObject({ stopReason: 'end_turn' })
+    expect(texts.filter((text) => text === 'Hello ')).toHaveLength(1)
+  }, 15_000)
 })
