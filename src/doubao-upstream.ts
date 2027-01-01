@@ -3765,7 +3765,12 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     // through untouched (streamChat's throwIfAborted owns custom-reason
     // cancellations first).
     if (error instanceof DoubaoUpstreamError) throw error
-    if ((error as { name?: string }).name === 'AbortError') throw error
+    // CodeRabbit round 30: a stream rejected with null/undefined
+    // (controller.error(null)) would throw a TypeError on the property access
+    // and MASK the read failure entirely — optional chaining keeps the
+    // AbortError check and lets every other rejection reach the network
+    // wrapping below.
+    if ((error as { name?: string } | null | undefined)?.name === 'AbortError') throw error
     const readMessage = (error as Error)?.message ?? String(error)
     if (partial) {
       throw new DoubaoUpstreamError(readMessage, undefined, false, { truncated: true })

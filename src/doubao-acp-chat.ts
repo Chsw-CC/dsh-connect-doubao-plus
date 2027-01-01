@@ -793,13 +793,17 @@ export async function acpStreamChat(
             drainConfirmed = await drainSessionUpdates(client, sid)
           } finally {
             offSideEffects()
-            // CodeRabbit round 29: the fs-write side-effect listener stays
-            // registered until the drain completes, so a write landing at the
-            // timeout boundary is still recorded; remove it afterwards.
-            offSideEffect()
           }
         }
         staged.cleanup()
+        // CodeRabbit round 30: the fs-write side-effect listener must be
+        // removed on EVERY exit, not only failed ones — a successful turn
+        // otherwise leaks it on the SHARED client, and successive turns
+        // accumulate closures while every later write walks all of them. On
+        // the failure path the removal above has already happened after the
+        // drain (so a write landing at the timeout boundary is still recorded);
+        // here it is a no-op, and on success it is the only removal.
+        offSideEffect()
         if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
         if (options.signal !== undefined) {
           try { options.signal.removeEventListener('abort', abort) } catch { /* ignore */ }

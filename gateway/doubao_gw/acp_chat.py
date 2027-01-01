@@ -225,6 +225,12 @@ class AcpChatSession:
         # session's stuck turn must not tear the whole CLI down while another
         # key is mid-turn (CodeRabbit round 18).
         self._active_keys: set[str] = set()
+        # CodeRabbit round 30: keys whose cancelled turn could NOT be isolated
+        # (abort_session failed because the request gate stayed busy) mapped to
+        # the unisolated session id. A new turn on the same key must not revive
+        # that session: prepare() retries the isolation first and refuses to
+        # start while the old turn is still unisolated.
+        self._quarantined: dict[str, str] = {}
 
     def _mark_active(self, key: str) -> None:
         with self._locks_guard:
@@ -259,6 +265,26 @@ class AcpChatSession:
     def prepare(self, cwd: str, model_key: str, effort: int | None = None) -> str:
         self.client.ensure_started()
         key = self._key(cwd, model_key)
+        # CodeRabbit round 30: an unisolated session from a previous turn must
+        # be detached BEFORE this turn starts — the gate may have freed up by
+        # now. If the retry STILL cannot isolate it, fail the turn instead of
+        # reviving (or abandoning while it writes) the old session.
+        with self._locks_guard:
+            stuck_sid = self._quarantined.get(key)
+        if stuck_sid is not None:
+            outcome = -1
+            try:
+                outcome = self.client.abort_session(stuck_sid)
+            except Exception:
+                outcome = -1
+            with self._locks_guard:
+                self._quarantined.pop(key, None)
+            self.forget(cwd, model_key)
+            if outcome < 0:
+                raise AcpError(
+                    "豆包 CLI 会话隔离未完成，请稍后重试",
+                    "acp_unavailable", 502,
+                )
         with self._sessions_lock:
             sid = self.sessions.get(key)
         if isinstance(sid, str) and sid:
@@ -509,15 +535,28 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
                     "[acp] cancelled turn did not stop within %.1fs; detaching the session"
                     % CANCEL_GRACE_SECONDS
                 )
+                abort_failed = False
                 try:
-                    manager.client.abort_session(sid)
+                    abort_failed = manager.client.abort_session(sid) < 0
                 except Exception:
-                    pass
+                    abort_failed = True
                 worker.join(timeout=1.0)
-                try:
-                    manager.forget(cwd, preset.model_item_key)
-                except Exception:
-                    pass
+                # CodeRabbit round 30: an abort that FAILED (-1, the request
+                # gate stayed busy) left the old session UNISOLATED — its
+                # fs/write_text_file requests still execute while the worker
+                # lives. Quarantine the key so the next prepare() retries the
+                # isolation before any new turn starts on this cwd|model, and
+                # do NOT forget the mapping here: forgetting would let a fresh
+                # turn start alongside the old one's writes.
+                if abort_failed and worker.is_alive():
+                    with manager._locks_guard:
+                        manager._quarantined[manager._key(cwd, preset.model_item_key)] = sid
+                    logger("[acp] abort could not isolate the session; the key is quarantined until it can")
+                else:
+                    try:
+                        manager.forget(cwd, preset.model_item_key)
+                    except Exception:
+                        pass
                 if worker.is_alive() and not manager.has_other_active(
                     manager._key(cwd, preset.model_item_key)
                 ):

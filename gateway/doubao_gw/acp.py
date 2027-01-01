@@ -175,6 +175,9 @@ class AcpClient:
         self.pending: dict[int, dict] = {}
         self.update_listeners: set = set()
         self.activity_listeners: set = set()
+        # CodeRabbit round 30: listeners for client-executed side effects
+        # (fs/write_text_file) — see _side_effect.
+        self._side_effect_listeners: set = set()
         self.open_sessions: set[str] = set()
         # Sessions whose turn was abandoned after ignoring session/cancel.
         # Their pending RPC was rejected so one worker could exit WITHOUT
@@ -329,8 +332,28 @@ class AcpClient:
             target = self._sandbox_path(raw)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(str(params.get("content") or ""), encoding="utf-8")
+            # CodeRabbit round 30: this write MUTATES the workspace at the
+            # agent's request and carries no `sessionUpdate` tool event, so the
+            # gateway's side-effect tracking must learn about it through this
+            # channel — an acp_exit error frame after the write would otherwise
+            # stay retryable and a dispatch resend would append a second time.
+            self._side_effect(str(params.get("sessionId")) if params.get("sessionId") else None)
             return None
         return _UNHANDLED
+
+    def on_side_effect(self, listener):
+        """Register a listener for client-executed side effects (round 30).
+        Listeners receive the originating sessionId, or None when the fs
+        request does not carry one."""
+        self._side_effect_listeners.add(listener)
+        return lambda: self._side_effect_listeners.discard(listener)
+
+    def _side_effect(self, session_id):
+        for listener in list(self._side_effect_listeners):
+            try:
+                listener(session_id)
+            except Exception:
+                pass
 
     def _send(self, obj: dict):
         child = self.child

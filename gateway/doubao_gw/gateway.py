@@ -1038,6 +1038,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # turn fails after one, a plugin dispatch resend would run the tool
             # again — so an error after a step is marked truncated (terminal).
             tool_step_emitted = False
+            # CodeRabbit round 30: on the ACP transport, a client-executed
+            # fs/write_text_file is a REAL side effect that carries no tool
+            # step — record it here so an acp_exit/acp_timeout error frame after
+            # the write is marked truncated and the dispatch never resends.
+            # Registered only for ACP turns; removed in the finally below.
+            off_side_effect = None
+            if transport_used == "acp" and st.acp is not None:
+                def _on_acp_side_effect(_sid):
+                    nonlocal tool_step_emitted
+                    tool_step_emitted = True
+                off_side_effect = st.acp.on_side_effect(_on_acp_side_effect)
 
             def send_delta(delta: dict):
                 nonlocal role_sent
@@ -1153,6 +1164,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if callable(close):
                     try:
                         close()
+                    except Exception:
+                        pass
+                # CodeRabbit round 30: unregister the fs-write side-effect
+                # listener on EVERY exit of the streaming section (success and
+                # failure) — a leaked listener on the shared client would mark
+                # every LATER turn's writes into a foreign turn's flag.
+                if off_side_effect is not None:
+                    try:
+                        off_side_effect()
                     except Exception:
                         pass
 

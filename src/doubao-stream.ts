@@ -97,7 +97,6 @@ class FrameParser {
           this.lineParts = []
           this.linePartsBytes = 0
         }
-        if (line.endsWith('\r')) line = line.slice(0, -1)
         // CodeRabbit round 22: a complete line arriving WITHIN one chunk used
         // to skip the length bound entirely — only addLinePart() (the split
         // path) checked it, so the same oversized `event:`/`id:` line passed
@@ -105,9 +104,15 @@ class FrameParser {
         // verdict). Bound every complete line before field parsing with the
         // same cap + prefix slack addLinePart() uses; the catch below stashes
         // the overflow so completed frames are still delivered first (round 12).
+        // CodeRabbit round 30: measure BEFORE stripping the trailing `\r` —
+        // addLinePart() counts the `\r` a split line still carries, so the
+        // strip-first order let the same CRLF-terminated line pass whole and
+        // overflow split (one byte apart). Both paths now meter the line
+        // including its `\r`.
         if (Buffer.byteLength(line) > MAX_STREAM_PARSE_BYTES + 16) {
           throw new StreamParseOverflowError('line', Buffer.byteLength(line), 1)
         }
+        if (line.endsWith('\r')) line = line.slice(0, -1)
 
         if (line === '') {
           consumed = start

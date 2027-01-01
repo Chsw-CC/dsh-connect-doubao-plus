@@ -102,14 +102,12 @@ describe('doctor stays runnable outside the host', () => {
     expect(rejectsPeerImport("import { join } from 'node:path'")).toBe(false)
     for (const file of peerFree) {
       const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
-      // CodeRabbit round 23 + 25 + 29: cover EVERY static peer-import form —
-      // named / default / default+named / default+namespace bindings
-      // (possibly multi-line), namespace, `export * from`, and both
-      // side-effect-only shapes — so a regression to any of them fails.
-      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|[\w$]+\s*,\s*\{[^{}]*\}|[\w$]+\s*,\s*\*\s+as\s+[\w$]+|\*\s+as\s+[\w$]+|\*\s+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
-      // Side-effect-only `import '@peer/...'` (no binding, no `from`) — also a
-      // load-time ERR_MODULE_NOT_FOUND for the standalone doctor.
-      expect(source, file).not.toMatch(/^\s*import\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      // CodeRabbit round 30: the source check must reuse the SAME
+      // counterexample-tested detector (rejectsPeerImport) instead of a
+      // second, drift-prone copy of the regexes — otherwise a check that
+      // misses a banned form again passes while the source happens to be
+      // clean.
+      expect(rejectsPeerImport(source), file).toBe(false)
       // CodeRabbit round 29: BOTH ways of pulling the schema module in —
       // the `from` form and a side-effect-only `import './doubao-config.ts'`
       // (no `from`, so the from-based check passes it).
