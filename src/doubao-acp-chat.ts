@@ -753,6 +753,21 @@ export async function acpStreamChat(
         // keep generating / running tools). Keep the session mapping so the
         // Doubao-side conversation survives interruption and can be resumed.
         if (!completed) {
+          // CodeRabbit round 28: keep a SIDE-EFFECT-ONLY listener through the
+          // cancel + drain. The main output listener was removed above (late
+          // text must not re-enter the output callbacks or flip the failed
+          // round's delivery state), but a tool executing right at the timeout
+          // boundary still emits its tool_call/tool_call_update AFTER that —
+          // and forgetting it would let the dispatch retry re-run the tool.
+          // This listener only records `sawToolActivity` and discards
+          // everything else, so it neither delivers text nor flips
+          // clientSawOutput.
+          const offSideEffects = client.onUpdate((params) => {
+            if (params.sessionId !== undefined && params.sessionId !== sid) return
+            const update = (params.update as Record<string, unknown>) ?? {}
+            const kind = update.sessionUpdate
+            if (typeof kind === 'string' && kind.includes('tool')) sawToolActivity = true
+          })
           try { client.cancel(sid) } catch { /* best effort */ }
           // CodeRabbit round 24: ACP v1 lets the CLI emit the cancelled turn's
           // final updates after the cancel notification. Drain them HERE, under
@@ -762,7 +777,11 @@ export async function acpStreamChat(
           // (the agent's late 'cancelled' response arrived). An unconfirmed turn
           // makes the timeout non-retryable below, so a retry never reuses a
           // session whose old turn may still emit trailing updates.
-          drainConfirmed = await drainSessionUpdates(client, sid)
+          try {
+            drainConfirmed = await drainSessionUpdates(client, sid)
+          } finally {
+            offSideEffects()
+          }
         }
         staged.cleanup()
         if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }

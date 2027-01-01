@@ -828,6 +828,28 @@ class TestEnvSecondsBounds(unittest.TestCase):
         with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": str(threading.TIMEOUT_MAX * 2)}):
             self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 15.0)
 
+    def test_gate_budget_clamped_above_send_budget(self):
+        """CodeRabbit round 28: an operator-set GATE budget BELOW the SEND
+        budget is clamped up at load time. With GATE=0.1 and SEND=15,
+        abort_session()'s bounded gate acquisition would time out while a
+        request's send is still in flight and its lock-only cleanup would
+        report acp_cancelled even though the blocked send later delivers the
+        stale prompt — breaking the atomic-abort guarantee. The clamp keeps the
+        gate always held longer than any send."""
+        import importlib
+        import doubao_gw.acp as acp_mod
+        with patch.dict("os.environ", {"DOUBAO_ACP_GATE_TIMEOUT_SECONDS": "0.1",
+                                       "DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "3.0"}):
+            importlib.reload(acp_mod)
+            try:
+                self.assertAlmostEqual(acp_mod.ACP_SEND_TIMEOUT_SECONDS, 3.0)
+                self.assertGreaterEqual(acp_mod.ACP_GATE_TIMEOUT_SECONDS,
+                                        acp_mod.ACP_SEND_TIMEOUT_SECONDS + 1.0)
+            finally:
+                importlib.reload(acp_mod)  # restore defaults for other tests
+        self.assertGreaterEqual(acp_mod.ACP_GATE_TIMEOUT_SECONDS,
+                                acp_mod.ACP_SEND_TIMEOUT_SECONDS + 1.0)
+
 
 def stream_sync(manager, preset, text, effort=5, updates=None):
     """Synchronous helper: fire the update listeners before prompt returns."""

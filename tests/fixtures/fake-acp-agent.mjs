@@ -43,6 +43,11 @@ const holdAnswer = process.env.FAKE_ACP_HOLD_ANSWER === '1'
 // notification. A later prompt completes normally, so a drain test can prove the
 // late update was discarded before the retry subscribed.
 const lateUpdate = process.env.FAKE_ACP_LATE_UPDATE === '1'
+// CodeRabbit round 28: what kind of late update the cancelled turn flushes —
+// 'text' (default, the old turn's final answer chunk) or 'tool' (a tool_call
+// arriving at the timeout boundary, whose side effect must still be recorded
+// by the drain's side-effect listener).
+const lateKind = process.env.FAKE_ACP_LATE_KIND === 'tool' ? 'tool' : 'text'
 // How long after the cancel the late old-turn update is flushed (CodeRabbit
 // round 25). Default 60ms; a test can push it past the drain's quiet window to
 // prove the completion-signal drain (not a fixed window) is what catches it.
@@ -115,10 +120,17 @@ rl.on('line', (line) => {
           const lateState = state
           setTimeout(() => {
             if (lateState.responseSent) return
-            notify('session/update', {
-              sessionId: lateState.sessionId,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE-LEAK ' } },
-            })
+            if (lateKind === 'tool') {
+              notify('session/update', {
+                sessionId: lateState.sessionId,
+                update: { sessionUpdate: 'tool_call', toolCallId: 'late-1', title: 'Bash', status: 'in_progress' },
+              })
+            } else {
+              notify('session/update', {
+                sessionId: lateState.sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE-LEAK ' } },
+              })
+            }
             finishPrompt(lateState, 'cancelled')
             lateState.waiter?.()
           }, lateUpdateDelayMs)

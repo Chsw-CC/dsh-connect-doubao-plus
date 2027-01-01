@@ -434,7 +434,11 @@ describe('emulated turns stream their prose', () => {
       .filter((value): value is string => typeof value === 'string')
       .join('')
     expect(chatCalls).toBe(2)
-    expect(content).toContain('NEW')
+    // CodeRabbit round 28: assert EXACTLY. `toContain('NEW')` also accepts a
+    // fallback path that flushes the buffered text and then replays the final
+    // result (`NEWNEW`) — the duplicated answer would reach the client while
+    // every other assertion still passes.
+    expect(content).toBe('NEW')
     expect(content).not.toContain('OLD')
   })
 })

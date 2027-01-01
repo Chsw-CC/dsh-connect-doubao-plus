@@ -953,11 +953,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             first_token_ms = int((time.time() - t0) * 1000)
                         reasoning_parts.append(part[1])
                         ordered_reasoning.append(part[1])
-                    elif kind == "steps":
+                    elif kind in ("steps", "plan_steps"):
                         # Display-only step lines (tool/plan progress): kept in
                         # the ordered display buffer but NOT counted toward the
                         # empty-reply check — steps alone are not an answer
                         # (CodeRabbit PR #33, mirrors the TS round-6 fix).
+                        # CodeRabbit round 28: plan updates now arrive as their
+                        # own `plan_steps` part kind — the non-stream path must
+                        # consume them too, or a turn with a plan + answer would
+                        # show the plan on stream but drop it non-stream.
                         ordered_reasoning.append(part[1])
                     elif kind == "usage":
                         usage = part[1]
@@ -1122,11 +1126,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 # CodeRabbit round 26: classify an AcpError (acp_idle_timeout,
                 # acp_timeout, auth/param rejections from the CLI) with its own
                 # code/kind instead of flattening it into a generic server error.
+                # CodeRabbit round 28: a gateway-side ACP TIMEOUT means the CLI
+                # turn was cancelled but the cancellation is NOT confirmed — the
+                # CLI may still be running the old turn (possibly executing a
+                # tool) after the generator exits. A retry reusing the session
+                # could overlap it, so the error is marked truncated: the
+                # plugin's dispatch honors !error.truncated and surfaces the
+                # failure instead of resending. Tool steps keep their own
+                # truncated signal (below) for non-timeout failures.
                 acp = exc if isinstance(exc, AcpError) else None
                 if acp is not None:
-                    kind = "network" if acp.code in ("acp_timeout", "acp_idle_timeout") else "server"
+                    timed_out = acp.code in ("acp_timeout", "acp_idle_timeout")
+                    kind = "network" if timed_out else "server"
                     sw.error(StreamError(str(acp), kind=kind, code=acp.code), status=502,
-                             truncated=tool_step_emitted)
+                             truncated=tool_step_emitted or timed_out)
                 else:
                     sw.error(StreamError(str(exc), kind="server"), status=502,
                              truncated=tool_step_emitted)
@@ -1148,9 +1161,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if account is not None:
                 st.pool.mark_success(account.id)
             record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
-            sw.finish(finish_reason)
+            # CodeRabbit round 28 (e2e test_04 regression): the metadata frame
+            # must NOT sit between the finish chunk and the usage chunk — the
+            # OpenAI streaming contract the e2e test pins keeps usage LAST. Emit
+            # the conversation id before the finish chunk instead; the plugin's
+            # parser only records the variable, order is irrelevant to it.
             if conversation_id:
                 sw.conversation_id(conversation_id)
+            sw.finish(finish_reason)
             if include_usage and usage:
                 sw.usage(usage)
             sw.done()
@@ -1487,7 +1505,17 @@ class _SseWriter:
 
     def error(self, error: StreamError, status: int = 502, truncated: bool = False):
         code, _ = _kind_to_http(error.kind)
-        payload = {"message": str(error), "type": "upstream_error", "code": error.code or error.kind}
+        # CodeRabbit round 28: carry the StreamError's kind through as
+        # `upstream.kind`. The producer used to send only `code`, so a
+        # verify-classified 710022004 lost its kind and the plugin's numeric
+        # branch classified it `throttled` (pause the account) instead of
+        # `rate_limited` (send the user to the slider).
+        payload = {
+            "message": str(error),
+            "type": "upstream_error",
+            "code": error.code or error.kind,
+            "upstream": {"kind": error.kind},
+        }
         # CodeRabbit round 25: the turn already ran a tool (a real side effect)
         # or delivered answer content before failing. A resend by the plugin's
         # dispatch would re-execute the tool or repeat output, so mark the error

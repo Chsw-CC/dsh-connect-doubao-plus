@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import MagicMock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -20,9 +22,9 @@ sys.path.insert(0, str(ROOT))
 from tests.fake_doubao import FakeDoubao  # noqa: E402
 from doubao_gw.accounts import AccountPoolError, fmt_amount, parse_amount  # noqa: E402
 from doubao_gw.config import DEFAULT_CONFIG, save_config, validate_config, ConfigError  # noqa: E402
-from doubao_gw.gateway import GatewayHandler, GatewayState  # noqa: E402
+from doubao_gw.gateway import GatewayHandler, GatewayState, _SseWriter  # noqa: E402
 from doubao_gw.identity import build_desktop_query, default_desktop_ua, make_identity, write_env_file  # noqa: E402
-from doubao_gw.protocol import build_chat_body, flatten_messages  # noqa: E402
+from doubao_gw.protocol import StreamError, build_chat_body, flatten_messages  # noqa: E402
 from doubao_gw.transport import DoubaoTransport  # noqa: E402
 
 
@@ -257,7 +259,12 @@ class DoubaoGatewayE2E(unittest.TestCase):
             {"model": "doubao-expert", "stream": True, "messages": [{"role": "user", "content": "no usage please"}]})
         self.assertEqual(st, 200); self.assertTrue(done)
         self.assertFalse(any(c.get("usage") for c in chunks))
-        self.assertEqual([c["choices"][0]["finish_reason"] for c in chunks if c["choices"][0].get("finish_reason")], ["stop"])
+        # CodeRabbit round 28: metadata frames (doubao_conversation_id) carry
+        # `choices: []` — guard the comprehension before indexing choices[0].
+        self.assertEqual(
+            [c["choices"][0]["finish_reason"] for c in chunks
+             if c.get("choices") and c["choices"][0].get("finish_reason")],
+            ["stop"])
 
     def test_06_chat_mode_reasoning_stream_and_effort(self):
         headers = {"Content-Type": "application/json", **self.auth}
@@ -555,6 +562,47 @@ class DoubaoGatewayE2E(unittest.TestCase):
         bad2 = json.loads(json.dumps(DEFAULT_CONFIG)); bad2["upstream"]["base_url"] = "http://evil.example.com"
         with self.assertRaises(ConfigError):
             validate_config(bad2)
+
+
+class TestSseWriterErrorPayload(unittest.TestCase):
+    """CodeRabbit round 28: the producer's actual SSE error frame carries
+    `upstream.kind` (so the plugin's numeric branch can tell a verify 710022004
+    from a plain rate limit) and the `truncated` marker when asked."""
+
+    def _writer(self):
+        buf = io.BytesIO()
+        handler = MagicMock()
+        handler.wfile = buf
+        return _SseWriter(handler, "cmpl-1", "test-model", 1), buf
+
+    @staticmethod
+    def _error_payloads(buf):
+        frames = []
+        for line in buf.getvalue().decode("utf-8").splitlines():
+            if not line.startswith("data: "):
+                continue
+            data = line[6:].strip()
+            if data == "" or data == "[DONE]":
+                continue
+            frames.append(json.loads(data))
+        return [f["error"] for f in frames if "error" in f]
+
+    def test_error_frame_carries_upstream_kind(self):
+        writer, buf = self._writer()
+        writer.error(StreamError("too many", code=710022004, kind="rate_limit"))
+        errors = self._error_payloads(buf)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], 710022004)
+        self.assertEqual(errors[0]["upstream"]["kind"], "rate_limit")
+        self.assertNotIn("truncated", errors[0])
+
+    def test_error_frame_carries_truncated_marker(self):
+        writer, buf = self._writer()
+        writer.error(StreamError("timeout", code="acp_timeout", kind="network"), truncated=True)
+        errors = self._error_payloads(buf)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["upstream"]["kind"], "network")
+        self.assertTrue(errors[0]["truncated"])
 
 
 if __name__ == "__main__":

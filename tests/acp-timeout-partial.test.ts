@@ -307,4 +307,26 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     client.notify('test/release', { releaseMethod: 'session/prompt' })
     await expect(settleDone).resolves.toBe(true)
   })
+
+  it('records a tool event arriving during the drain as a side effect', async () => {
+    // CodeRabbit round 28: the main output listener is removed before the
+    // cancel + drain (late TEXT must not re-enter the output callbacks), but a
+    // tool executing right at the timeout boundary emits its tool_call AFTER
+    // that. Forgetting it would let the dispatch retry re-run the tool. The
+    // drain's side-effect-only listener records the late tool event, so the
+    // confirmed timeout becomes a truncated answer (non-retryable) — without
+    // the listener the confirmed cancellation keeps the 504 retryable.
+    const client = makeClient({ FAKE_ACP_LATE_UPDATE: '1', FAKE_ACP_LATE_KIND: 'tool' }, 'drain-tool')
+    liveClients.push(client)
+    const session = new AcpChatSession(client)
+    const error = await acpStreamChat(
+      'run it',
+      { modelKey: '9', workDir: here, client, session, conversationId: 'drain-tool-conv' },
+      DoubaoUpstreamError,
+    ).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = error as InstanceType<typeof DoubaoUpstreamError>
+    expect(failure.truncated).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
 })

@@ -285,6 +285,25 @@ beforeAll(async () => {
           sse(res, [{ error: { message: 'invalid param', code: 710020202 } }])
           return
         }
+        if (prompt.includes('GW_NUMERIC_VERIFY')) {
+          // CodeRabbit round 28: the producer (_SseWriter.error) carries the
+          // StreamError's kind as `upstream.kind`. A verify-classified 710022004
+          // must classify rate_limited (send the user to the slider), not
+          // throttled (pause the account) — the old payload lost the kind and
+          // the numeric branch fell to throttled for BOTH.
+          sse(res, [{ error: { message: 'verify required', code: 710022004, upstream: { kind: 'verify' } } }])
+          return
+        }
+        if (prompt.includes('GW_ACP_TIMEOUT')) {
+          // CodeRabbit round 28: the gateway's ACP backend timed out. The
+          // cancellation is NOT confirmed (the CLI may still be running the old
+          // turn), so the producer marks the error frame truncated regardless of
+          // whether a tool ran. The dispatch must surface the failure, not
+          // resend into the possibly-still-running session — exactly one
+          // request.
+          sse(res, [{ error: { message: 'ACP 超时', code: 'acp_timeout', upstream: { kind: 'network' }, truncated: true } }])
+          return
+        }
         if (prompt.includes('GW_TOOL_THEN_FAIL')) {
           // CodeRabbit round 25: a tool/plan step (a real side effect) is
           // emitted, then the turn fails. The gateway marks the error truncated
@@ -795,6 +814,49 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(attempts).toHaveLength(1)
   })
 
+  it('classifies a verify 710022004 error frame as rate_limited, not throttled', async () => {
+    // CodeRabbit round 28: the producer (_SseWriter.error) carries the
+    // StreamError's kind as `upstream.kind`. Without it the numeric branch
+    // classified BOTH verify and plain rate-limit 710022004 as throttled — a
+    // slider challenge would pause the account instead of telling the user to
+    // clear the verification.
+    let caught: unknown
+    try {
+      await chat('GW_NUMERIC_VERIFY now', {})
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.code).toBe(710022004)
+    expect(classifyDoubaoFailure(failure)).toBe('rate_limited')
+    expect(failure.rateLimited).toBe(true)
+    expect(isRetryableFailure(failure)).toBe(false)
+  })
+
+  it('does not resend a gateway turn whose ACP backend timed out', async () => {
+    // CodeRabbit round 28: the gateway's ACP backend timed out — the CLI turn
+    // was cancelled but the cancellation is NOT confirmed, so the producer marks
+    // the error frame truncated. The dispatch must NOT resend into the
+    // possibly-still-running session (which could also re-run a tool executing
+    // at the timeout boundary).
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_ACP_TIMEOUT now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_ACP_TIMEOUT now')
+    expect(attempts).toHaveLength(1)
+  })
+
   it('does not resend a gateway turn that failed after a tool step', async () => {
     // CodeRabbit round 25: the gateway emitted a tool/plan step (a real side
     // effect) and then the turn failed. The error class (upstream_timeout → 502
@@ -981,7 +1043,19 @@ describe('shim end-to-end in gateway mode', () => {
     })
     expect(streaming.status).toBe(200)
     const body = await streaming.text()
-    expect(body).toContain('Recovered')
+    // CodeRabbit round 28: parse the SSE deltas and assert EXACTLY what the
+    // client received. `toContain('Recovered')` also accepts a recovery path
+    // that streams the text and then replays `result.text` in the completion
+    // frame (`RecoveredRecovered`) while every other assertion still passes.
+    const streamedContent = body.split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).trim())
+      .filter((data) => data !== '' && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as Record<string, any>)
+      .map((frame) => frame.choices?.[0]?.delta?.content)
+      .filter((value): value is string => typeof value === 'string')
+      .join('')
+    expect(streamedContent).toBe('Recovered')
     expect(body).not.toContain('本月额度已用完')
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_BUFFERED_NOTICE now')
     expect(attempts).toHaveLength(2)

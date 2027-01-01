@@ -57,6 +57,16 @@ def _env_seconds(name: str, default: float) -> float:
 # GATE must exceed SEND so a blocked send always releases the gate first.
 ACP_SEND_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0)
 ACP_GATE_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_GATE_TIMEOUT_SECONDS", 30.0)
+# CodeRabbit round 28: ENFORCE the invariant instead of documenting it. If the
+# operator sets the gate budget below the send budget (e.g. GATE=0.1,
+# SEND=15), abort_session()'s bounded gate acquisition would time out while a
+# request's send is still in flight, and its lock-only cleanup would report
+# `acp_cancelled` even though the blocked send later delivers the stale prompt
+# to the CLI — breaking the atomic-abort guarantee. Clamping GATE up keeps the
+# gate always held LONGER than any send: a gate timeout then only happens
+# after a send has already timed out and released the gate, so the cleanup
+# cannot race a live writer.
+ACP_GATE_TIMEOUT_SECONDS = max(ACP_GATE_TIMEOUT_SECONDS, ACP_SEND_TIMEOUT_SECONDS + 1.0)
 
 
 class AcpError(RuntimeError):
