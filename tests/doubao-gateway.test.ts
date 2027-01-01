@@ -329,6 +329,18 @@ beforeAll(async () => {
           setTimeout(() => res.destroy(), 20).unref()
           return
         }
+        if (prompt.includes('GW_TOOL_ACTIVITY_SILENT')) {
+          // CodeRabbit round 31: a real tool side effect happens (the gateway
+          // emits the dedicated frame right after the step) and then the stream
+          // goes SILENT — no error frame ever arrives. The plugin's idle budget
+          // expires; the transport catch must honor the recorded side effect
+          // and mark the failure truncated so the dispatch does not resend
+          // (which would run the tool a second time).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: '[tool] Bash' }))}\n\n`)
+          res.write(`data: ${JSON.stringify({ doubao_tool_activity: true })}\n\n`)
+          return
+        }
         if (prompt === 'GW_RETRY_AFTER now') {
           const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now').length
           if (attempts <= 1) {
@@ -854,6 +866,32 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(failure.truncated).toBe(true)
     expect(retries).toBe(0)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_ACP_TIMEOUT now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn that went silent after tool activity', async () => {
+    // CodeRabbit round 31: a tool side effect happens, then the stream goes
+    // SILENT with no error frame. The transport catch must honor the recorded
+    // doubao_tool_activity signal and mark the silence timeout truncated — a
+    // resend would run the tool a second time. A non-stream caller (no
+    // onText/onThinking) never reports delivery, so only the side-effect
+    // signal blocks the resend here.
+    process.env.DSH_DOUBAO_GATEWAY_FIRST_EVENT_MS = '150'
+    process.env.DSH_DOUBAO_GATEWAY_IDLE_MS = '150'
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_ACTIVITY_SILENT now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_ACTIVITY_SILENT now')
     expect(attempts).toHaveLength(1)
   })
 

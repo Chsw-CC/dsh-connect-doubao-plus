@@ -4078,6 +4078,12 @@ export function classifyDoubaoFailure(error: DoubaoUpstreamError): DoubaoErrorKi
  */
 export function isRetryableFailure(error: unknown): boolean {
   if (!(error instanceof DoubaoUpstreamError)) return false
+  // CodeRabbit round 31: a TRUNCATED error is never retryable — not for the
+  // plugin's dispatch, and not for the CLIENT (x-should-retry / retryable).
+  // The synthetic 502 of a gateway error frame would otherwise look like a
+  // transient upstream 5xx and let the shim advertise retryability for a task
+  // that may still be running server-side.
+  if (error.truncated) return false
   // Business verdicts are terminal even when the gateway envelopes them in a
   // 5xx (content moderation is a 502 there, all-accounts-cooling a 503). The
   // HTTP status alone used to call those retryable and let the gateway

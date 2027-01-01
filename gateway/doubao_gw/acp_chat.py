@@ -277,14 +277,20 @@ class AcpChatSession:
                 outcome = self.client.abort_session(stuck_sid)
             except Exception:
                 outcome = -1
-            with self._locks_guard:
-                self._quarantined.pop(key, None)
-            self.forget(cwd, model_key)
             if outcome < 0:
+                # CodeRabbit round 31: KEEP the quarantine record AND the old
+                # session mapping when the isolation retry ALSO failed —
+                # clearing them here would let the NEXT request start a fresh
+                # session while the old one is still unisolated (and may still
+                # write files). Every later request must keep being refused
+                # until the isolation succeeds.
                 raise AcpError(
                     "豆包 CLI 会话隔离未完成，请稍后重试",
                     "acp_unavailable", 502,
                 )
+            with self._locks_guard:
+                self._quarantined.pop(key, None)
+            self.forget(cwd, model_key)
         with self._sessions_lock:
             sid = self.sessions.get(key)
         if isinstance(sid, str) and sid:

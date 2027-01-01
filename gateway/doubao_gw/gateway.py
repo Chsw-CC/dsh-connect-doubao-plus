@@ -845,12 +845,45 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 mode = "http"
             cli_exe = find_cli(tr_cfg.get("cli_path") or None)
             acp_eligible = (mode in ("acp", "auto") and cli_exe is not None and st.acp is not None and skill is None and not attachments)
+            # CodeRabbit round 30/31: per-turn side-effect tracking, defined for
+            # EVERY turn (the streaming error paths read it on the HTTP path
+            # too). `done` starts True (inactive) and goes False only while an
+            # ACP turn is live.
+            acp_side = {"sid": "", "emitted": False, "frame": False, "done": True, "sw": None}
+            off_side_effect = None
             ps = dec = None
             if acp_eligible:
                 cwd = work_dir_of(self.headers, tr_cfg.get("work_dir") or os.getcwd())
                 turn_text = build_full_prompt(body["messages"], self.headers.get("x-doubao-turn-text"))
                 acp_idle = int(tr_cfg["idle_ms"]) if "idle_ms" in tr_cfg else 1800000
                 acp_hard = int(tr_cfg["hard_ms"]) if "hard_ms" in tr_cfg else 43200000
+                # CodeRabbit round 30/31: the fs-write side-effect listener is
+                # registered BEFORE the prompt starts (the peeks below already
+                # run it), so a write at the very start of the turn is recorded.
+                # round 31: the write is attributed to THIS turn — another
+                # session's write must not poison this turn's truncated marker
+                # (which would block a safe retry), and an unattributed write is
+                # recorded conservatively (over-marking only blocks a retry;
+                # missing one would repeat the write). `sid` is filled from the
+                # meta part (the CLI session id); `sw`/`frame` drive the
+                # dedicated doubao_tool_activity frame for the silence-timeout
+                # scenario (no error frame ever arrives); `done` + lazy
+                # self-removal bound the listener's lifetime on every exit.
+                acp_side["done"] = False
+
+                def _on_acp_side_effect(sid_from_write):
+                    if acp_side["done"]:
+                        off_side_effect()
+                        return
+                    if sid_from_write is not None and acp_side["sid"] and sid_from_write != acp_side["sid"]:
+                        return
+                    acp_side["emitted"] = True
+                    writer = acp_side["sw"]
+                    if writer is not None and writer.started and not acp_side["frame"]:
+                        acp_side["frame"] = True
+                        writer.tool_activity()
+
+                off_side_effect = st.acp.on_side_effect(_on_acp_side_effect)
                 acp_gen = None
                 first_parts: list = []
                 try:
@@ -885,6 +918,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             logger=log,
                         ))
                 except AcpError as exc:
+                    # The turn fell back to HTTP (or failed outright): this
+                    # listener's turn is over either way (round 30/31).
+                    acp_side["done"] = True
+                    off_side_effect()
                     if mode == "auto":
                         log(f"[transport] ACP failed ({exc.code}: {exc}); falling back to HTTP reverse proxy")
                     else:
@@ -897,6 +934,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     else:
                         ps = iter(first_parts)
                     transport_used = "acp"
+                    # The peeked parts include the meta boundary (round 14):
+                    # fill the turn's session id from it so side-effect
+                    # notifications can be attributed.
+                    for p in first_parts:
+                        if p[0] == "meta":
+                            acp_side["sid"] = str((p[1] or {}).get("conversation_id") or "")
                     log(f"[transport] ACP cwd={cwd} model={preset.model_item_key} effort={effort_level} buffering={'off' if acp_gen is not None else 'full'}")
 
             if ps is None:
@@ -1006,6 +1049,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if account is not None:
                     st.pool.mark_success(account.id)
                 record("ok", 200, usage=usage, finish_reason=finish_reason, first_token_ms=first_token_ms, fallback=fallback_used)
+                # CodeRabbit round 30/31: the non-stream ACP turn is done —
+                # retire the side-effect listener like the streaming finally
+                # does (this branch has no finally of its own). HTTP turns
+                # never registered one.
+                acp_side["done"] = True
+                if off_side_effect is not None:
+                    off_side_effect()
                 self.send_json(200, resp)
                 return
 
@@ -1038,17 +1088,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # turn fails after one, a plugin dispatch resend would run the tool
             # again — so an error after a step is marked truncated (terminal).
             tool_step_emitted = False
-            # CodeRabbit round 30: on the ACP transport, a client-executed
-            # fs/write_text_file is a REAL side effect that carries no tool
-            # step — record it here so an acp_exit/acp_timeout error frame after
-            # the write is marked truncated and the dispatch never resends.
-            # Registered only for ACP turns; removed in the finally below.
-            off_side_effect = None
-            if transport_used == "acp" and st.acp is not None:
-                def _on_acp_side_effect(_sid):
-                    nonlocal tool_step_emitted
-                    tool_step_emitted = True
-                off_side_effect = st.acp.on_side_effect(_on_acp_side_effect)
+            # CodeRabbit round 30/31: the fs-write listener was registered
+            # BEFORE the prompt started (before the peeks); bind this section's
+            # writer to it and, when a write already fired during the peek
+            # window (before any frame could be sent), emit the catch-up
+            # doubao_tool_activity frame now that the SSE has started — the
+            # plugin's silence timeout then honors the side effect.
+            if transport_used == "acp":
+                acp_side["sw"] = sw
+                if acp_side["emitted"] and not acp_side["frame"]:
+                    acp_side["frame"] = True
+                    sw.tool_activity()
 
             def send_delta(delta: dict):
                 nonlocal role_sent
@@ -1131,7 +1181,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 # is judged plugin-side (track.delivered()). Marking on content
                 # would wrongly block the safe recovery of an undelivered turn.
                 sw.error(f.error, status=code if code != 200 else 502,
-                         truncated=tool_step_emitted)
+                         truncated=tool_step_emitted or acp_side["emitted"])
                 return
             except Exception as exc:
                 # CodeRabbit round 26: classify an AcpError (acp_idle_timeout,
@@ -1150,10 +1200,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     timed_out = acp.code in ("acp_timeout", "acp_idle_timeout")
                     kind = "network" if timed_out else "server"
                     sw.error(StreamError(str(acp), kind=kind, code=acp.code), status=502,
-                             truncated=tool_step_emitted or timed_out)
+                             truncated=tool_step_emitted or acp_side["emitted"] or timed_out)
                 else:
                     sw.error(StreamError(str(exc), kind="server"), status=502,
-                             truncated=tool_step_emitted)
+                             truncated=tool_step_emitted or acp_side["emitted"])
                 record("error", 502, error_code="stream_error", error_message=str(exc), usage=usage, first_token_ms=first_token_ms, fallback=fallback_used)
                 return
             finally:
@@ -1170,6 +1220,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 # listener on EVERY exit of the streaming section (success and
                 # failure) — a leaked listener on the shared client would mark
                 # every LATER turn's writes into a foreign turn's flag.
+                acp_side["done"] = True
                 if off_side_effect is not None:
                     try:
                         off_side_effect()
@@ -1199,6 +1250,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not getattr(self, "_response_started", False):
                 self.send_json(exc.status, err_body(str(exc), "invalid_request_error", exc.code, exc.param), extra)
         except UpstreamFailure as fail:
+            # CodeRabbit round 31: retire the ACP side-effect listener on this
+            # outer error path too (e.g. a non-stream empty-completion failure
+            # raised past its own section). A no-op for the HTTP path.
+            acp_side["done"] = True
+            if off_side_effect is not None:
+                try:
+                    off_side_effect()
+                except Exception:
+                    pass
             status, code = failure_http(fail)
             if account is not None:
                 st.pool.mark_failure(account.id, fail.error.kind, str(fail.error))

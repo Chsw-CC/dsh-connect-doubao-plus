@@ -149,6 +149,13 @@ describe('piAiVersionCheck', () => {
 describe('runDoctor gateway path', () => {
   it('includes the pi-ai version check before the gateway early return', async () => {
     vi.mocked(resolvedPiAiVersion).mockReturnValue('0.82.1')
+    // CodeRabbit round 31: the shared module mock returns ok:false for the
+    // gateway probe, so report.ok would be false REGARDLESS of the version
+    // check — a regression that reported an unsupported pi-ai as ok would
+    // still pass. A HEALTHY probe in THIS test isolates the version check as
+    // the reason report.ok is false.
+    const { gatewayProbe } = await import('../src/doubao-gateway.ts')
+    vi.mocked(gatewayProbe).mockResolvedValue({ ok: true, detail: 'healthy gateway fixture' })
 
     const report = await runDoctor()
     const check = report.checks.find((entry) => entry.name === 'pi-ai')

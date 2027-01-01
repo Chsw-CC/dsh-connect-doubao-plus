@@ -178,6 +178,11 @@ class AcpClient:
         # CodeRabbit round 30: listeners for client-executed side effects
         # (fs/write_text_file) — see _side_effect.
         self._side_effect_listeners: set = set()
+        # CodeRabbit round 31: held for the whole fs/write_text_file execution;
+        # abort_session waits for it (bounded) before reporting the session
+        # isolated, so an in-flight write always finishes before a new turn can
+        # start on the same workdir.
+        self._side_effect_barrier = threading.Lock()
         self.open_sessions: set[str] = set()
         # Sessions whose turn was abandoned after ignoring session/cancel.
         # Their pending RPC was rejected so one worker could exit WITHOUT
@@ -331,13 +336,19 @@ class AcpClient:
                 raise ValueError("fs/write_text_file missing path")
             target = self._sandbox_path(raw)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(str(params.get("content") or ""), encoding="utf-8")
-            # CodeRabbit round 30: this write MUTATES the workspace at the
-            # agent's request and carries no `sessionUpdate` tool event, so the
-            # gateway's side-effect tracking must learn about it through this
-            # channel — an acp_exit error frame after the write would otherwise
-            # stay retryable and a dispatch resend would append a second time.
-            self._side_effect(str(params.get("sessionId")) if params.get("sessionId") else None)
+            # CodeRabbit round 31: the write and the session abort share ONE
+            # lifecycle — the barrier is held for the whole write, and
+            # abort_session waits for it before reporting isolation, so a new
+            # turn can never start while an old write is still in flight.
+            with self._side_effect_barrier:
+                target.write_text(str(params.get("content") or ""), encoding="utf-8")
+                # CodeRabbit round 30: this write MUTATES the workspace at the
+                # agent's request and carries no `sessionUpdate` tool event, so
+                # the gateway's side-effect tracking must learn about it through
+                # this channel — an acp_exit error frame after the write would
+                # otherwise stay retryable and a dispatch resend would append a
+                # second time.
+                self._side_effect(str(params.get("sessionId")) if params.get("sessionId") else None)
             return None
         return _UNHANDLED
 
@@ -648,6 +659,21 @@ class AcpClient:
         session aborted so late updates are dropped, and let the caller forget
         its persisted mapping. Other sessions keep their process and RPCs.
         """
+        # CodeRabbit round 31: an IN-FLIGHT fs/write_text_file is not stopped by
+        # the pending-RPC rejection below — it executes on the reader thread.
+        # Wait for it (bounded) BEFORE the cleanup, so a successful abort really
+        # means "no old write can touch the files a new turn uses". A timed-out
+        # wait reports failure (-1) so the caller quarantines the key instead of
+        # declaring the session isolated.
+        barrier = getattr(self, "_side_effect_barrier", None)
+        barrier_held = False
+        if barrier is not None:
+            barrier_held = barrier.acquire(timeout=5.0)
+            if not barrier_held:
+                self.logger(
+                    f"[acp] abort_session: an in-flight file write did not finish; abort NOT confirmed for {session_id}"
+                )
+                return -1
         # CodeRabbit round 29: the cleanup MUST happen while HOLDING the gate.
         # GATE > SEND bounds ONE send, but several queued requests can occupy
         # the gate serially for longer than a single wait, and an ungated
@@ -668,6 +694,8 @@ class AcpClient:
                 self.logger(
                     f"[acp] abort_session: request gate stayed busy; abort NOT performed for {session_id}"
                 )
+                if barrier_held:
+                    barrier.release()
                 return -1
         try:
             with self.lock:
@@ -688,6 +716,8 @@ class AcpClient:
         finally:
             if gated:
                 guard.release()
+            if barrier_held:
+                barrier.release()
         return len(entries)
 
     def stop(self):

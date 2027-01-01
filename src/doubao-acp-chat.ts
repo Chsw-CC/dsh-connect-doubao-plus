@@ -717,13 +717,28 @@ export async function acpStreamChat(
         options.signal.addEventListener('abort', abort, { once: true })
       }
 
-      // CodeRabbit: re-check cancellation right before submitting the prompt; a
-      // cancel arriving during prepare() must not be followed by a prompt.
-      if (isAborted() || cancelFlag.cancelled) {
-        throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
+      // CodeRabbit round 31: the cancellation re-check and the image staging
+      // run AFTER the listeners above are registered but BEFORE the prompt
+      // try/finally is entered — a cancel or a staging failure on those lines
+      // used to leak every subscription on the SHARED client (later writes
+      // walked this dead turn's closures). The same cleanup as the prompt
+      // finally runs on these early exits too.
+      let staged: ReturnType<typeof stageAcpImages>
+      try {
+        if (isAborted() || cancelFlag.cancelled) {
+          throw new ErrorCtor('请求已取消', undefined, false, { kind: 'upstream', local: true })
+        }
+        staged = stageAcpImages(options.inboundImages ?? [], cwd)
+      } catch (error) {
+        offUpdate()
+        offActivity()
+        offSideEffect()
+        if (idleTimer !== null) { clearInterval(idleTimer); idleTimer = null }
+        if (options.signal !== undefined) {
+          try { options.signal.removeEventListener('abort', abort) } catch { /* ignore */ }
+        }
+        throw error
       }
-
-      const staged = stageAcpImages(options.inboundImages ?? [], cwd)
       const turnPrompt = prompt + staged.hint
       let completed = false
       try {
