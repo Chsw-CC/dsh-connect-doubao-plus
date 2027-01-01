@@ -297,6 +297,19 @@ beforeAll(async () => {
           ])
           return
         }
+        if (prompt.includes('GW_TOOL_THEN_RESET')) {
+          // CodeRabbit round 27: the tool step is followed by the dedicated
+          // doubao_tool_activity frame, then the socket dies WITHOUT any error
+          // frame — the truncated flag on an error frame alone cannot cover
+          // this. The plugin must record the side-effect signal from the frame
+          // and mark the resulting bare transport failure truncated, so the
+          // dispatch does not resend (which would re-run the tool).
+          res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+          res.write(`data: ${JSON.stringify(chunk({ reasoning_content: '[tool] Bash' }))}\n\n`)
+          res.write(`data: ${JSON.stringify({ doubao_tool_activity: true })}\n\n`)
+          setTimeout(() => res.destroy(), 20).unref()
+          return
+        }
         if (prompt === 'GW_RETRY_AFTER now') {
           const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_RETRY_AFTER now').length
           if (attempts <= 1) {
@@ -804,6 +817,30 @@ describe('doubao-upstream delegation in gateway mode', () => {
     expect(failure.truncated).toBe(true)
     expect(retries).toBe(0)
     const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_THEN_FAIL now')
+    expect(attempts).toHaveLength(1)
+  })
+
+  it('does not resend a gateway turn whose stream died after tool activity', async () => {
+    // CodeRabbit round 27: the tool step is followed by the dedicated
+    // doubao_tool_activity frame, then the socket dies WITHOUT any error frame.
+    // A non-stream caller (no onText/onThinking) never reports delivery, so
+    // without the side-effect signal this bare transport failure would be
+    // resent — re-running the tool. The plugin records the frame's signal and
+    // marks the failure truncated.
+    let retries = 0
+    let caught: unknown
+    try {
+      await chat('GW_TOOL_THEN_RESET now', {
+        callbacks: { onRetry: () => { retries += 1 } },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(DoubaoUpstreamError)
+    const failure = caught as DoubaoUpstreamError
+    expect(failure.truncated).toBe(true)
+    expect(retries).toBe(0)
+    const attempts = requests.filter((r) => r.body?.messages?.[0]?.content === 'GW_TOOL_THEN_RESET now')
     expect(attempts).toHaveLength(1)
   })
 

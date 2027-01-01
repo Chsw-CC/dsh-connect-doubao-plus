@@ -1064,6 +1064,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             first_token_ms = int((time.time() - t0) * 1000)
                         tool_step_emitted = True
                         send_delta({"reasoning_content": part[1]})
+                        # CodeRabbit round 27: a real TOOL side effect happened.
+                        # Emit a dedicated frame so the plugin records it even
+                        # when the stream later dies WITHOUT an error frame
+                        # (connection reset / silence timeout) — the error-frame
+                        # truncated flag alone only covers failures that carry
+                        # one.
+                        sw.tool_activity()
+                    elif kind == "plan_steps":
+                        # CodeRabbit round 27: a PLAN update is display-only
+                        # progress, NOT a side effect — forwarded like steps but
+                        # never setting tool_step_emitted, so a plan-only turn
+                        # that fails stays safely retryable.
+                        if first_token_ms is None:
+                            first_token_ms = int((time.time() - t0) * 1000)
+                        send_delta({"reasoning_content": part[1]})
                     elif kind == "usage":
                         usage = part[1]
                     elif kind == "finish":
@@ -1454,6 +1469,17 @@ class _SseWriter:
 
     def images(self, urls: list):
         self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_images": list(urls)})
+
+    def tool_activity(self):
+        """CodeRabbit round 27: tell the plugin a REAL tool side effect happened.
+
+        Emitted right after the tool step's reasoning line. A later stream
+        failure WITHOUT an error frame (connection reset, silence timeout)
+        reaches the plugin as a bare transport error; this frame lets the
+        plugin mark that failure truncated too, so an already-executed tool is
+        never re-run by a dispatch resend.
+        """
+        self.frame({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [], "doubao_tool_activity": True})
 
     def conversation_id(self, cid: str):
         'Expose the server-side conversation id so the plugin can hand the session to doubao --resume.'

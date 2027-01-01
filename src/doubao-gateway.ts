@@ -477,6 +477,14 @@ export async function gatewayStreamChat(
    * transport catch counts THIS.
    */
   let deliveredViaCallbacks = false
+  /**
+   * CodeRabbit round 27: set when the gateway's `doubao_tool_activity` frame
+   * arrives — the turn already ran a REAL tool (a side effect). A later stream
+   * failure WITHOUT an error frame (connection reset, silence timeout) carries
+   * no truncated flag, so this is what stops the dispatch resend from
+   * re-running the tool.
+   */
+  let toolActivity = false
   const accept = (): void => {
     if (accepted) return
     accepted = true
@@ -497,10 +505,12 @@ export async function gatewayStreamChat(
       choices?: unknown
       doubao_images?: unknown
       doubao_conversation_id?: unknown
+      doubao_tool_activity?: unknown
     }
     if (typeof record.doubao_conversation_id === 'string' && record.doubao_conversation_id !== '') {
       conversationId = record.doubao_conversation_id
     }
+    if (record.doubao_tool_activity === true) toolActivity = true
     if (record.error !== undefined) {
       const failure = gatewayFailure(502, JSON.stringify({ error: record.error }), ErrorCtor)
       // CodeRabbit round 25: the gateway marks an error truncated when the turn
@@ -589,7 +599,11 @@ export async function gatewayStreamChat(
     // repeat visible output. Drop transport/httpStatus and keep only the
     // classification metadata. With nothing delivered, silence/overflow and
     // transport resets remain retryable recoveries.
-    if (deliveredViaCallbacks && options.signal?.aborted !== true) {
+    // CodeRabbit round 27: a recorded TOOL ACTIVITY (the gateway's
+    // doubao_tool_activity frame) is a real side effect, exactly like
+    // delivered output — a resend would re-run the tool. Every failure after
+    // it is truncated, not only ones carrying an error frame.
+    if ((deliveredViaCallbacks || toolActivity) && options.signal?.aborted !== true) {
       const upstream = error instanceof Error && error.name === 'DoubaoUpstreamError'
         ? error as DoubaoUpstreamError
         : undefined
@@ -605,16 +619,17 @@ export async function gatewayStreamChat(
       // or an overflow is a TRANSPORT failure, not a risk-control hit — the
       // old conversion passed `retryable` into the `rateLimited` slot, cooling
       // the account for minutes as if the slider had fired. Delivered via
-      // callbacks is handled above; nothing delivered → retryable transport
-      // failure.
+      // callbacks / tool activity is handled above; nothing delivered →
+      // retryable transport failure.
       throw new ErrorCtor(error.message, undefined, false, { transport: true, kind: 'network' })
     }
     if (error instanceof Error && error.name === 'DoubaoUpstreamError') throw error
     if (options.signal?.aborted === true) throw error
-    throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, {
-      transport: true,
-      kind: 'network',
-    })
+    // CodeRabbit round 27: a bare stream-read failure after tool activity is
+    // truncated (side effect already ran), not a retryable transport error.
+    throw new ErrorCtor(`doubao-gw 流读取失败: ${(error as Error).message ?? String(error)}`, undefined, false, toolActivity
+      ? { truncated: true }
+      : { transport: true, kind: 'network' })
   } finally {
     try {
       reader.releaseLock()

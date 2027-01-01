@@ -47,6 +47,13 @@ const lateUpdate = process.env.FAKE_ACP_LATE_UPDATE === '1'
 // round 25). Default 60ms; a test can push it past the drain's quiet window to
 // prove the completion-signal drain (not a fixed window) is what catches it.
 const lateUpdateDelayMs = Number(process.env.FAKE_ACP_LATE_UPDATE_DELAY_MS ?? '60') || 60
+// Hold-response mode (CodeRabbit round 27): requests whose method is listed in
+// FAKE_ACP_HOLD_METHODS are NOT answered on arrival. test/release with a
+// releaseMethod answers the OLDEST held request of that method with a minimal
+// late response — so a test controls exactly WHEN each RPC's response arrives
+// and can prove the drain settles only on the current prompt's own response.
+const holdMethods = (process.env.FAKE_ACP_HOLD_METHODS ?? '').split(',').filter(Boolean)
+const heldRequests = []
 // Safety timeout for a held answer (tests may shorten it).
 const holdMs = Number(process.env.FAKE_ACP_HOLD_MS ?? '10000') || 10000
 const silentMs = Number(process.env.FAKE_ACP_SILENT_MS ?? '0') || 0
@@ -122,6 +129,19 @@ rl.on('line', (line) => {
       }
     }
     if (method === 'test/release') {
+      // CodeRabbit round 27: releaseMethod answers the OLDEST held request of
+      // that method with a minimal late response (one per release call), so a
+      // test can order the late responses precisely.
+      const releaseMethod = params?.releaseMethod
+      if (releaseMethod !== undefined) {
+        const idx = heldRequests.findIndex((h) => h.method === releaseMethod)
+        if (idx >= 0) {
+          const item = heldRequests.splice(idx, 1)[0]
+          const result = item.method === 'session/prompt' ? { stopReason: 'cancelled' } : {}
+          send({ jsonrpc: '2.0', id: item.id, result })
+        }
+        return
+      }
       const sid = params?.sessionId
       const promptId = params?.promptId
       const target = promptId !== undefined
@@ -130,6 +150,12 @@ rl.on('line', (line) => {
           state.waiter !== null && (sid === undefined || state.sessionId === sid))
       target?.waiter?.()
     }
+    return
+  }
+
+  // CodeRabbit round 27: hold the request's RESPONSE for the configured methods.
+  if (holdMethods.includes(method)) {
+    heldRequests.push(msg)
     return
   }
 

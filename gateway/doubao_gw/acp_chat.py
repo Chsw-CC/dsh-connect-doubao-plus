@@ -54,6 +54,12 @@ def create_step_formatter():
             # yet, and the real `in_progress` update that follows must show.
             raw_status = update.get("status")
             raw_status = str(raw_status) if isinstance(raw_status, str) else None
+            # CodeRabbit round 27: ACP v1 lets the FIRST tool_call omit `status`
+            # (default pending) — a first call with no status must still show a
+            # waiting step. Only a later tool_call_update with no status means
+            # "unchanged" and keeps the last known state. Mirrors the TS side
+            # (doubao-acp-chat.ts createAcpStepFormatter).
+            omitted_default = "pending" if kind == "tool_call" else None
             if raw_status == "failed":
                 state = "failed"
             elif raw_status == "completed":
@@ -61,7 +67,7 @@ def create_step_formatter():
             elif raw_status == "pending":
                 state = "pending"
             elif raw_status is None:
-                state = last_state.get(call_id)
+                state = last_state.get(call_id) or omitted_default
             else:
                 state = "in_progress"
             if not state:
@@ -393,7 +399,13 @@ def _run_prompt(manager: AcpChatSession, *, cwd: str, preset, text: str, effort:
             step = format_step(update)
             if step:
                 padded = step if prev_ends_nl else "\n" + step
-                q.put(("steps", padded))
+                # CodeRabbit round 27: tool events and plan events share the
+                # formatter, but only a TOOL event is a real side effect. Use a
+                # distinct part kind for plans so the gateway's truncated marker
+                # keys off tool activity alone — a plan-only turn that times out
+                # stays safely retryable.
+                part_kind = "steps" if str(kind or "").startswith("tool") else "plan_steps"
+                q.put((part_kind, padded))
                 prev_ends_nl = padded.endswith("\n")
             if kind and "tool" in str(kind):
                 logger(f"[acp] tool event: {kind}")

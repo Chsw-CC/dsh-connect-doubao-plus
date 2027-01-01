@@ -877,6 +877,25 @@ class TestStepDelivery(unittest.TestCase):
         # Steps must NOT leak into the thought/reasoning accounting.
         self.assertEqual("".join(p[1] for p in parts if p[0] == "reasoning"), "先检查配置。")
 
+    def test_plan_updates_use_a_distinct_part_kind(self):
+        """CodeRabbit round 27: a PLAN update is display-only progress, NOT a
+        tool side effect. It is forwarded with its own `plan_steps` part kind so
+        the gateway's truncated marker (which keys off tool `steps` alone) does
+        not treat a plan-only turn as one whose tool already ran — that turn
+        must stay safely retryable after a failure."""
+        manager, _ = self._make_manager()
+        updates = [
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "plan", "entries": [{"content": "第一步", "status": "completed"}]}},
+            {"sessionId": "sess-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Bash", "status": "in_progress"}},
+        ]
+        parts = list(stream_sync(manager, make_preset(), "hello", updates=updates))
+        plan_steps = [p[1] for p in parts if p[0] == "plan_steps"]
+        steps = [p[1] for p in parts if p[0] == "steps"]
+        self.assertEqual(len(plan_steps), 1)
+        self.assertIn("📋 计划更新", plan_steps[0])
+        self.assertEqual(len(steps), 1)
+        self.assertIn("🔧", steps[0])
+
     def test_step_not_double_padded_after_newline_terminated_thought(self):
         manager, _ = self._make_manager()
         updates = [
@@ -941,8 +960,15 @@ class TestStepFormatter(unittest.TestCase):
         )
         # A rawOutput patch without status must NOT resurrect in_progress.
         self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "rawOutput": "done"}))
-        # An update before any status arrives has nothing to show yet.
-        self.assertIsNone(fmt({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read"}))
+        # CodeRabbit round 27: ACP v1 lets the FIRST tool_call omit `status`
+        # (default pending), so a first call with no status shows a waiting step.
+        self.assertEqual(
+            fmt({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Read"}),
+            "⏳ 工具等待执行：Read\n",
+        )
+        # A tool_call_update with no prior state has nothing to keep — the
+        # pending default applies to the FIRST tool_call only.
+        self.assertIsNone(fmt({"sessionUpdate": "tool_call_update", "toolCallId": "c3", "title": "Write"}))
 
     def test_pending_is_distinct_from_in_progress(self):
         fmt = create_step_formatter()

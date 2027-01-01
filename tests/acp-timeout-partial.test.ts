@@ -246,4 +246,65 @@ describe('acpStreamChat timeout partial-answer contract', () => {
     expect(failure.truncated).toBe(true)
     expect(isRetryableFailure(failure)).toBe(false)
   })
+
+  it('settles the drain only on the timed-out prompt response, not another RPC', async () => {
+    // CodeRabbit round 27 (finding 6): a late response to a CONFIG RPC
+    // (session/set_config_option) must not confirm the prompt's cancellation —
+    // only a session/prompt response is registered as a drain-settling prompt.
+    // The fake agent holds both responses; releasing the config response first
+    // must leave the drain waiting, releasing the prompt response settles it.
+    const client = makeClient(
+      { FAKE_ACP_HOLD_METHODS: 'session/set_config_option,session/prompt' },
+      'settle-cfg',
+    )
+    liveClients.push(client)
+    // Start the subprocess first: request() rejects outright with
+    // '豆包 CLI 进程不可用' while no child exists, which would skip the
+    // timeout registration this test exercises.
+    await client.newSession(here)
+    const sid = 'fake-session-1'
+    const cfg = await client
+      .request('session/set_config_option', { sessionId: sid, configId: 'effort', value: '3' }, 150)
+      .catch((caught: unknown) => caught)
+    expect((cfg as Error).message).toContain('没有完成')
+    const prompt = await client.prompt(sid, 'run', 250).catch((caught: unknown) => caught)
+    expect((prompt as Error).message).toContain('没有完成')
+    const settleDone = client.waitForLateSettle(sid, 1500)
+    let settled: boolean | undefined
+    void settleDone.then((value) => { settled = value })
+    // Release the CONFIG response: a late response, but NOT a prompt's — the
+    // drain must keep waiting.
+    client.notify('test/release', { releaseMethod: 'session/set_config_option' })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(settled).toBeUndefined()
+    // Release the PROMPT response: this one settles the drain.
+    client.notify('test/release', { releaseMethod: 'session/prompt' })
+    await expect(settleDone).resolves.toBe(true)
+  })
+
+  it('wakes a drain only for the current prompt, not an older timed-out one', async () => {
+    // CodeRabbit round 27 (finding 5): prompt A times out unconfirmed; prompt B
+    // then also times out and its drain waits. A's LATE response must not
+    // confirm B's cancellation — only B's own response may settle it.
+    const client = makeClient({ FAKE_ACP_HOLD_METHODS: 'session/prompt' }, 'settle-old')
+    liveClients.push(client)
+    // Start the subprocess first (request() rejects while no child exists).
+    await client.newSession(here)
+    const sid = 'fake-session-1'
+    // A: times out; its short drain window expires unconfirmed.
+    await client.prompt(sid, 'A', 150).catch(() => undefined)
+    expect(await client.waitForLateSettle(sid, 150)).toBe(false)
+    // B: times out, registers as the CURRENT prompt; its drain waits.
+    await client.prompt(sid, 'B', 200).catch(() => undefined)
+    const settleDone = client.waitForLateSettle(sid, 1500)
+    let settled: boolean | undefined
+    void settleDone.then((value) => { settled = value })
+    // Release A's response first: an OLD prompt's response must NOT wake B's drain.
+    client.notify('test/release', { releaseMethod: 'session/prompt' })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(settled).toBeUndefined()
+    // Release B's response: the current prompt's own response settles it.
+    client.notify('test/release', { releaseMethod: 'session/prompt' })
+    await expect(settleDone).resolves.toBe(true)
+  })
 })
