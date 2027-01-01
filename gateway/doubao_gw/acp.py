@@ -29,15 +29,19 @@ from typing import Iterator
 from .config import data_dir
 
 
-def _env_seconds(name: str, default: float) -> float:
+def _env_seconds(name: str, default: float, env=None) -> float:
     """Read a positive-float timeout from the environment, falling back to `default`.
 
     CodeRabbit round 24: reject values threading cannot use. `inf` / `1e100`
     pass a naive positivity check but make `Lock.acquire(timeout=...)` raise
     OverflowError (the hard bound is `threading.TIMEOUT_MAX`); non-finite or
     over-bound values fall back to the default instead of crashing request().
+    CodeRabbit round 29: reads from an injectable mapping so tests exercise the
+    budget resolution WITHOUT reloading the module — a reload would recreate
+    AcpError and break every isinstance() binding held by acp_chat.py.
     """
-    raw = (os.environ.get(name) or "").strip()
+    source = os.environ if env is None else env
+    raw = str(source.get(name) or "").strip()
     if not raw:
         return default
     try:
@@ -49,24 +53,36 @@ def _env_seconds(name: str, default: float) -> float:
     return value
 
 
+def resolve_acp_budgets(env=None, send_default: float = 15.0,
+                        gate_default: float = 30.0) -> tuple:
+    """Resolve the send and request-gate budgets as a PURE function.
+
+    CodeRabbit round 28: the gate budget must exceed the send budget, so a gate
+    timeout can only happen after a send has already released the gate and the
+    abort cleanup never races a live writer.
+    CodeRabbit round 29: the SEND budget reserves the one-second gate margin
+    BEFORE being accepted — `SEND = threading.TIMEOUT_MAX` would push GATE to
+    TIMEOUT_MAX + 1 and make every `Lock.acquire(timeout=...)` raise
+    OverflowError. When the two bounds cannot both be satisfied, the send
+    budget falls back to its default.
+    """
+    send = _env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", send_default, env)
+    gate = _env_seconds("DOUBAO_ACP_GATE_TIMEOUT_SECONDS", gate_default, env)
+    if send + 1.0 > threading.TIMEOUT_MAX:
+        send = send_default
+    gate = max(gate, send + 1.0)
+    gate = min(gate, threading.TIMEOUT_MAX)
+    return send, gate
+
+
 # CodeRabbit round 23: a hung CLI (not reading stdin) fills the pipe and blocks
 # the stdin write. Bound both the write and the request-gate wait so
 # abort_session() and other sessions can still proceed instead of stalling
 # forever. The gate is held for at most the send bound, which keeps the
 # abort-check -> registration -> send ordering atomic w.r.t. abort_session().
-# GATE must exceed SEND so a blocked send always releases the gate first.
-ACP_SEND_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0)
-ACP_GATE_TIMEOUT_SECONDS = _env_seconds("DOUBAO_ACP_GATE_TIMEOUT_SECONDS", 30.0)
-# CodeRabbit round 28: ENFORCE the invariant instead of documenting it. If the
-# operator sets the gate budget below the send budget (e.g. GATE=0.1,
-# SEND=15), abort_session()'s bounded gate acquisition would time out while a
-# request's send is still in flight, and its lock-only cleanup would report
-# `acp_cancelled` even though the blocked send later delivers the stale prompt
-# to the CLI — breaking the atomic-abort guarantee. Clamping GATE up keeps the
-# gate always held LONGER than any send: a gate timeout then only happens
-# after a send has already timed out and released the gate, so the cleanup
-# cannot race a live writer.
-ACP_GATE_TIMEOUT_SECONDS = max(ACP_GATE_TIMEOUT_SECONDS, ACP_SEND_TIMEOUT_SECONDS + 1.0)
+# CodeRabbit round 28: ENFORCE the invariant instead of documenting it — the
+# gate is always held LONGER than any send (see resolve_acp_budgets).
+ACP_SEND_TIMEOUT_SECONDS, ACP_GATE_TIMEOUT_SECONDS = resolve_acp_budgets()
 
 
 class AcpError(RuntimeError):
@@ -609,15 +625,27 @@ class AcpClient:
         session aborted so late updates are dropped, and let the caller forget
         its persisted mapping. Other sessions keep their process and RPCs.
         """
-        # CodeRabbit round 23: bounded gate wait. The request gate is held for
-        # at most the bounded send (ACP_SEND_TIMEOUT_SECONDS < this timeout),
-        # so this normally acquires immediately; the bound only matters if a
-        # holder misbehaves, and even then abort degrades to a best-effort
-        # lock-only reject instead of blocking forever.
+        # CodeRabbit round 29: the cleanup MUST happen while HOLDING the gate.
+        # GATE > SEND bounds ONE send, but several queued requests can occupy
+        # the gate serially for longer than a single wait, and an ungated
+        # cleanup would mark the session aborted while its send is still in
+        # flight — the stale prompt would still reach the CLI (and could run
+        # tools) after the caller was told acp_cancelled. Retry the acquisition
+        # so the abort wins the gate as soon as a holder releases it; if it
+        # still cannot be acquired, report failure (-1) WITHOUT any cleanup —
+        # never an ungated, success-looking abort.
         guard = getattr(self, "_request_gate", None)
         gated = False
         if guard is not None:
-            gated = guard.acquire(timeout=ACP_GATE_TIMEOUT_SECONDS)
+            for _ in range(6):
+                if guard.acquire(timeout=ACP_GATE_TIMEOUT_SECONDS):
+                    gated = True
+                    break
+            if not gated:
+                self.logger(
+                    f"[acp] abort_session: request gate stayed busy; abort NOT performed for {session_id}"
+                )
+                return -1
         try:
             with self.lock:
                 self._aborted_sessions.add(session_id)

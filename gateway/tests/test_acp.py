@@ -768,6 +768,37 @@ class TestAcpClientAbortSession(unittest.TestCase):
         self.assertIsInstance(request_errors[0], AcpError)
         self.assertEqual(request_errors[0].code, "acp_cancelled")
 
+    def test_abort_skips_cleanup_when_gate_stays_busy(self):
+        """CodeRabbit round 29: GATE > SEND bounds ONE send, but several queued
+        requests can occupy the gate serially longer than a single wait. An
+        ungated cleanup would mark the session aborted while its send is still
+        in flight — the stale prompt would still reach the CLI after the caller
+        was told acp_cancelled. When the gate cannot be acquired, abort_session
+        must report failure (-1) WITHOUT any cleanup: no pending rejection, no
+        aborted marking, no session unregistration."""
+        client = object.__new__(AcpClient)
+        client.lock = threading.RLock()
+        client._aborted_sessions = set()
+        client.open_sessions = {"sess-A"}
+        client.pending = {}
+        client.next_id = 1
+        client.logger = lambda msg: None
+        # Hold the gate for the whole abort attempt; patch the abort budget
+        # short so the six acquire attempts finish fast.
+        held = threading.Lock()
+        held.acquire()
+        client._request_gate = held
+        import doubao_gw.acp as acp_mod
+        try:
+            with patch.object(acp_mod, "ACP_GATE_TIMEOUT_SECONDS", 0.05):
+                outcome = client.abort_session("sess-A")
+        finally:
+            held.release()
+        self.assertEqual(outcome, -1)
+        self.assertEqual(client._aborted_sessions, set())
+        self.assertEqual(client.open_sessions, {"sess-A"})
+        self.assertEqual(client.pending, {})
+
     def test_bounded_send_releases_gate_when_cli_stops_reading(self):
         """CodeRabbit round 23: a hung CLI (stdin write blocks forever) must not
         hold the request gate indefinitely. The bounded send times out, request()
@@ -821,34 +852,42 @@ class TestEnvSecondsBounds(unittest.TestCase):
         raises OverflowError above threading.TIMEOUT_MAX."""
         from doubao_gw.acp import _env_seconds
         for raw in ("inf", "1e100", "nan", "-5", "abc", "", "0"):
-            with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": raw}):
-                self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 15.0, raw)
-        with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "7.5"}):
-            self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 7.5)
-        with patch.dict("os.environ", {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": str(threading.TIMEOUT_MAX * 2)}):
-            self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0), 15.0)
+            self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0,
+                                          {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": raw}), 15.0, raw)
+        self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0,
+                                      {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "7.5"}), 7.5)
+        self.assertEqual(_env_seconds("DOUBAO_ACP_SEND_TIMEOUT_SECONDS", 15.0,
+                                      {"DOUBAO_ACP_SEND_TIMEOUT_SECONDS": str(threading.TIMEOUT_MAX * 2)}), 15.0)
 
-    def test_gate_budget_clamped_above_send_budget(self):
+    def test_resolve_budgets_clamps_gate_above_send(self):
         """CodeRabbit round 28: an operator-set GATE budget BELOW the SEND
-        budget is clamped up at load time. With GATE=0.1 and SEND=15,
-        abort_session()'s bounded gate acquisition would time out while a
-        request's send is still in flight and its lock-only cleanup would
-        report acp_cancelled even though the blocked send later delivers the
-        stale prompt — breaking the atomic-abort guarantee. The clamp keeps the
-        gate always held longer than any send."""
-        import importlib
-        import doubao_gw.acp as acp_mod
-        with patch.dict("os.environ", {"DOUBAO_ACP_GATE_TIMEOUT_SECONDS": "0.1",
-                                       "DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "3.0"}):
-            importlib.reload(acp_mod)
-            try:
-                self.assertAlmostEqual(acp_mod.ACP_SEND_TIMEOUT_SECONDS, 3.0)
-                self.assertGreaterEqual(acp_mod.ACP_GATE_TIMEOUT_SECONDS,
-                                        acp_mod.ACP_SEND_TIMEOUT_SECONDS + 1.0)
-            finally:
-                importlib.reload(acp_mod)  # restore defaults for other tests
-        self.assertGreaterEqual(acp_mod.ACP_GATE_TIMEOUT_SECONDS,
-                                acp_mod.ACP_SEND_TIMEOUT_SECONDS + 1.0)
+        budget is clamped up. With GATE=0.1 and SEND=3, abort_session()'s
+        bounded gate acquisition would time out while a request's send is still
+        in flight and its lock-only cleanup would report acp_cancelled even
+        though the blocked send later delivers the stale prompt — breaking the
+        atomic-abort guarantee. CodeRabbit round 29: the pure resolver is
+        tested directly — a module reload would recreate AcpError and break
+        every isinstance() binding held by acp_chat.py."""
+        from doubao_gw.acp import resolve_acp_budgets
+        send, gate = resolve_acp_budgets({
+            "DOUBAO_ACP_SEND_TIMEOUT_SECONDS": "3.0",
+            "DOUBAO_ACP_GATE_TIMEOUT_SECONDS": "0.1",
+        })
+        self.assertAlmostEqual(send, 3.0)
+        self.assertGreaterEqual(gate, send + 1.0)
+
+    def test_resolve_budgets_reserves_gate_margin_below_timeout_max(self):
+        """CodeRabbit round 29: SEND at threading.TIMEOUT_MAX would push GATE to
+        TIMEOUT_MAX + 1 and make every Lock.acquire raise OverflowError. The
+        send budget falls back to its default when the two bounds cannot both
+        be satisfied, and GATE stays within Lock.acquire's hard bound."""
+        from doubao_gw.acp import resolve_acp_budgets
+        send, gate = resolve_acp_budgets({
+            "DOUBAO_ACP_SEND_TIMEOUT_SECONDS": str(threading.TIMEOUT_MAX),
+        })
+        self.assertAlmostEqual(send, 15.0)
+        self.assertGreaterEqual(gate, send + 1.0)
+        self.assertLessEqual(gate, threading.TIMEOUT_MAX)
 
 
 def stream_sync(manager, preset, text, effort=5, updates=None):

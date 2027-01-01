@@ -37,6 +37,17 @@ import { resolvedPiAiVersion } from '../src/pi-ai-version.ts'
 
 const doctorSource = readFileSync(new URL('../src/cli-doctor.ts', import.meta.url), 'utf8')
 
+/**
+ * CodeRabbit round 29: the SAME peer-import regexes the source check below
+ * uses, applied to a raw source string — so the test can prove the check
+ * REJECTS every banned binding form (and passes a legal node: import) without
+ * a regex regression silently loosening it.
+ */
+function rejectsPeerImport(source: string): boolean {
+  return /^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|[\w$]+\s*,\s*\{[^{}]*\}|[\w$]+\s*,\s*\*\s+as\s+[\w$]+|\*\s+as\s+[\w$]+|\*\s+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m.test(source)
+    || /^\s*import\s+['"]@(?:deepseek-ai|earendil-works)\//m.test(source)
+}
+
 describe('reportOk', () => {
   it('passes when every check is ok', () => {
     expect(reportOk([{ status: 'ok' }, { status: 'ok' }])).toBe(true)
@@ -71,16 +82,38 @@ describe('doctor stays runnable outside the host', () => {
     // live in doubao-config-values.ts; none of these modules may import a
     // host peer (or the schema module) statically.
     const peerFree = ['cli-doctor.ts', 'doubao-store.ts', 'doubao-status.ts', 'cli-probe.ts', 'doubao-config-values.ts']
+    // CodeRabbit round 29: the SAME binding forms the source check rejects,
+    // asserted against source STRINGS so a regex regression cannot silently
+    // loosen the check — including the two forms round 25 missed: a default
+    // binding COMBINED with a namespace binding, and a side-effect-only
+    // import (no `from`, so the from-based check passes it).
+    const peerImport = '@deepseek-ai/schemastery'
+    for (const banned of [
+      `import { Schema } from '${peerImport}'`,
+      `import Schema from '${peerImport}'`,
+      `import Schema, { SchemaType } from '${peerImport}'`,
+      `import * as schema from '${peerImport}'`,
+      `import Schema, * as schema from '${peerImport}'`,
+      `import '${peerImport}'`,
+      `export * from '${peerImport}'`,
+    ]) {
+      expect(rejectsPeerImport(banned), banned).toBe(true)
+    }
+    expect(rejectsPeerImport("import { join } from 'node:path'")).toBe(false)
     for (const file of peerFree) {
       const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
-      // CodeRabbit round 23 + 25: cover EVERY static peer-import form — named /
-      // default / default+named / namespace bindings (possibly multi-line) and
-      // `export * from` — so a regression to any of them fails the test.
-      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|[\w$]+\s*,\s*\{[^{}]*\}|\*\s+as\s+[\w$]+|\*\s+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
+      // CodeRabbit round 23 + 25 + 29: cover EVERY static peer-import form —
+      // named / default / default+named / default+namespace bindings
+      // (possibly multi-line), namespace, `export * from`, and both
+      // side-effect-only shapes — so a regression to any of them fails.
+      expect(source, file).not.toMatch(/^\s*(?:import|export)\s+(?:type\s+)?(?:\{[^{}]*\}|[\w$]+\s*,\s*\{[^{}]*\}|[\w$]+\s*,\s*\*\s+as\s+[\w$]+|\*\s+as\s+[\w$]+|\*\s+|[\w$]+)\s*from\s+['"]@(?:deepseek-ai|earendil-works)\//m)
       // Side-effect-only `import '@peer/...'` (no binding, no `from`) — also a
       // load-time ERR_MODULE_NOT_FOUND for the standalone doctor.
       expect(source, file).not.toMatch(/^\s*import\s+['"]@(?:deepseek-ai|earendil-works)\//m)
-      expect(source, file).not.toMatch(/from\s+['"]\.\/doubao-config\.ts['"]/)
+      // CodeRabbit round 29: BOTH ways of pulling the schema module in —
+      // the `from` form and a side-effect-only `import './doubao-config.ts'`
+      // (no `from`, so the from-based check passes it).
+      expect(source, file).not.toMatch(/(?:from\s+|^\s*import\s+)['"]\.\/doubao-config\.ts['"]/m)
     }
     const valuesSource = readFileSync(new URL('../src/doubao-config-values.ts', import.meta.url), 'utf8')
     expect(valuesSource).not.toMatch(/^import\s/m)

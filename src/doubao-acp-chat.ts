@@ -632,6 +632,7 @@ export async function acpStreamChat(
 
       let offUpdate: () => void = () => {}
       let offActivity: () => void = () => {}
+      let offSideEffect: () => void = () => {}
       let idleTimer: NodeJS.Timeout | null = null
       let lastActivity = Date.now()
       const armIdle = (): void => { lastActivity = Date.now() }
@@ -691,6 +692,17 @@ export async function acpStreamChat(
       offActivity = client.onActivity((activitySession) => {
         // Only arm idle for our own session (or protocol-level activity).
         if (activitySession === null || activitySession === sid) armIdle()
+      })
+      // CodeRabbit round 29: client-executed side effects (fs/write_text_file)
+      // carry no sessionUpdate tool event. Any write at the agent's request
+      // during THIS turn is a real side effect — record it like tool activity
+      // so a cancelled-confirmed timeout cannot stay retryable and a resend
+      // re-run the write. An unattributed write (null sessionId) is counted
+      // too: over-marking only blocks a retry, while missing one could repeat
+      // it. The listener stays registered until the drain completes (see the
+      // finally) so a write landing at the timeout boundary is still recorded.
+      offSideEffect = client.onSideEffect((effectSession) => {
+        if (effectSession === null || effectSession === sid) sawToolActivity = true
       })
 
       idleTimer = setInterval(() => {
@@ -781,6 +793,10 @@ export async function acpStreamChat(
             drainConfirmed = await drainSessionUpdates(client, sid)
           } finally {
             offSideEffects()
+            // CodeRabbit round 29: the fs-write side-effect listener stays
+            // registered until the drain completes, so a write landing at the
+            // timeout boundary is still recorded; remove it afterwards.
+            offSideEffect()
           }
         }
         staged.cleanup()

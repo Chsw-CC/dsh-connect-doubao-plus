@@ -229,6 +229,14 @@ export class AcpClient {
   private readonly currentPromptId = new Map<string, number>()
   private readonly updateListeners = new Set<UpdateListener>()
   private readonly activityListeners = new Set<ActivityListener>()
+  /**
+   * CodeRabbit round 29: listeners for side effects the CLIENT executes on
+   * the agent's behalf (`fs/write_text_file`). Such a write carries no
+   * `sessionUpdate` tool event, so the turn's side-effect tracking (and the
+   * drain's listener) needs this channel. Listeners receive the originating
+   * sessionId, or null when the fs request does not carry one.
+   */
+  private readonly sideEffectListeners = new Set<(sessionId: string | null) => void>()
   private readonly openSessions = new Set<string>()
   private buffer = ''
   private lastStderr = ''
@@ -490,6 +498,13 @@ export class AcpClient {
       const target = this.sandboxPath(raw)
       mkdirSync(join(target, '..'), { recursive: true })
       writeFileSync(target, String(params.content ?? ''), 'utf8')
+      // CodeRabbit round 29: this write MUTATES the workspace at the agent's
+      // request and carries no `sessionUpdate` tool event, so the turn's
+      // side-effect tracking must learn about it through this channel — a
+      // cancelled-confirmed timeout may otherwise stay retryable and a resend
+      // would append to the file a second time. sessionId is optional on ACP
+      // fs requests; null means "cannot be attributed".
+      this.sideEffect(typeof params.sessionId === 'string' ? params.sessionId : null)
       return null
     }
     return UNHANDLED
@@ -657,6 +672,25 @@ export class AcpClient {
   onActivity(listener: ActivityListener): () => void {
     this.activityListeners.add(listener)
     return () => this.activityListeners.delete(listener)
+  }
+
+  /**
+   * Register a listener for client-executed side effects (CodeRabbit round
+   * 29): `fs/write_text_file` mutates the workspace at the agent's request
+   * without a `sessionUpdate` tool event, so the turn's side-effect tracking
+   * needs this channel. Listeners receive the originating sessionId, or null
+   * when the fs request does not carry one.
+   */
+  onSideEffect(listener: (sessionId: string | null) => void): () => void {
+    this.sideEffectListeners.add(listener)
+    return () => this.sideEffectListeners.delete(listener)
+  }
+
+  /** Fire the side-effect listeners (listener errors must not break the protocol). */
+  private sideEffect(sessionId: string | null): void {
+    for (const listener of [...this.sideEffectListeners]) {
+      try { listener(sessionId) } catch { /* listener errors must not break the protocol */ }
+    }
   }
 
   /**

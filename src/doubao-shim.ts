@@ -2338,6 +2338,16 @@ function createTurnStopper(): {
           onTurnIds: (ids: { conversationId?: string | undefined; questionId?: string | undefined }): void => {
             stopper.onTurnIds(ids, accountState.credentials)
           },
+          // CodeRabbit round 29: the INNER transport (doubao-upstream dispatch)
+          // can resend an ACKed-but-undelivered attempt on its own, and without
+          // this callback the resend was invisible here — the new ACK overwrote
+          // the stopper's recorded ids while the old generation kept running
+          // server-side (burning quota). Stop the recorded turn before the
+          // inner resend goes out, mirroring the streaming path's reset.
+          onRetry: (): void => {
+            stopActiveTurn('inner-dispatch-retry')
+            stopper.reset()
+          },
         }
         signal.addEventListener('abort', () => stopActiveTurn('abandoned-nonstream'), { once: true })
         // Rebound when the turn moves to another account: see `freshTurnFor`.

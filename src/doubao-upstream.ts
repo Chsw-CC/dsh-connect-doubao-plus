@@ -2572,7 +2572,12 @@ export async function streamChat(
   }
 
   const mode = transportMode()
-  const isImageGen = options.skill === 'imageGen'
+  // CodeRabbit round 29: the IMAGE MODEL alone marks an image turn —
+  // withImagePrefix rewrites the prompt for `modelKey: DOUBAO_IMAGE_MODEL_ID`
+  // even without `skill: 'imageGen'`, and the gateway serves the same model as
+  // image generation. Image generation is non-idempotent, so the no-resend
+  // protection must key off BOTH signals, not just the skill.
+  const isImageGen = options.skill === 'imageGen' || options.modelKey === DOUBAO_IMAGE_MODEL_ID
   if (mode === 'acp' && !isImageGen) {
     // An ACP timeout BEFORE any output reached the client is recoverable too
     // (CodeRabbit round 16): resend once. Only 504 network/timeout failures
